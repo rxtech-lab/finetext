@@ -1,0 +1,342 @@
+import Foundation
+import SwiftData
+
+/// Built-in starter workflows seeded on first launch.
+enum StarterFlows {
+  @MainActor static func seedIfNeeded(in context: ModelContext) {
+    let existing = (try? context.fetch(FetchDescriptor<Workflow>())) ?? []
+    guard existing.isEmpty else { return }
+
+    let defs: [(name: String, summary: String, version: Int, usage: Int, steps: [WorkflowStepDefinition])] = [
+      (
+        name: "Multilingual Launch",
+        summary: "Research, fact check, translate into Japanese, and adapt for X, LinkedIn, and YouTube.",
+        version: 2,
+        usage: 12,
+        steps: multilingualLaunchSteps()
+      ),
+      (
+        name: "Quick Social Post",
+        summary: "Rewrite and humanize an announcement for X and Threads.",
+        version: 4,
+        usage: 28,
+        steps: quickSocialPostSteps()
+      ),
+      (
+        name: "Visual Announcement",
+        summary: "Generate an accompanying image and prepare captions for Instagram and Facebook.",
+        version: 1,
+        usage: 7,
+        steps: visualAnnouncementSteps()
+      ),
+      (
+        name: "Short Video",
+        summary: "Write a narrative script, generate video, narration, and music, then compose for YouTube and TikTok.",
+        version: 3,
+        usage: 9,
+        steps: shortVideoSteps()
+      ),
+      (
+        name: "Research Article",
+        summary: "Find references, check claims, and prepare long-form LinkedIn and short-form X versions.",
+        version: 1,
+        usage: 5,
+        steps: researchArticleSteps()
+      ),
+    ]
+
+    for def in defs {
+      let workflow = Workflow(name: def.name, summary: def.summary, isStarter: true)
+      workflow.currentVersionNumber = def.version
+      workflow.usageCount = def.usage
+      workflow.lastUsedAt = Calendar.current.date(byAdding: .day, value: -1, to: .now)
+      context.insert(workflow)
+
+      if def.version > 1 {
+        let v1 = WorkflowVersion(
+          workflowID: workflow.id,
+          versionNumber: 1,
+          changeNote: "Initial starter flow",
+          steps: def.steps
+        )
+        v1.createdAt = Calendar.current.date(byAdding: .day, value: -14, to: .now) ?? .now
+        workflow.versions.append(v1)
+      }
+
+      let current = WorkflowVersion(
+        workflowID: workflow.id,
+        versionNumber: def.version,
+        changeNote: def.version > 1 ? "Refined platform instructions" : "Initial starter flow",
+        steps: def.steps
+      )
+      workflow.versions.append(current)
+    }
+
+    try? context.save()
+  }
+
+  static func multilingualLaunchSteps() -> [WorkflowStepDefinition] {
+    [
+      WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
+      WorkflowStepDefinition(
+        kind: .findReferences,
+        title: "Find references",
+        orderIndex: 1,
+        instructions: "Find authoritative sources and product documentation supporting key claims."
+      ),
+      WorkflowStepDefinition(
+        kind: .factCheck,
+        title: "Fact check",
+        orderIndex: 2,
+        instructions: "Verify statistics, dates, and product claims against retrieved sources."
+      ),
+      WorkflowStepDefinition(
+        kind: .translate,
+        title: "Translate → Japanese",
+        orderIndex: 3,
+        instructions: "Translate accurately with consistent product terminology.",
+        targetLanguageCode: "ja"
+      ),
+      WorkflowStepDefinition(
+        kind: .splitByPlatform,
+        title: "Split by platform",
+        orderIndex: 4,
+        splitPlatforms: [.x, .linkedin, .youtube]
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Rewrite",
+        branchPlatform: .x,
+        orderIndex: 0,
+        instructions: "Summarize the update in a conversational tone under 280 characters.",
+        toneRaw: Tone.casual.rawValue,
+        presetID: "x"
+      ),
+      WorkflowStepDefinition(
+        kind: .generateImage,
+        title: "Generate Hero Image",
+        branchPlatform: .x,
+        orderIndex: 1,
+        instructions: "Clean editorial product announcement illustration in daylight.",
+        aspectRatio: "16:9"
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Rewrite",
+        branchPlatform: .linkedin,
+        orderIndex: 0,
+        instructions: "Write a credible, structured product launch post for professionals.",
+        toneRaw: Tone.professional.rawValue,
+        presetID: "linkedin"
+      ),
+      WorkflowStepDefinition(
+        kind: .generateNarrative,
+        title: "Japanese Script",
+        branchPlatform: .youtube,
+        orderIndex: 0,
+        instructions: "Write a 10-second spoken product intro script matching the Japanese translation."
+      ),
+      WorkflowStepDefinition(
+        kind: .generateVideo,
+        title: "Generate video",
+        branchPlatform: .youtube,
+        orderIndex: 1,
+        instructions: "Smooth macOS studio product walkthrough clip.",
+        durationSeconds: 10,
+        aspectRatio: "16:9",
+        generationLocation: .cloud
+      ),
+      WorkflowStepDefinition(
+        kind: .generateNarration,
+        title: "Generate narration",
+        branchPlatform: .youtube,
+        orderIndex: 2,
+        instructions: "Warm, natural voiceover narration."
+      ),
+      WorkflowStepDefinition(
+        kind: .compose,
+        title: "Render final video",
+        branchPlatform: .youtube,
+        orderIndex: 3,
+        instructions: "Combine video clip and narration into a 16:9 YouTube export."
+      ),
+    ]
+  }
+
+  static func quickSocialPostSteps() -> [WorkflowStepDefinition] {
+    [
+      WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
+      WorkflowStepDefinition(
+        kind: .splitByPlatform,
+        title: "Split by platform",
+        orderIndex: 1,
+        splitPlatforms: [.x, .threads]
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Rewrite",
+        branchPlatform: .x,
+        orderIndex: 0,
+        instructions: "Crisp hook and clear takeaway for X.",
+        toneRaw: Tone.concise.rawValue,
+        presetID: "x"
+      ),
+      WorkflowStepDefinition(
+        kind: .humanize,
+        title: "Humanize",
+        branchPlatform: .x,
+        orderIndex: 1,
+        instructions: "Remove robotic phrasing while preserving facts."
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Rewrite",
+        branchPlatform: .threads,
+        orderIndex: 0,
+        instructions: "Conversational update inviting replies.",
+        toneRaw: Tone.friendly.rawValue,
+        presetID: "threads"
+      ),
+      WorkflowStepDefinition(
+        kind: .humanize,
+        title: "Humanize",
+        branchPlatform: .threads,
+        orderIndex: 1,
+        instructions: "Keep wording relaxed and authentic."
+      ),
+    ]
+  }
+
+  static func visualAnnouncementSteps() -> [WorkflowStepDefinition] {
+    [
+      WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
+      WorkflowStepDefinition(
+        kind: .generateImage,
+        title: "Generate visual",
+        orderIndex: 1,
+        instructions: "Editorial product visual with soft studio daylight and clean layout.",
+        aspectRatio: "4:5"
+      ),
+      WorkflowStepDefinition(
+        kind: .splitByPlatform,
+        title: "Split by platform",
+        orderIndex: 2,
+        splitPlatforms: [.instagram, .facebook]
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Instagram Caption",
+        branchPlatform: .instagram,
+        orderIndex: 0,
+        instructions: "Engaging caption with concise hashtags.",
+        toneRaw: Tone.friendly.rawValue,
+        presetID: "instagram"
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Facebook Post",
+        branchPlatform: .facebook,
+        orderIndex: 0,
+        instructions: "Clear introduction with context and call to action.",
+        toneRaw: Tone.informative.rawValue,
+        presetID: "facebook"
+      ),
+    ]
+  }
+
+  static func shortVideoSteps() -> [WorkflowStepDefinition] {
+    [
+      WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
+      WorkflowStepDefinition(
+        kind: .generateNarrative,
+        title: "Write video script",
+        orderIndex: 1,
+        instructions: "Hook in the first 3 seconds, then 2 concise proof points."
+      ),
+      WorkflowStepDefinition(
+        kind: .generateVideo,
+        title: "Generate video",
+        orderIndex: 2,
+        instructions: "Dynamic product highlight motion clip.",
+        durationSeconds: 10,
+        aspectRatio: "9:16",
+        generationLocation: .cloud
+      ),
+      WorkflowStepDefinition(
+        kind: .generateNarration,
+        title: "Generate narration",
+        orderIndex: 3,
+        instructions: "Clear, upbeat narrator pacing."
+      ),
+      WorkflowStepDefinition(
+        kind: .generateMusic,
+        title: "Generate music",
+        orderIndex: 4,
+        instructions: "Subtle modern ambient bed at 20% volume."
+      ),
+      WorkflowStepDefinition(
+        kind: .splitByPlatform,
+        title: "Split by platform",
+        orderIndex: 5,
+        splitPlatforms: [.youtube, .tiktok]
+      ),
+      WorkflowStepDefinition(
+        kind: .compose,
+        title: "Compose YouTube Short",
+        branchPlatform: .youtube,
+        orderIndex: 0,
+        instructions: "Prepare title, description, and rendered vertical video."
+      ),
+      WorkflowStepDefinition(
+        kind: .compose,
+        title: "Compose TikTok",
+        branchPlatform: .tiktok,
+        orderIndex: 0,
+        instructions: "Prepare vertical video export and concise caption."
+      ),
+    ]
+  }
+
+  static func researchArticleSteps() -> [WorkflowStepDefinition] {
+    [
+      WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
+      WorkflowStepDefinition(
+        kind: .findReferences,
+        title: "Find references",
+        orderIndex: 1,
+        instructions: "Gather primary sources and benchmark data."
+      ),
+      WorkflowStepDefinition(
+        kind: .factCheck,
+        title: "Fact check",
+        orderIndex: 2,
+        instructions: "Flag unsupported claims and conflicting dates.",
+        requiresReview: true
+      ),
+      WorkflowStepDefinition(
+        kind: .splitByPlatform,
+        title: "Split by platform",
+        orderIndex: 3,
+        splitPlatforms: [.linkedin, .x]
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Long-form LinkedIn",
+        branchPlatform: .linkedin,
+        orderIndex: 0,
+        instructions: "Structured insight post citing verified findings.",
+        toneRaw: Tone.informative.rawValue,
+        presetID: "linkedin"
+      ),
+      WorkflowStepDefinition(
+        kind: .rewrite,
+        title: "Short-form X",
+        branchPlatform: .x,
+        orderIndex: 0,
+        instructions: "Lead with the sharpest verified takeaway.",
+        toneRaw: Tone.bold.rawValue,
+        presetID: "x"
+      ),
+    ]
+  }
+}

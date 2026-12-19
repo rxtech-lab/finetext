@@ -19,11 +19,19 @@ import SwiftUI
       AppNavigation.shared.request = .init(destination: destination)
     }
   }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if !flag {
+      AppNavigation.shared.request = .init(destination: .studio("newText"))
+    }
+    return true
+  }
 }
 
 /// The menu label stays mounted when the menu and Settings are closed.
 struct DeepLinkMenuLabel: View {
   let workspace: Workspace
+  let studio: StudioController
   @Environment(\.openSettings) private var openSettings
   @Environment(\.openWindow) private var openWindow
   @State private var navigation = AppNavigation.shared
@@ -37,6 +45,12 @@ struct DeepLinkMenuLabel: View {
         case .rewrite:
           workspace.route = nil
           workspace.tab = .rewrite
+          studio.selectedDestination = .newText
+          openWindow(id: "workspace")
+        case .studio(let raw):
+          if let dest = StudioDestination(rawValue: raw) {
+            studio.selectedDestination = dest
+          }
           openWindow(id: "workspace")
         case .settings(let tab):
           showSettings(tab)

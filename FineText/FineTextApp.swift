@@ -9,6 +9,7 @@ import SwiftUI
   @State private var preferences: Preferences
   @State private var presets: PresetStore
   @State private var workspace: Workspace
+  @State private var studio: StudioController
   @State private var gemma = TranslationModelManager()
   @State private var updater = AppUpdater()
   @State private var detector = AIDetectorManager()
@@ -19,7 +20,9 @@ import SwiftUI
   init() {
     DefaultsKey.register()
     AppAnalytics.configure()
-    let container = Persistence.makeContainer()
+    let simulateFailure = ProcessInfo.processInfo.arguments.contains("-FineTextSimulateStorageFailure")
+    let persistence = StudioPersistence.makeContainer(simulatePersistentFailure: simulateFailure)
+    let container = persistence.container
     let providers = ProviderStore()
     let preferences = Preferences()
     let presets = PresetStore()
@@ -29,13 +32,46 @@ import SwiftUI
     _preferences = State(initialValue: preferences)
     _presets = State(initialValue: presets)
     let workspace = Workspace(container: container, providers: providers, preferences: preferences, presets: presets)
+    let studio = StudioController(container: container, storageHealth: persistence.health, workspace: workspace)
+    // Optional launch argument for deterministic UI screenshots in testing/verification
+    if let idx = ProcessInfo.processInfo.arguments.firstIndex(of: "-FineTextDestination"),
+       idx + 1 < ProcessInfo.processInfo.arguments.count,
+       let dest = StudioDestination(rawValue: ProcessInfo.processInfo.arguments[idx + 1]) {
+      studio.selectedDestination = dest
+    }
     _workspace = State(initialValue: workspace)
+    _studio = State(initialValue: studio)
     _mcp = State(initialValue: MCPServer(tools: MCPTools(workspace: workspace)))
   }
 
+  private var forcedColorScheme: ColorScheme? {
+    let args = ProcessInfo.processInfo.arguments
+    guard let idx = args.firstIndex(of: "-FineTextAppearance"), idx + 1 < args.count else { return nil }
+    switch args[idx + 1].lowercased() {
+    case "light": return .light
+    case "dark": return .dark
+    default: return nil
+    }
+  }
+
   var body: some Scene {
+    Window("FineText", id: "workspace") {
+      StudioMainWindowView()
+        .environment(studio)
+        .environment(workspace)
+        .environment(providers)
+        .environment(preferences)
+        .environment(presets)
+        .environment(updater)
+        .modelContainer(container)
+        .preferredColorScheme(forcedColorScheme)
+    }
+    .defaultSize(width: 1260, height: 820)
+    .windowResizability(.contentMinSize)
+
     MenuBarExtra {
       MenuContentView()
+        .environment(studio)
         .environment(workspace)
         .environment(providers)
         .environment(preferences)
@@ -43,21 +79,9 @@ import SwiftUI
         .environment(updater)
         .modelContainer(container)
     } label: {
-      DeepLinkMenuLabel(workspace: workspace)
+      DeepLinkMenuLabel(workspace: workspace, studio: studio)
     }
     .menuBarExtraStyle(.window)
-
-    Window("FineText", id: "workspace") {
-      MenuContentView()
-        .environment(workspace)
-        .environment(providers)
-        .environment(preferences)
-        .environment(presets)
-        .environment(updater)
-        .modelContainer(container)
-    }
-    .windowResizability(.contentSize)
-    .defaultLaunchBehavior(.suppressed)
 
     Settings {
       SettingsView()

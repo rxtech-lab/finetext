@@ -96,7 +96,7 @@ targets:
     info:
       path: Generated/Info.plist
       properties:
-        LSUIElement: true
+        LSUIElement: false
         SUFeedURL: https://update.finetext.rxlab.app/appcast.xml
         PresetsURL: $(PRESETS_URL)
         FlowcyBaseURL: $(FLOWCY_BASE_URL)
