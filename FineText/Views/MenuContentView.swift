@@ -57,7 +57,7 @@ struct HomeView: View {
           .font(.headline)
         Spacer()
         IconButton("macwindow", help: "Open FineText Workspace") {
-          openWindow(id: "workspace")
+          openWindow(id: "main")
           NSApp.activate()
         }
         Button { showCosts = true } label: {

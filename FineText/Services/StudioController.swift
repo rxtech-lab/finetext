@@ -172,7 +172,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 
     if selectedPublishedPostID == nil {
-      selectedPublishedPostID = publishedPosts.first?.id
+      selectedPublishedPostID = publishedPosts.first(where: { $0.title == "FineText launch" })?.id ?? publishedPosts.first?.id
     }
   }
 
@@ -436,14 +436,18 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   // MARK: - Composer & Publishing
 
   func compositions(for runID: UUID?) -> [PlatformComposition] {
+    let order = Dictionary(uniqueKeysWithValues: PublishingPlatform.allCases.enumerated().map { ($1, $0) })
+    let sortByPlatform: ([PlatformComposition]) -> [PlatformComposition] = { list in
+      list.sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
+    }
     if let runID {
       let matching = compositions.filter { $0.runID == runID }
-      if !matching.isEmpty { return matching }
+      if !matching.isEmpty { return sortByPlatform(matching) }
     }
     if let draft = activeDraft {
-      return compositions.filter { $0.draftID == draft.id }
+      return sortByPlatform(compositions.filter { $0.draftID == draft.id })
     }
-    return compositions
+    return sortByPlatform(compositions)
   }
 
   func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone) async {

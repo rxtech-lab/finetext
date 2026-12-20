@@ -134,8 +134,9 @@ struct FlowsView: View {
           Text(m.rawValue).tag(m)
         }
       }
+      .labelsHidden()
       .pickerStyle(.segmented)
-      .frame(width: 220)
+      .frame(width: 210)
 
       if let wf {
         Text("\(wf.name) v\(wf.currentVersionNumber)")
@@ -486,7 +487,7 @@ struct FlowsView: View {
       .padding(.top, 2)
     }
     .padding(12)
-    .frame(width: 245, alignment: .topLeading)
+    .frame(width: 210, alignment: .topLeading)
     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
   }

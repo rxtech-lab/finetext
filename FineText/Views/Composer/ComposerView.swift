@@ -15,8 +15,9 @@ struct ComposerView: View {
 
   private var activeCompositions: [PlatformComposition] {
     let list = studio.compositions(for: studio.activeRun?.id)
-    if !list.isEmpty { return list }
-    return studio.compositions
+    let source = list.isEmpty ? studio.compositions : list
+    let order = Dictionary(uniqueKeysWithValues: PublishingPlatform.allCases.enumerated().map { ($0.element, $0.offset) })
+    return source.sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
   }
 
   private var selectedComposition: PlatformComposition? {

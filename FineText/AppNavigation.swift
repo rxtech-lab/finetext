@@ -13,6 +13,30 @@ import SwiftUI
 
 /// Receives URLs even on cold launch, before a Settings or menu view exists.
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+  #if DEBUG
+  static var debugCapture: (() -> Void)?
+  #endif
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApp.setActivationPolicy(.regular)
+    NSApp.activate()
+    #if DEBUG
+    if let debugCapture = Self.debugCapture {
+      Self.debugCapture = nil
+      debugCapture()
+      return
+    }
+    #endif
+    // Ensure the main workspace window opens cleanly on launch even if macOS window restoration had it closed.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+      let hasMainWindow = NSApp.windows.contains { $0.isVisible && $0.level == .normal && $0.frame.width >= 600 }
+      if !hasMainWindow {
+        let dest = Self.launchDestinationRaw()
+        AppNavigation.shared.request = .init(destination: .studio(dest))
+      }
+    }
+  }
+
   func application(_ application: NSApplication, open urls: [URL]) {
     for url in urls {
       guard let destination = DeepLink(url: url) else { continue }
@@ -25,6 +49,14 @@ import SwiftUI
       AppNavigation.shared.request = .init(destination: .studio("newText"))
     }
     return true
+  }
+
+  private static func launchDestinationRaw() -> String {
+    let args = ProcessInfo.processInfo.arguments
+    if let idx = args.firstIndex(of: "-FineTextDestination"), idx + 1 < args.count {
+      return args[idx + 1]
+    }
+    return "newText"
   }
 }
 
@@ -46,12 +78,12 @@ struct DeepLinkMenuLabel: View {
           workspace.route = nil
           workspace.tab = .rewrite
           studio.selectedDestination = .newText
-          openWindow(id: "workspace")
+          openWindow(id: "main")
         case .studio(let raw):
           if let dest = StudioDestination(rawValue: raw) {
             studio.selectedDestination = dest
           }
-          openWindow(id: "workspace")
+          openWindow(id: "main")
         case .settings(let tab):
           showSettings(tab)
         case .huggingFace:

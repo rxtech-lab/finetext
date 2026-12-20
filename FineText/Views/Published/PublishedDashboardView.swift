@@ -61,24 +61,29 @@ struct PublishedDashboardView: View {
   }
 
   private var filterBar: some View {
-    HStack(spacing: 10) {
+    HStack(spacing: 8) {
       Picker("Platform", selection: $platformFilter) {
         Text("All Platforms").tag(Optional<PublishingPlatform>.none)
         ForEach(PublishingPlatform.allCases) { p in Text(p.displayName).tag(Optional(p)) }
       }
-      .frame(width: 130)
+      .labelsHidden()
+      .frame(width: 128)
 
       Picker("Flow", selection: $flowFilter) {
-        ForEach(availableFlows, id: \.self) { f in Text(f).tag(f) }
+        ForEach(availableFlows, id: \.self) { f in
+          Text(f == "All" ? "All Flows" : f).tag(f)
+        }
       }
-      .frame(width: 150)
+      .labelsHidden()
+      .frame(width: 160)
 
       Picker("Language", selection: $languageFilter) {
         ForEach(availableLanguages, id: \.self) { l in
           Text(l == "All" ? "All Languages" : l.uppercased()).tag(l)
         }
       }
-      .frame(width: 115)
+      .labelsHidden()
+      .frame(width: 126)
 
       Picker("Media", selection: $mediaFilter) {
         Text("All Media").tag("All")
@@ -86,7 +91,8 @@ struct PublishedDashboardView: View {
         Text("Video").tag("video")
         Text("Text").tag("text")
       }
-      .frame(width: 105)
+      .labelsHidden()
+      .frame(width: 108)
 
       Picker("Date", selection: $daysFilter) {
         Text("Last 7 days").tag(7)
@@ -94,7 +100,8 @@ struct PublishedDashboardView: View {
         Text("Last 90 days").tag(90)
         Text("All time").tag(3650)
       }
-      .frame(width: 120)
+      .labelsHidden()
+      .frame(width: 122)
 
       Spacer()
 

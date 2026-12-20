@@ -97,64 +97,54 @@ struct StudioMainWindowView: View {
 
   private var sidebar: some View {
     @Bindable var studio = studio
-    return VStack(spacing: 0) {
-      List(selection: $studio.selectedDestination) {
-        Section("Workspace") {
-          ForEach(StudioDestination.primarySidebarItems) { item in
-            NavigationLink(value: item) {
-              HStack {
-                Label(item.title, systemImage: item.symbolName)
-                Spacer()
-                if let badge = sidebarBadge(for: item) {
-                  Text(badge)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(.quaternary, in: Capsule())
-                }
-              }
-            }
-          }
-          NavigationLink(value: StudioDestination.composer) {
-            HStack {
-              Label("Composer", systemImage: StudioDestination.composer.symbolName)
-              Spacer()
-              let count = studio.compositions(for: studio.activeRun?.id).count
-              if count > 0 {
-                Text("\(count)")
-                  .font(.caption.monospacedDigit())
-                  .foregroundStyle(.secondary)
-                  .padding(.horizontal, 6)
-                  .padding(.vertical, 1)
-                  .background(.quaternary, in: Capsule())
-              }
-            }
-          }
-        }
-      }
-      .listStyle(.sidebar)
-
-      Divider()
-
-      // Bottom-pinned Accounts destination (matching Section 2 sidebar mockup)
-      List(selection: $studio.selectedDestination) {
-        NavigationLink(value: StudioDestination.accounts) {
+    return List(selection: $studio.selectedDestination) {
+      Section("Workspace") {
+        ForEach(StudioDestination.primarySidebarItems) { item in
           HStack {
-            Label("Accounts", systemImage: StudioDestination.accounts.symbolName)
+            Label(item.title, systemImage: item.symbolName)
             Spacer()
-            let attention = studio.accounts.filter { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }.count
-            if attention > 0 {
-              Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(.orange)
-                .font(.caption)
+            if let badge = sidebarBadge(for: item) {
+              Text(badge)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(.quaternary, in: Capsule())
             }
           }
+          .tag(item)
         }
+        HStack {
+          Label("Composer", systemImage: StudioDestination.composer.symbolName)
+          Spacer()
+          let count = studio.compositions(for: studio.activeRun?.id).count
+          if count > 0 {
+            Text("\(count)")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1)
+              .background(.quaternary, in: Capsule())
+          }
+        }
+        .tag(StudioDestination.composer)
       }
-      .listStyle(.sidebar)
-      .frame(height: 52)
+
+      Section("Connections") {
+        HStack {
+          Label("Accounts", systemImage: StudioDestination.accounts.symbolName)
+          Spacer()
+          let attention = studio.accounts.filter { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }.count
+          if attention > 0 {
+            Image(systemName: "exclamationmark.circle.fill")
+              .foregroundStyle(.orange)
+              .font(.caption)
+          }
+        }
+        .tag(StudioDestination.accounts)
+      }
     }
+    .listStyle(.sidebar)
   }
 
   private func sidebarBadge(for item: StudioDestination) -> String? {

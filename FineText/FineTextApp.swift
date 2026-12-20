@@ -11,7 +11,7 @@ import SwiftUI
   @State private var workspace: Workspace
   @State private var studio: StudioController
   @State private var gemma = TranslationModelManager()
-  @State private var updater = AppUpdater()
+  @State private var updater: AppUpdater
   @State private var detector = AIDetectorManager()
   /// Local MCP server for other apps; started at launch when enabled in Settings → MCP.
   @State private var mcp: MCPServer
@@ -20,8 +20,21 @@ import SwiftUI
   init() {
     DefaultsKey.register()
     AppAnalytics.configure()
-    let simulateFailure = ProcessInfo.processInfo.arguments.contains("-FineTextSimulateStorageFailure")
-    let persistence = StudioPersistence.makeContainer(simulatePersistentFailure: simulateFailure)
+    let args = ProcessInfo.processInfo.arguments
+    let simulateFailure = args.contains("-FineTextSimulateStorageFailure")
+    #if DEBUG
+    let isDebugCapture = args.contains("-FineTextCaptureDir")
+    #else
+    let isDebugCapture = false
+    #endif
+    let persistence: StudioPersistence.ContainerResult
+    if isDebugCapture {
+      let tempStore = FileManager.default.temporaryDirectory
+        .appending(path: "finetext-capture-\(UUID().uuidString).store")
+      persistence = StudioPersistence.makeContainer(url: tempStore)
+    } else {
+      persistence = StudioPersistence.makeContainer(simulatePersistentFailure: simulateFailure)
+    }
     let container = persistence.container
     let providers = ProviderStore()
     let preferences = Preferences()
@@ -34,14 +47,38 @@ import SwiftUI
     let workspace = Workspace(container: container, providers: providers, preferences: preferences, presets: presets)
     let studio = StudioController(container: container, storageHealth: persistence.health, workspace: workspace)
     // Optional launch argument for deterministic UI screenshots in testing/verification
-    if let idx = ProcessInfo.processInfo.arguments.firstIndex(of: "-FineTextDestination"),
-       idx + 1 < ProcessInfo.processInfo.arguments.count,
-       let dest = StudioDestination(rawValue: ProcessInfo.processInfo.arguments[idx + 1]) {
+    if let idx = args.firstIndex(of: "-FineTextDestination"),
+       idx + 1 < args.count,
+       let dest = StudioDestination(rawValue: args[idx + 1]) {
       studio.selectedDestination = dest
     }
+    let updaterInstance = AppUpdater()
+    _updater = State(initialValue: updaterInstance)
     _workspace = State(initialValue: workspace)
     _studio = State(initialValue: studio)
     _mcp = State(initialValue: MCPServer(tools: MCPTools(workspace: workspace)))
+    #if DEBUG
+    if isDebugCapture {
+      let captureIndex = args.firstIndex(of: "-FineTextCaptureDir")!
+      if captureIndex + 1 < args.count {
+        let outDir = URL(fileURLWithPath: args[captureIndex + 1], isDirectory: true)
+        AppDelegate.debugCapture = {
+          Task { @MainActor in
+            await DebugScreenshotRunner.captureAll(
+              to: outDir,
+              studio: studio,
+              workspace: workspace,
+              providers: providers,
+              preferences: preferences,
+              presets: presets,
+              updater: updaterInstance,
+              container: container
+            )
+          }
+        }
+      }
+    }
+    #endif
   }
 
   private var forcedColorScheme: ColorScheme? {
@@ -55,7 +92,7 @@ import SwiftUI
   }
 
   var body: some Scene {
-    Window("FineText", id: "workspace") {
+    WindowGroup("FineText", id: "main") {
       StudioMainWindowView()
         .environment(studio)
         .environment(workspace)
@@ -68,6 +105,7 @@ import SwiftUI
     }
     .defaultSize(width: 1260, height: 820)
     .windowResizability(.contentMinSize)
+    .defaultLaunchBehavior(.presented)
 
     MenuBarExtra {
       MenuContentView()
@@ -125,3 +163,102 @@ import SwiftUI
     return "\(version) (\(build))"
   }
 }
+
+#if DEBUG
+@MainActor enum DebugScreenshotRunner {
+  static func captureAll(
+    to outputDir: URL,
+    studio: StudioController,
+    workspace: Workspace,
+    providers: ProviderStore,
+    preferences: Preferences,
+    presets: PresetStore,
+    updater: AppUpdater,
+    container: ModelContainer
+  ) async {
+    try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+    let root = StudioMainWindowView()
+      .environment(studio)
+      .environment(workspace)
+      .environment(providers)
+      .environment(preferences)
+      .environment(presets)
+      .environment(updater)
+      .modelContainer(container)
+
+    let hosting = NSHostingView(rootView: root)
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered,
+      defer: false
+    )
+    window.title = "FineText"
+    window.contentView = hosting
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+
+    let targets: [(StudioDestination, String)] = [
+      (.newText, "01-new-text"),
+      (.flows, "02-flow-editor"),
+      (.composer, "03-composer"),
+      (.published, "04-published"),
+      (.insights, "05-insights"),
+    ]
+    let appearances: [(NSAppearance.Name, ColorScheme, String)] = [
+      (.aqua, .light, "light"),
+      (.darkAqua, .dark, "dark"),
+    ]
+
+    for (appearanceName, colorScheme, modeLabel) in appearances {
+      let appearance = NSAppearance(named: appearanceName)
+      NSApp.appearance = appearance
+      let themedRoot = StudioMainWindowView()
+        .environment(studio)
+        .environment(workspace)
+        .environment(providers)
+        .environment(preferences)
+        .environment(presets)
+        .environment(updater)
+        .modelContainer(container)
+        .preferredColorScheme(colorScheme)
+      let themedHosting = NSHostingView(rootView: themedRoot)
+      themedHosting.appearance = appearance
+      window.appearance = appearance
+      window.contentView = themedHosting
+      window.makeKeyAndOrderFront(nil)
+      NSApp.activate()
+
+      for (dest, slug) in targets {
+        studio.selectedDestination = dest
+        try? await Task.sleep(for: .milliseconds(600))
+        studio.clearOverlay()
+        try? await Task.sleep(for: .milliseconds(150))
+        themedHosting.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let fileURL = outputDir.appending(path: "\(slug)-\(modeLabel).png")
+        try? FileManager.default.removeItem(at: fileURL)
+
+        // Prefer real WindowServer compositor capture so macOS 26 translucent sidebar renders faithfully.
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-l", String(window.windowNumber), "-x", fileURL.path]
+        try? proc.run()
+        proc.waitUntilExit()
+
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+          let viewToCapture = window.contentView?.superview ?? themedHosting
+          if let rep = viewToCapture.bitmapImageRepForCachingDisplay(in: viewToCapture.bounds) {
+            viewToCapture.cacheDisplay(in: viewToCapture.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+              try? png.write(to: fileURL)
+            }
+          }
+        }
+      }
+    }
+    exit(0)
+  }
+}
+#endif
