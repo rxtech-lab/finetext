@@ -66,6 +66,8 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
   var inputVersionHash = ""
   var configFingerprint = ""
   var outputText = ""
+  /// Review metadata stays separate from text passed to other steps and Composer.
+  var correctionMarkup: String?
   /// Comma-separated UUIDs of `MediaAsset` items generated or attached by this step.
   var outputMediaAssetIDsRaw = ""
   var errorMessage: String?

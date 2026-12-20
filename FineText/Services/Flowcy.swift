@@ -14,7 +14,7 @@ import RxAuthSwift
   static let redirectURI = "finetext://oauth-callback"
   /// `read:*` names are what rxlab-auth clients allow; `read:email` lets Flowcy resolve the account email.
   static let scopes = ["openid", "read:profile", "read:email"]
-  private static let keychainService = "app.rxlab.finetext.rxauth"
+  private static let keychainService = FineTextSession.keychainService("app.rxlab.finetext.rxauth")
   private static let modelCacheKey = "flowcyModels"
 
   /// First-party rxlab-auth client registered for FineText, injected from the xcconfig.
@@ -83,14 +83,12 @@ import RxAuthSwift
       configuration: Self.configuration(passkeys: Self.passkeysEnabled),
       tokenStorage: storage
     )
-    if let data = UserDefaults.standard.data(forKey: Self.modelCacheKey),
+    if let data = DefaultsKey.store.data(forKey: Self.modelCacheKey),
        let cached = try? JSONDecoder().decode([Model].self, from: data) {
       models = cached
     }
     guard isConfigured else { return }
-    #if DEBUG
-    if ProcessInfo.processInfo.arguments.contains("-FineTextCaptureDir") { return }
-    #endif
+    guard FineTextSession.current == .normal else { return }
     Task {
       await manager.checkExistingAuth()
       if isSignedIn {
@@ -114,7 +112,7 @@ import RxAuthSwift
     usage = []
     usageError = nil
     usageUpdated = nil
-    UserDefaults.standard.removeObject(forKey: Self.modelCacheKey)
+    DefaultsKey.store.removeObject(forKey: Self.modelCacheKey)
   }
 
   func alias(for modelID: String) -> String? { models.first { $0.modelId == modelID }?.alias }
@@ -129,7 +127,7 @@ import RxAuthSwift
       struct Catalog: Decodable { let models: [Model] }
       models = try JSONDecoder().decode(Catalog.self, from: data).models
       modelError = nil
-      UserDefaults.standard.set(try? JSONEncoder().encode(models), forKey: Self.modelCacheKey)
+      DefaultsKey.store.set(try? JSONEncoder().encode(models), forKey: Self.modelCacheKey)
     } catch is CancellationError {
     } catch {
       modelError = error.localizedDescription

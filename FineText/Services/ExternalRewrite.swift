@@ -13,7 +13,7 @@ struct HumanizationOptions {
   /// Rejects a round's candidate (the round then counts as unchanged), e.g. when template placeholders were lost.
   var accepts: (@MainActor (String) -> Bool)?
 
-  @MainActor static func fromDefaults(_ defaults: UserDefaults = .standard) -> Self {
+  @MainActor static func fromDefaults(_ defaults: UserDefaults = DefaultsKey.store) -> Self {
     let target = defaults.double(forKey: DefaultsKey.targetAIScore)
     return Self(
       mode: HumanizationMode.selected(in: defaults),

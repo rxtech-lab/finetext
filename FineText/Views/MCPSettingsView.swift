@@ -6,6 +6,7 @@ struct MCPSettingsView: View {
   @Environment(MCPServer.self) private var server
   @State private var portText = ""
   @State private var showLog = false
+  @State private var showFilmConnection = false
   @State private var status: Toast?
 
   var body: some View {
@@ -41,6 +42,12 @@ struct MCPSettingsView: View {
         snippet("vc-email -mcp \(server.url)")
       }
 
+      Section("Film Studio") {
+        LabeledContent("Video generation") {
+          Button("Configure Connection…") { showFilmConnection = true }
+        }
+      }
+
       Section(LocalizableKey.mcpTools.string) {
         ForEach(MCPTools.definitions.indices, id: \.self) { index in
           let tool = MCPTools.definitions[index]
@@ -64,6 +71,11 @@ struct MCPSettingsView: View {
     }
     .formStyle(.grouped)
     .onAppear { portText = String(server.port) }
+    .sheet(isPresented: $showFilmConnection) {
+      FilmConnectionSheet {
+        show(Toast(message: "Film Studio connection saved", symbol: "checkmark.circle"))
+      }
+    }
     .sheet(isPresented: $showLog) { MCPRequestLogSheet() }
     .overlay(alignment: .bottom) {
       if let status { StatusOverlay(status).id(status.id) }
@@ -272,5 +284,48 @@ private struct MCPRequestDetailView: View {
         .labelStyle(.iconOnly).buttonStyle(.borderless)
       }
     }
+  }
+}
+
+private struct FilmConnectionSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @State private var port = String(LiveFilmStudioTransport.configuredPort)
+  @State private var token = Keychain.get(account: LiveFilmStudioTransport.tokenAccount)
+  @State private var failed = false
+  let onSave: () -> Void
+
+  var body: some View {
+    VStack(spacing: 0) {
+      Form {
+        Section {
+          TextField("Port", text: $port)
+          SecureField("Bearer token", text: $token)
+        } header: {
+          Text("Film Studio on this Mac")
+        } footer: {
+          Text("Enable MCP in Film Studio, then enter its port and token. Leave the token blank if authentication is off. The token is stored in Keychain.")
+        }
+      }
+      .formStyle(.grouped)
+      .frame(maxHeight: .infinity)
+      Divider()
+      HStack {
+        Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("Save") {
+          guard let number = Int(port) else { return }
+          let account = LiveFilmStudioTransport.tokenAccount
+          Keychain.set(token.trimmed, account: account)
+          guard Keychain.get(account: account) == token.trimmed else { failed = true; return }
+          DefaultsKey.store.set(number, forKey: LiveFilmStudioTransport.portKey)
+          dismiss()
+          onSave()
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(!(1024...65535).contains(Int(port) ?? 0))
+      }.padding()
+    }
+    .frame(width: 460, height: 260)
+    .alert("Couldn’t save the Film Studio token in Keychain.", isPresented: $failed) {}
   }
 }

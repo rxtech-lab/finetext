@@ -8,3 +8,5 @@ Generated/
 output/
 FineText.dmg
 __pycache__/
+
+/.env

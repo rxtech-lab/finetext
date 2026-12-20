@@ -308,7 +308,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     preferences.setTone(item.tone, for: item)
     let model = item.model
     var parameters = rewriteParameters(item)
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     parameters["humanization_mode"] = HumanizationMode.selected(in: defaults).rawValue
     parameters["humanization_engine"] = defaults.string(forKey: DefaultsKey.humanizationEngine) ?? ""
     parameters["detector"] = AIDetectorEngine.selected.rawValue
@@ -400,7 +400,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     let usage: @MainActor @Sendable (GenerationUsage) -> Void = { [weak self] info in
       self?.updateCharge(charge, usage: info, model: model, allowsEstimate: true)
     }
-    if providers.isCodex(model) || providers.isClaudeCode(model) {
+    if providers.isAgent(model) {
       let client = try providers.agentClient(for: model)
       return try await AgentTextSession.chat(
         client: client, messages: messages, model: CLIModels.explicitModel(model.modelID), status: status,
@@ -512,7 +512,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     defer {
       if taskTokens[id] == token { refinementPreviews[id] = nil }
     }
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     let mode = options.mode
     let rounds = options.rounds
     let engine = options.engine

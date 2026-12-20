@@ -19,28 +19,15 @@ import SwiftUI
 
   init() {
     DefaultsKey.register()
-    AppAnalytics.configure()
+    let session = FineTextSession.current
+    if session == .normal { AppAnalytics.configure() }
     let args = ProcessInfo.processInfo.arguments
-    let simulateFailure = args.contains("-FineTextSimulateStorageFailure")
-    #if DEBUG
-    let isDebugCapture = args.contains("-FineTextCaptureDir")
-    let useTemporaryStore = isDebugCapture || args.contains("-FineTextUITesting")
-    #else
-    let useTemporaryStore = false
-    #endif
-    let persistence: StudioPersistence.ContainerResult
-    if useTemporaryStore {
-      let tempStore = FileManager.default.temporaryDirectory
-        .appending(path: "finetext-capture-\(UUID().uuidString).store")
-      persistence = StudioPersistence.makeContainer(url: tempStore)
-    } else {
-      persistence = StudioPersistence.makeContainer(simulatePersistentFailure: simulateFailure)
-    }
+    let persistence = StudioPersistence.openWorkspace(for: session)
     let container = persistence.container
     let providers = ProviderStore()
     let preferences = Preferences()
     let presets = PresetStore()
-    presets.startAutoRefresh()
+    if session == .normal { presets.startAutoRefresh() }
     self.container = container
     _providers = State(initialValue: providers)
     _preferences = State(initialValue: preferences)
@@ -59,8 +46,7 @@ import SwiftUI
     _studio = State(initialValue: studio)
     _mcp = State(initialValue: MCPServer(tools: MCPTools(workspace: workspace)))
     #if DEBUG
-    if isDebugCapture {
-      let captureIndex = args.firstIndex(of: "-FineTextCaptureDir")!
+    if let captureIndex = args.firstIndex(of: "-FineTextCaptureDir") {
       if captureIndex + 1 < args.count {
         let outDir = URL(fileURLWithPath: args[captureIndex + 1], isDirectory: true)
         AppDelegate.debugCapture = {
@@ -101,6 +87,7 @@ import SwiftUI
         .environment(preferences)
         .environment(presets)
         .environment(updater)
+        .defaultAppStorage(DefaultsKey.store)
         .modelContainer(container)
         .preferredColorScheme(forcedColorScheme)
     }
@@ -116,6 +103,7 @@ import SwiftUI
         .environment(preferences)
         .environment(presets)
         .environment(updater)
+        .defaultAppStorage(DefaultsKey.store)
         .modelContainer(container)
     } label: {
       DeepLinkMenuLabel(workspace: workspace, studio: studio)
@@ -131,6 +119,7 @@ import SwiftUI
         .environment(gemma)
         .environment(detector)
         .environment(updater)
+        .defaultAppStorage(DefaultsKey.store)
         .environment(mcp)
     }
   }
@@ -143,7 +132,7 @@ import SwiftUI
 
   init() {
     let key = (Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? "").trimmed
-    isConfigured = !key.isEmpty && !key.hasPrefix("$(")
+    isConfigured = FineTextSession.current == .normal && !key.isEmpty && !key.hasPrefix("$(")
     controller = SPUStandardUpdaterController(startingUpdater: isConfigured, updaterDelegate: nil, userDriverDelegate: nil)
   }
 
@@ -179,7 +168,24 @@ import SwiftUI
   ) async {
     try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
+    let previewInsights = ProcessInfo.processInfo.arguments.contains("-FineTextInsightPreview")
+    if previewInsights {
+      let thread = UUID()
+      let firstQuestion = "Which flow gets the most engagement?"
+      _ = await studio.runInsightQuery(question: firstQuestion,
+        platformFilter: .x, daysWindow: 30, modelMode: .local, conversationID: thread, modelName: "Local on Mac")
+      let second = await studio.runInsightQuery(question: "Do shorter openings get more replies on X?",
+        platformFilter: .x, daysWindow: 30, modelMode: .cloud, conversationID: thread, modelName: "Preview agent") { prompt in
+          assert(prompt.contains(firstQuestion))
+          return """
+          {"title":"Opening length and replies","answer":"Shorter openings had a higher median reply rate. Try leading with the news in your next post.","chart":"bars","inline":"comparison","followUp":"How do videos compare with images?"}
+          """
+        }
+      assert(second.dashboard?.chart == .bars && second.conversationID == thread)
+    }
+
     let root = StudioMainWindowView()
+      .defaultAppStorage(DefaultsKey.store)
       .environment(studio)
       .environment(workspace)
       .environment(providers)
@@ -200,7 +206,9 @@ import SwiftUI
     window.center()
     window.makeKeyAndOrderFront(nil)
 
-    let targets: [(StudioDestination, String)] = [
+    let targets: [(StudioDestination, String)] = FineTextSession.current == .empty ? [
+      (.flows, "flows"), (.accounts, "accounts"),
+    ] : [
       (.newText, "01-new-text"),
       (.flows, "02-flow-editor"),
       (.composer, "03-composer"),
@@ -222,6 +230,7 @@ import SwiftUI
         .environment(preferences)
         .environment(presets)
         .environment(updater)
+        .defaultAppStorage(DefaultsKey.store)
         .modelContainer(container)
         .preferredColorScheme(colorScheme)
       let themedHosting = NSHostingView(rootView: themedRoot)
@@ -231,11 +240,16 @@ import SwiftUI
       window.makeKeyAndOrderFront(nil)
       NSApp.activate()
 
-      for (dest, slug) in targets {
+      for (dest, slug) in targets where !previewInsights || dest == .insights {
         studio.selectedDestination = dest
         try? await Task.sleep(for: .milliseconds(600))
+        if studio.selectedDestination != dest {
+          studio.selectedDestination = dest
+          try? await Task.sleep(for: .milliseconds(600))
+        }
         studio.clearOverlay()
         try? await Task.sleep(for: .milliseconds(150))
+        guard studio.selectedDestination == dest else { continue }
         themedHosting.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         let fileURL = outputDir.appending(path: "\(slug)-\(modeLabel).png")
@@ -257,6 +271,24 @@ import SwiftUI
             }
           }
         }
+      }
+      if previewInsights {
+        let settings = CodingAgentsSettingsView()
+          .defaultAppStorage(DefaultsKey.store)
+          .frame(width: 700, height: 520).preferredColorScheme(colorScheme)
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: settings))
+        panel.title = "Coding Agents"
+        panel.appearance = appearance
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        try? await Task.sleep(for: .seconds(2))
+        panel.displayIfNeeded()
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-l", String(panel.windowNumber), "-x", outputDir.appending(path: "agents-\(modeLabel).png").path]
+        try? capture.run()
+        capture.waitUntilExit()
+        panel.orderOut(nil)
       }
     }
     exit(0)

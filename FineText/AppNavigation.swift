@@ -85,7 +85,7 @@ struct DeepLinkMenuLabel: View {
   }
 
   private func showSettings(_ tab: SettingsTab) {
-    UserDefaults.standard.set(tab.rawValue, forKey: DefaultsKey.settingsTab)
+    DefaultsKey.store.set(tab.rawValue, forKey: DefaultsKey.settingsTab)
     openSettings()
   }
 }

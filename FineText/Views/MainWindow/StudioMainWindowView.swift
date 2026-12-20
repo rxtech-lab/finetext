@@ -154,7 +154,18 @@ struct StudioMainWindowView: View {
     }
   }
 
-  private var storageBadge: some View {
+  @ViewBuilder private var storageBadge: some View {
+    if FineTextSession.current != .normal {
+      Label("Demo session", systemImage: "rectangle.dashed")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .help("This session is separate from your saved workspace. Changes won’t carry over.")
+    } else {
+      storageHealthBadge
+    }
+  }
+
+  private var storageHealthBadge: some View {
     HStack(spacing: 5) {
       Image(systemName: studio.storageHealth.isPersistent ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
         .foregroundStyle(studio.storageHealth.isPersistent ? .green : .orange)
@@ -188,10 +199,12 @@ struct TemporarySessionBanner: View {
         }
         .buttonStyle(.bordered)
       }
-      Button("Try Again") {
-        studio.retryPersistentStorage()
+      if FineTextSession.current == .normal {
+        Button("Try Again") {
+          studio.retryPersistentStorage()
+        }
+        .buttonStyle(.borderedProminent)
       }
-      .buttonStyle(.borderedProminent)
     }
     .padding(.horizontal, 16)
     .padding(.vertical, 10)

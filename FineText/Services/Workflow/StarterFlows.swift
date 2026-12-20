@@ -1,8 +1,57 @@
 import Foundation
 import SwiftData
 
-/// Built-in starter workflows seeded on first launch.
+/// Fixtures for disposable demo workspaces and tests.
 enum StarterFlows {
+  @MainActor static func populateDemo(in context: ModelContext) {
+    seedIfNeeded(in: context)
+    PerformanceTrackingService.seedDemoDataIfNeeded(in: context)
+    let accounts = (try? context.fetch(FetchDescriptor<PublishingAccount>())) ?? []
+    let workflows = (try? context.fetch(FetchDescriptor<Workflow>())) ?? []
+    let starter = workflows.first { $0.name == "Multilingual Launch" }
+    let initial = ContentDraft(
+      title: "Product announcement",
+      originalText: "Today we're introducing a new way to create and publish content across platforms with reusable FineText flows.",
+      workflowID: starter?.id,
+      enabledPlatforms: starter?.targetPlatforms ?? [.x, .linkedin, .youtube]
+    )
+    initial.selectedWorkflowVersionNumber = starter?.currentVersionNumber
+    context.insert(initial)
+    // Seed an initial realistic multi-platform Composer batch (X ready, YouTube needs video, TikTok export-only)
+    let xComp = PlatformComposition(
+      draftID: initial.id,
+      platform: .x,
+      caption: "Today we're launching FineText flows — turn one draft into localized posts across X, LinkedIn, and YouTube without repeating work.",
+      languageCode: "en",
+      translationTimingRaw: TranslationTiming.translateFirst.rawValue
+    )
+    xComp.accountID = accounts.first(where: { $0.platform == .x && $0.handle == "@finetext" })?.id
+    xComp.selectedForPublish = true
+    let ytComp = PlatformComposition(
+      draftID: initial.id,
+      platform: .youtube,
+      title: "FineText Flows — Multilingual Product Launch",
+      caption: "Watch how FineText turns one product announcement into localized posts, narration, and platform-ready videos.",
+      languageCode: "ja",
+      translationTimingRaw: TranslationTiming.translateFirst.rawValue
+    )
+    ytComp.accountID = accounts.first(where: { $0.platform == .youtube })?.id
+    ytComp.selectedForPublish = false
+    let ttComp = PlatformComposition(
+      draftID: initial.id,
+      platform: .tiktok,
+      caption: "One draft, three localized channels with FineText reusable flows. #FineText #MacApps",
+      languageCode: "en",
+      translationTimingRaw: TranslationTiming.none.rawValue
+    )
+    ttComp.accountID = accounts.first(where: { $0.platform == .tiktok })?.id
+    ttComp.selectedForPublish = false
+    context.insert(xComp)
+    context.insert(ytComp)
+    context.insert(ttComp)
+    try? context.save()
+  }
+
   @MainActor static func seedIfNeeded(in context: ModelContext) {
     let existing = (try? context.fetch(FetchDescriptor<Workflow>())) ?? []
     guard existing.isEmpty else { return }

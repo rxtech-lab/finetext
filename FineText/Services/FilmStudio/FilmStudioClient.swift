@@ -93,11 +93,20 @@ protocol FilmStudioTransport: Sendable {
 /// Live local MCP client for Film Studio (`film-workflow`).
 struct LiveFilmStudioTransport: FilmStudioTransport {
   static let downloadURL = URL(string: "https://cut.flowcy.dev")!
-  static let candidateBundleIDs = ["dev.flowcy.film-studio", "app.rxlab.film-studio", "app.rxlab.film-workflow"]
-  let mcpEndpoint: URL
+  static let candidateBundleIDs = ["rxlab.film-workflow", "dev.flowcy.film-studio", "app.rxlab.film-studio", "app.rxlab.film-workflow"]
+  static let portKey = "filmStudioMCPPort"
+  static let tokenAccount = "filmStudioMCPToken"
+  static var configuredPort: Int {
+    let port = DefaultsKey.store.integer(forKey: portKey)
+    return (1024...65535).contains(port) ? port : 7711
+  }
 
-  init(port: Int = 47910) {
-    self.mcpEndpoint = URL(string: "http://127.0.0.1:\(port)/mcp")!
+  private let port: Int?
+  private let session: URLSession
+
+  init(port: Int? = nil, session: URLSession = .shared) {
+    self.port = port
+    self.session = session
   }
 
   func isInstalled() -> Bool {
@@ -131,46 +140,122 @@ struct LiveFilmStudioTransport: FilmStudioTransport {
   }
 
   func callTool(name: String, arguments: [String: String]) async throws -> [String: String] {
-    let payload: [String: Any] = [
-      "jsonrpc": "2.0",
-      "id": UUID().uuidString,
-      "method": "tools/call",
-      "params": [
-        "name": name,
-        "arguments": arguments,
-      ],
-    ]
-    let response = try await postRPC(payload)
-    if let error = response["error"] as? [String: Any], let msg = error["message"] as? String {
-      throw FilmStudioError.toolError(msg)
+    if name == "film_list" {
+      let film = try await openFilm(id: nil)
+      return ["id": film.id, "title": film.title, "path": film.path ?? ""]
     }
+    if ["video_generate", "video_job_status", "video_resume"].contains(name) {
+      return try await videoTool(name, arguments)
+    }
+    return try await call(name, arguments).mapValues { String(describing: $0) }
+  }
+
+  private func openFilm(id: String?) async throws -> FilmStudioDocument {
+    let list = try await call("film_list", [:])
+    let films = list["items"] as? [[String: Any]] ?? [list]
+    let film = films.first { row in
+      if let id { return row["id"] as? String == id }
+      return row["isActive"] as? Bool == true || films.count == 1
+    }
+    guard let film, let filmID = film["id"] as? String, let path = film["path"] as? String, !path.isEmpty else {
+      throw FilmStudioError.toolError("Open and select a film in Film Studio before generating a video.")
+    }
+    return FilmStudioDocument(id: filmID, title: film["name"] as? String ?? "Active Film", path: path)
+  }
+
+  /// Film Studio renders a library item. Always create a new item and pin it to the
+  /// same document across preparation, rendering and any subsequent status checks.
+  private func videoTool(_ name: String, _ args: [String: String]) async throws -> [String: String] {
+    let film = try await openFilm(id: args["film_id"])
+    var itemID = args["item_id"] ?? ""
+    if name == "video_generate" {
+      guard let duration = Int(args["duration"] ?? ""), (3...15).contains(duration) else {
+        throw FilmStudioError.toolError("Choose a video duration between 3 and 15 seconds in the step inspector.")
+      }
+      let created = try await call("footage_create", ["film": film.id, "kind": "video", "name": "FineText Video"])
+      guard let id = created["id"] as? String else { throw FilmStudioError.toolError("Missing video item ID.") }
+      itemID = id
+      let fields = ["prompt": args["prompt"] ?? "", "generationLocation": args["location"] ?? "cloud",
+                    "googleAspectRatio": args["aspect_ratio"] ?? "16:9", "googleDuration": args["duration"] ?? "10"]
+      let saved = try await call("footage_update", ["film": film.id, "footage_id": id, "fields": fields])
+      guard saved["generationLocation"] as? String == fields["generationLocation"],
+            saved["prompt"] as? String == fields["prompt"] else {
+        throw FilmStudioError.toolError("Film Studio could not apply the video prompt or render location.")
+      }
+    }
+    let target = ["film": film.id, "footage_id": itemID]
+    var result = ["film_id": film.id, "item_id": itemID]
+    var media: [String: Any]
+    if name == "video_job_status" {
+      let status = try await call(name, target)
+      if status["pending"] as? Bool == true {
+        result["status"] = "running"
+        return result
+      }
+      let item = try await call("footage_get", target)
+      media = (item["versions"] as? [[String: Any]])?.first ?? [:]
+    } else {
+      try Task.checkCancellation()
+      do {
+        media = try await call(name, target, timeout: 7200)
+      } catch FilmStudioError.mcpUnavailable(let detail) {
+        if args["location"] == "local" {
+          throw FilmStudioError.localRenderInterrupted(filmID: film.id, itemID: itemID, reason: detail)
+        }
+        // Recovery is addressed by footage ID even when the server never sent a job ID.
+        throw FilmStudioError.cloudTimeout(filmID: film.id, itemID: itemID, jobID: args["job_id"] ?? itemID)
+      }
+    }
+    guard let relative = media["videoPath"] as? String, !relative.isEmpty, let path = film.path else {
+      throw FilmStudioError.toolError("Film Studio returned no video. Check the item in Film Studio.")
+    }
+    let root = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    let file = root.appending(path: relative).standardizedFileURL.resolvingSymlinksInPath()
+    guard file.path.hasPrefix(root.path + "/"), FileManager.default.fileExists(atPath: file.path) else {
+      throw FilmStudioError.toolError("The rendered video could not be found in the film package.")
+    }
+    result["path"] = file.path
+    result["duration"] = (media["durationSeconds"] as? NSNumber)?.stringValue
+    result["status"] = "completed"
+    return result
+  }
+
+  private func call(_ name: String, _ args: [String: Any], timeout: TimeInterval = 20) async throws -> [String: Any] {
+    let response = try await postRPC([
+      "jsonrpc": "2.0", "id": UUID().uuidString, "method": "tools/call",
+      "params": ["name": name, "arguments": args],
+    ], timeout: timeout)
     guard let result = response["result"] as? [String: Any] else {
       throw FilmStudioError.mcpUnavailable("Missing tool result")
     }
-    var flattened: [String: String] = [:]
-    for (k, v) in result {
-      flattened[k] = String(describing: v)
+    let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String
+    if result["isError"] as? Bool == true { throw FilmStudioError.toolError(text ?? "Film Studio failed.") }
+    if let structured = result["structuredContent"] as? [String: Any] { return structured }
+    if let text, let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
+      if let items = json as? [[String: Any]] { return ["items": items] }
+      if let fields = json as? [String: Any] { return fields }
     }
-    if let content = result["content"] as? [[String: Any]],
-       let text = content.first?["text"] as? String,
-       let data = text.data(using: .utf8),
-       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-      for (k, v) in json {
-        flattened[k] = String(describing: v)
-      }
-    }
-    return flattened
+    return result
   }
 
-  private func postRPC(_ body: [String: Any]) async throws -> [String: Any] {
-    var request = URLRequest(url: mcpEndpoint, timeoutInterval: 20)
+  private func postRPC(_ body: [String: Any], timeout: TimeInterval = 20) async throws -> [String: Any] {
+    let endpoint = URL(string: "http://127.0.0.1:\(port ?? Self.configuredPort)/mcp")!
+    var request = URLRequest(url: endpoint, timeoutInterval: timeout)
+    let token = Keychain.get(account: Self.tokenAccount)
+    if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try JSONSerialization.data(withJSONObject: body)
     do {
-      let (data, _) = try await URLSession.shared.data(for: request)
+      let (data, response) = try await session.data(for: request)
+      if let http = response as? HTTPURLResponse, [401, 403].contains(http.statusCode) {
+        throw FilmStudioError.toolError("Check the Film Studio token in FineText Settings → MCP.")
+      }
       guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw FilmStudioError.mcpUnavailable("Invalid JSON from Film Studio MCP server")
+      }
+      if let error = json["error"] as? [String: Any], let message = error["message"] as? String {
+        throw FilmStudioError.toolError(message)
       }
       return json
     } catch let error as FilmStudioError {

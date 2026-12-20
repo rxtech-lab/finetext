@@ -1,5 +1,6 @@
 name: FineText
 options:
+  preGenCommand: python3 scripts/oauth-config.py
   developmentLanguage: en
   bundleIdPrefix: app.rxlab
   deploymentTarget:
@@ -12,7 +13,7 @@ packages:
     revision: 50aa7115831d0beff2053b52e6fb1da36e9bbccb
   RxAgentSDK:
     url: https://github.com/rxtech-lab/RxAgentSDK
-    revision: 5f2eba0a2f55d1a4181f4a82a6046f3a8445310a
+    revision: 024f6a92cb1b46de332ac8c59a76ac9f92ca1325
   RxAuthSwift:
     url: https://github.com/rxtech-lab/RxAuthSwift
     from: 1.3.2
@@ -101,6 +102,7 @@ targets:
         LSUIElement: false
         SUFeedURL: https://update.finetext.rxlab.app/appcast.xml
         PresetsURL: $(PRESETS_URL)
+        OAuthBrokerBaseURL: $(OAUTH_BROKER_BASE_URL)
         FlowcyBaseURL: $(FLOWCY_BASE_URL)
         FlowcyOAuthClientID: $(FLOWCY_OAUTH_CLIENT_ID)
         FlowcyPasskeysEnabled: $(FLOWCY_PASSKEYS_ENABLED)

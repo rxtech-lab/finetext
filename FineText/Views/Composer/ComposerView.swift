@@ -12,6 +12,8 @@ struct ComposerView: View {
   @State private var showPublishConfirmSheet = false
   @State private var showComposeVideoSheet = false
   @State private var showAttachLiveURLSheet = false
+  // A saved account or batch checkbox must never opt a draft into metered X publishing.
+  @State private var directXAccounts: [UUID: UUID] = [:]
 
   private var activeCompositions: [PlatformComposition] {
     studio.compositions(for: studio.activeRun?.id)
@@ -22,6 +24,14 @@ struct ComposerView: View {
       return activeCompositions.first { $0.id == id }
     }
     return activeCompositions.first
+  }
+
+  private var directCompositions: [PlatformComposition] {
+    activeCompositions.filter { !usesBrowser($0) }
+  }
+
+  private func usesBrowser(_ comp: PlatformComposition) -> Bool {
+    comp.platform == .x && accountFor(comp) == nil
   }
 
   var body: some View {
@@ -51,12 +61,16 @@ struct ComposerView: View {
     }
     .sheet(isPresented: $showPublishConfirmSheet) {
       PublishConfirmationSheet(
-        compositions: activeCompositions,
+        compositions: directCompositions,
         accounts: studio.accounts,
         mediaAssets: studio.mediaAssets,
         publishingService: studio.publishingService
       ) { eligible in
-        Task { await studio.publishSelected(compositions: eligible) }
+        for (comp, accountID) in eligible {
+          if comp.platform == .x { directXAccounts[comp.id] = accountID }
+          selectAccount(accountID, for: comp)
+        }
+        Task { await studio.publishSelected(eligible) }
       }
     }
     .sheet(isPresented: $showComposeVideoSheet) {
@@ -154,20 +168,25 @@ struct ComposerView: View {
       List(activeCompositions, selection: $selectedCompositionID) { comp in
         let account = accountFor(comp)
         let issues = issuesFor(comp)
-        let latestAttempt = studio.publishingService.fetchAttempts(for: comp.id).first
+        let latestAttempt = studio.publishingService.fetchAttempts(for: comp.id).first { $0.accountID == account?.id }
         let isBlocked = issues.contains { $0.severity == .blocker }
 
         HStack(alignment: .top, spacing: 8) {
-          Toggle("", isOn: Binding(
-            get: { comp.selectedForPublish },
-            set: { val in
-              comp.selectedForPublish = val
-              try? studio.context.save()
-              studio.reloadAll()
-            }
-          ))
-          .labelsHidden()
-          .toggleStyle(.checkbox)
+          if usesBrowser(comp) {
+            Image(systemName: "safari")
+              .help("Share separately in your browser")
+          } else {
+            Toggle("", isOn: Binding(
+              get: { comp.selectedForPublish },
+              set: { val in
+                comp.selectedForPublish = val
+                try? studio.context.save()
+                studio.reloadAll()
+              }
+            ))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+          }
 
           VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
@@ -175,6 +194,9 @@ struct ComposerView: View {
                 .font(.caption)
               Text(comp.platform.displayName)
                 .font(.callout.weight(.semibold))
+            }
+            if let account {
+              Text(account.accountLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             if let attempt = latestAttempt {
               Label(attempt.state.displayName, systemImage: attempt.state.symbolName)
@@ -189,7 +211,7 @@ struct ComposerView: View {
                 .font(.caption2)
                 .foregroundStyle(.orange)
             } else {
-              Text("Direct · Ready")
+              Text(usesBrowser(comp) ? "Share in browser" : "Direct · Ready")
                 .font(.caption2)
                 .foregroundStyle(.green)
             }
@@ -209,7 +231,7 @@ struct ComposerView: View {
     if let comp = selectedComposition {
       let account = accountFor(comp)
       let issues = issuesFor(comp)
-      let latestAttempt = studio.publishingService.fetchAttempts(for: comp.id).first
+      let latestAttempt = studio.publishingService.fetchAttempts(for: comp.id).first { $0.accountID == account?.id }
       let platformAccounts = studio.accounts.filter { $0.platform == comp.platform }
 
       ScrollView {
@@ -219,38 +241,60 @@ struct ComposerView: View {
             Label(comp.platform.displayName, systemImage: comp.platform.symbolName)
               .font(.title3.weight(.semibold))
 
-            Picker("Account", selection: Binding(
-              get: { comp.accountID ?? platformAccounts.first?.id },
-              set: { newID in
-                comp.accountID = newID
-                try? studio.context.save()
-                studio.reloadAll()
-              }
-            )) {
-              ForEach(platformAccounts) { acct in
-                Text(acct.handle).tag(Optional(acct.id))
-              }
-            }
-            .labelsHidden()
-            .frame(maxWidth: 180)
-
-            Picker("Audience", selection: Binding(
-              get: { comp.visibility },
-              set: { val in
-                comp.prepareForEdit()
-                comp.visibility = val
-                try? studio.context.save()
-                studio.reloadAll()
-              }
-            )) {
-              ForEach(PostVisibility.allCases) { v in Text(v.displayName).tag(v) }
-            }
-            .frame(width: 140)
-
             Spacer()
+            if !usesBrowser(comp) {
+              Picker("Audience", selection: Binding(
+                get: { comp.visibility },
+                set: { val in
+                  comp.prepareForEdit()
+                  comp.visibility = val
+                  try? studio.context.save()
+                  studio.reloadAll()
+                }
+              )) {
+                ForEach(PostVisibility.allCases) { v in Text(v.displayName).tag(v) }
+              }
+              .frame(width: 140)
+            }
           }
 
-          if let account {
+          HStack {
+            Picker("Account", selection: Binding(
+              get: { account?.id },
+              set: { newID in
+                if comp.platform == .x {
+                  directXAccounts[comp.id] = newID
+                  guard newID != nil else { return }
+                }
+                if let newID { selectAccount(newID, for: comp) }
+              }
+            )) {
+              if comp.platform == .x {
+                Text("Web browser").tag(nil as UUID?)
+              } else if account == nil {
+                Text(platformAccounts.isEmpty ? "No connected account" : "Choose account…").tag(nil as UUID?)
+              }
+              ForEach(platformAccounts) { acct in
+                Text(comp.platform == .x ? "\(acct.accountLabel) · Metered API" : acct.accountLabel).tag(Optional(acct.id))
+              }
+            }
+            .disabled(platformAccounts.isEmpty)
+            .help(account?.accountLabel ?? "Choose a publishing account")
+            if platformAccounts.isEmpty {
+              Button("Connect…") { studio.selectedDestination = .accounts }
+            }
+          }
+
+          if usesBrowser(comp) {
+            if let id = comp.accountID, let preferred = platformAccounts.first(where: { $0.id == id }) {
+              Button("Use \(preferred.accountLabel) · Metered API") {
+                directXAccounts[comp.id] = preferred.id
+              }
+            }
+            Text("Share to X opens your caption in the browser. Add media, choose your audience and post on X.")
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          } else if let account {
             HStack(spacing: 14) {
               Label("Publish: \(account.publishingPermission.displayName)",
                     systemImage: account.publishingPermission.canDirectPublish ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -260,7 +304,7 @@ struct ComposerView: View {
                     systemImage: account.analyticsPermission.canCollectAnalytics ? "checkmark.circle.fill" : "minus.circle")
                 .font(.caption)
                 .foregroundStyle(account.analyticsPermission.canCollectAnalytics ? .green : .secondary)
-              if comp.isLockedAfterPublish {
+              if comp.isLockedAfterPublish && latestAttempt?.state == .published {
                 Label("Published rev \(comp.revisionNumber)", systemImage: "lock.fill")
                   .font(.caption)
                   .foregroundStyle(.secondary)
@@ -426,7 +470,7 @@ struct ComposerView: View {
         Text(err).font(.caption).foregroundStyle(.secondary)
       }
       HStack(spacing: 8) {
-        if attempt.state == .processing || attempt.state == .needsVerification {
+        if account != nil && (attempt.state == .processing || attempt.state == .needsVerification) {
           Button("Check \(attempt.platform.displayName) Status") {
             guard let account else { return }
             Task {
@@ -445,14 +489,14 @@ struct ComposerView: View {
           .buttonStyle(.bordered)
           .controlSize(.small)
         }
-        if attempt.state == .authorizationExpired {
+        if !usesBrowser(composition) && attempt.state == .authorizationExpired {
           Button("Reconnect \(attempt.platform.displayName)") {
             studio.selectedDestination = .accounts
           }
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
         }
-        if attempt.state == .rejected {
+        if account != nil && attempt.state == .rejected {
           Button("Retry \(attempt.platform.displayName)") {
             guard let account else { return }
             Task {
@@ -535,9 +579,9 @@ struct ComposerView: View {
           .frame(width: 28, height: 28)
           .overlay(Image(systemName: composition.platform.symbolName).font(.caption).foregroundStyle(Color.accentColor))
         VStack(alignment: .leading, spacing: 1) {
-          Text(account?.displayName ?? "FineText")
+          Text(usesBrowser(composition) ? "X" : account?.displayName ?? "Choose account")
             .font(.caption.weight(.semibold))
-          Text("\(account?.handle ?? "@finetext") · \(composition.visibility.displayName)")
+          Text(usesBrowser(composition) ? "Browser account" : "\(account?.handle ?? composition.platform.displayName) · \(composition.visibility.displayName)")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
@@ -549,11 +593,16 @@ struct ComposerView: View {
           .font(.subheadline.weight(.semibold))
       }
 
-      Text(composition.caption.trimmed.isEmpty ? "Your platform preview updates live as you type." : composition.caption)
+      let caption = composition.platform == .x ? XPublishingConnector.composedText(for: PlatformCompositionSnapshot(composition)) : composition.caption
+      Text(caption.trimmed.isEmpty ? "Your platform preview updates live as you type." : caption)
         .font(.callout)
         .lineLimit(8)
 
-      if let first = media.first {
+      if usesBrowser(composition) && !media.isEmpty {
+        Label("Attach media manually on X", systemImage: "paperclip")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else if let first = media.first {
         ZStack {
           RoundedRectangle(cornerRadius: 8)
             .fill(Color.secondary.opacity(0.14))
@@ -587,9 +636,7 @@ struct ComposerView: View {
   // MARK: - Footer
 
   private var footerActionBar: some View {
-    let eligibleSelected = activeCompositions.filter { comp in
-      comp.selectedForPublish && !issuesFor(comp).contains { $0.severity == .blocker }
-    }
+    let selected = directCompositions.filter(\.selectedForPublish)
     return HStack(spacing: 10) {
       if let comp = selectedComposition {
         Button("Export \(comp.platform.displayName)") {
@@ -606,14 +653,32 @@ struct ComposerView: View {
 
       Spacer()
 
-      Button {
-        showPublishConfirmSheet = true
-      } label: {
-        Label("Publish Selected (\(eligibleSelected.count))", systemImage: "paperplane.fill")
+      if let comp = selectedComposition, usesBrowser(comp) {
+        let url = XPublishingConnector.shareURL(for: PlatformCompositionSnapshot(comp))
+        Button {
+          guard let url, NSWorkspace.shared.open(url) else {
+            studio.showOverlay("Couldn’t open X in your browser", symbol: "exclamationmark.triangle", isError: true)
+            return
+          }
+          studio.showOverlay("Finish posting in your browser", symbol: "safari")
+        } label: {
+          Label("Share to X", systemImage: "arrow.up.right.square")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(url == nil)
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.large)
-      .disabled(eligibleSelected.isEmpty || !studio.storageHealth.isPersistent)
+
+      if !selected.isEmpty || selectedComposition.map(usesBrowser) != true {
+        Button {
+          showPublishConfirmSheet = true
+        } label: {
+          Label("Review & Publish (\(selected.count))", systemImage: "paperplane.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(selected.isEmpty || !studio.storageHealth.isPersistent)
+      }
     }
     .padding(.horizontal, 18)
     .padding(.vertical, 12)
@@ -644,14 +709,22 @@ struct ComposerView: View {
   }
 
   private func accountFor(_ comp: PlatformComposition) -> PublishingAccount? {
-    if let id = comp.accountID, let acct = studio.accounts.first(where: { $0.id == id }) {
-      return acct
+    if comp.platform == .x {
+      guard let id = directXAccounts[comp.id] else { return nil }
+      return studio.accounts.first { $0.platform == .x && $0.id == id }
     }
-    return studio.accounts.first { $0.platform == comp.platform }
+    return studio.accounts.publishingAccount(for: comp.platform, id: comp.accountID)
+  }
+
+  private func selectAccount(_ id: UUID, for comp: PlatformComposition) {
+    guard comp.accountID != id else { return }
+    comp.prepareForEdit()
+    comp.accountID = id
+    try? studio.context.save()
   }
 
   private func issuesFor(_ comp: PlatformComposition) -> [CompositionValidationIssue] {
-    let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+    let attached = usesBrowser(comp) ? [] : studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
     return studio.publishingService.validate(composition: comp, mediaAssets: attached, account: accountFor(comp))
   }
 
@@ -689,7 +762,7 @@ struct ComposerView: View {
         caption: draft.originalText.trimmed.isEmpty ? "Today we're launching FineText flows across platforms." : draft.originalText
       )
       comp.selectedForPublish = (platform == .x)
-      comp.accountID = studio.accounts.first(where: { $0.platform == platform })?.id
+      comp.accountID = studio.accounts.publishingAccount(for: platform, id: nil)?.id
       studio.context.insert(comp)
     }
     try? studio.context.save()
@@ -743,84 +816,79 @@ struct PublishConfirmationSheet: View {
   let accounts: [PublishingAccount]
   let mediaAssets: [MediaAsset]
   let publishingService: PublishingService
-  let onConfirm: ([PlatformComposition]) -> Void
+  let onConfirm: ([(composition: PlatformComposition, accountID: UUID)]) -> Void
+  @State private var choices: [UUID: UUID] = [:]
+
+  private struct Destination: Identifiable {
+    let composition: PlatformComposition
+    let account: PublishingAccount?
+    let blocker: String?
+    var id: UUID { composition.id }
+  }
+
+  private var destinations: [Destination] {
+    compositions.filter(\.selectedForPublish).map { comp in
+      let account = accounts.publishingAccount(for: comp.platform, id: choices[comp.id] ?? comp.accountID)
+      let attached = mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+      let blocker = publishingService.validate(composition: comp, mediaAssets: attached, account: account)
+        .first { $0.severity == .blocker }
+      return Destination(composition: comp, account: account, blocker: blocker?.message)
+    }
+  }
 
   var body: some View {
-    let selected = compositions.filter(\.selectedForPublish)
-    var eligible: [(PlatformComposition, PublishingAccount)] = []
-    var excluded: [(PlatformComposition, String)] = []
-
-    for comp in selected {
-      let account = accounts.first(where: { $0.id == comp.accountID }) ?? accounts.first(where: { $0.platform == comp.platform })
-      let attached = mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
-      let blockers = publishingService.validate(composition: comp, mediaAssets: attached, account: account).filter { $0.severity == .blocker }
-      if let account, blockers.isEmpty {
-        eligible.append((comp, account))
-      } else {
-        excluded.append((comp, blockers.first?.message ?? "No connected account"))
-      }
+    let rows = destinations
+    let eligible = rows.compactMap { row -> (PlatformComposition, UUID)? in
+      guard let account = row.account, row.blocker == nil else { return nil }
+      return (row.composition, account.id)
     }
-
-    return VStack(spacing: 0) {
+    VStack(spacing: 0) {
       HStack {
-        Text("Publish \(eligible.count) post\(eligible.count == 1 ? "" : "s")?")
-          .font(.headline)
+        Text("Confirm Publishing").font(.headline)
         Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
       }
       .padding(18)
-
       Divider()
-
-      VStack(alignment: .leading, spacing: 14) {
-        if !eligible.isEmpty {
-          VStack(spacing: 8) {
-            ForEach(eligible, id: \.0.id) { comp, account in
-              HStack {
-                Label(comp.platform.displayName, systemImage: comp.platform.symbolName)
-                  .font(.callout.weight(.semibold))
-                  .frame(width: 110, alignment: .leading)
-                Text(account.handle).foregroundStyle(.secondary)
-                Spacer()
-                Text(comp.visibility.displayName).font(.caption).foregroundStyle(.secondary)
-                Text("\(comp.mediaAssetIDs.count) media")
-                  .font(.caption.monospacedDigit())
-                  .foregroundStyle(.secondary)
+      Form {
+        ForEach(rows) { row in
+          let comp = row.composition
+          let options = accounts.filter { $0.platform == comp.platform }
+          Section {
+            Picker(selection: Binding(
+              get: { row.account?.id },
+              set: { choices[comp.id] = $0 }
+            )) {
+              if row.account == nil {
+                Text(options.isEmpty ? "No connected account" : "Choose account…").tag(nil as UUID?)
               }
-              .padding(10)
-              .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+              ForEach(options) { account in
+                Text(account.accountLabel).tag(Optional(account.id))
+              }
+            } label: {
+              Label(comp.platform.displayName, systemImage: comp.platform.symbolName)
+                .fontWeight(.semibold)
+            }
+            .disabled(options.isEmpty)
+          } footer: {
+            if let reason = row.blocker {
+              Label("Excluded · \(reason)", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+            } else {
+              Text("\(comp.visibility.displayName) · \(comp.mediaAssetIDs.count) media\(comp.platform == .x ? " · Metered API" : "")")
             }
           }
         }
-
-        if !excluded.isEmpty {
-          VStack(alignment: .leading, spacing: 6) {
-            Text("Excluded destinations")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.orange)
-            ForEach(excluded, id: \.0.id) { comp, reason in
-              Text("• \(comp.platform.displayName): \(reason)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-          }
-        }
-
-        Text("This will publish immediately to the confirmed accounts above.")
+      }
+      .formStyle(.grouped)
+      Divider()
+      HStack {
+        Text("Publishes immediately to the selected accounts.")
           .font(.callout)
           .foregroundStyle(.secondary)
-
         Spacer()
-      }
-      .padding(18)
-
-      Divider()
-
-      HStack {
-        Spacer()
-        Button("Cancel") { dismiss() }
-          .keyboardShortcut(.cancelAction)
         Button("Publish \(eligible.count) Post\(eligible.count == 1 ? "" : "s")") {
-          onConfirm(eligible.map(\.0))
+          onConfirm(eligible)
           dismiss()
         }
         .buttonStyle(.borderedProminent)
@@ -829,7 +897,7 @@ struct PublishConfirmationSheet: View {
       }
       .padding(16)
     }
-    .frame(minWidth: 480, minHeight: 380)
+    .frame(width: 540, height: min(610, 270 + CGFloat(max(0, rows.count - 1)) * 100))
   }
 }
 

@@ -4,21 +4,29 @@ import RxAgentSDK
 /// Stable legacy IDs continue to mean the CLI's configured default.
 enum CLIModels {
   static func explicitModel(_ id: String) -> String? {
-    ["codex-text", "claude-code-text", "codex-image"].contains(id) ? nil : id
+    ["codex-text", "claude-code-text", "codex-image", "agent-default"].contains(id) ? nil : id
   }
 }
 
 enum AgentTextSession {
   static func codex(_ install: CodexInstall) -> CodexClient {
-    CodexClient(binaryPath: install.executable.path, approvalPolicy: .untrusted, sandbox: .readOnly,
-                environment: CodexLocator.environment(for: install.executable))
+    codex(executable: install.executable, accountDirectory: nil)
+  }
+
+  static func codex(executable: URL, accountDirectory: URL?) -> CodexClient {
+    CodexClient(binaryPath: executable.path, accountDirectory: accountDirectory, approvalPolicy: .untrusted, sandbox: .readOnly,
+                environment: CodexLocator.environment(for: executable))
   }
 
   static func claude(_ install: ClaudeCodeInstall) -> ClaudeCodeClient {
-    ClaudeCodeClient(binaryPath: install.executable.path,
+    claude(executable: install.executable, accountDirectory: nil)
+  }
+
+  static func claude(executable: URL, accountDirectory: URL?) -> ClaudeCodeClient {
+    ClaudeCodeClient(binaryPath: executable.path, accountDirectory: accountDirectory,
                      extraArguments: ["--no-session-persistence", "--tools", "", "--disable-slash-commands",
                                       "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"],
-                     environment: ClaudeCodeLocator.environment(for: install.executable), preapprovedTools: [])
+                     environment: ClaudeCodeLocator.environment(for: executable), preapprovedTools: [])
   }
 
   /// A new SDK client and thread per writing request prevent drafts sharing context.
@@ -51,6 +59,8 @@ enum AgentTextSession {
         case .textDelta(let delta):
           reply += delta
           await onDelta(delta)
+        case .permissionRequested:
+          throw APIError.http(0, "This analysis cannot grant tool permissions.")
         case .failed(let error):
           if error == .cancelled { throw CancellationError() }
           throw APIError.http(0, error.description)
@@ -71,5 +81,25 @@ enum AgentTextSession {
     } onCancel: {
       Task { await client.cancel(turn: request.turnID) }
     }
+  }
+}
+
+@MainActor enum FineTextAgents {
+  static let manager = AgentClientManager()
+
+  static func client(_ id: AgentClientID) throws -> any AgentClient {
+    let path = manager.readiness(for: id).executablePath
+    if id == .codex, let path {
+      return AgentTextSession.codex(executable: URL(fileURLWithPath: path),
+                                    accountDirectory: manager.activeAccountDirectory(for: .codex))
+    }
+    if id == .claudeCode, let path {
+      return AgentTextSession.claude(executable: URL(fileURLWithPath: path),
+                                     accountDirectory: manager.activeAccountDirectory(for: .claude))
+    }
+    guard let client = try manager.client(for: id) else {
+      throw APIError.http(0, "Check the selected client in Settings → Coding Agents.")
+    }
+    return client
   }
 }

@@ -1,23 +1,41 @@
 import SwiftUI
 
-/// Section 5 Accounts & Permissions screen showing independent Publishing and Analytics states
-/// across all seven platforms, OAuth PKCE connection sheet, and metered API refresh budget controls.
 struct AccountsView: View {
+  private enum Filter: String, CaseIterable {
+    case all = "All", live = "Live", demo = "Demo"
+
+    func includes(_ account: PublishingAccount) -> Bool {
+      self == .all || account.isSimulated == (self == .demo)
+    }
+  }
+
   @Environment(StudioController.self) private var studio
+  @State private var filter = Filter.all
   @State private var showConnectSheet = false
-  @State private var pendingDisconnect: PublishingAccount?
+  @State private var showSetupSheet = false
+  @State private var selectedAccount: PublishingAccount?
+  @State private var renewingAccountID: UUID?
 
   var body: some View {
-    VStack(spacing: 0) {
-      HStack {
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Accounts & Permissions")
-            .font(.headline)
-          Text("Publishing and analytics permissions are managed independently. Tokens are stored in macOS Keychain.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+    let accounts = studio.accounts.filter(filter.includes)
+    VStack(spacing: 18) {
+      HStack(spacing: 12) {
+        Picker("Accounts", selection: $filter) {
+          ForEach(Filter.allCases, id: \.self) { option in
+            Text("\(option.rawValue)  \(studio.accounts.filter(option.includes).count)").tag(option)
+          }
         }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+
         Spacer()
+
+        Button {
+          showSetupSheet = true
+        } label: {
+          Label("API Setup", systemImage: "key")
+        }
         Button {
           showConnectSheet = true
         } label: {
@@ -25,259 +43,373 @@ struct AccountsView: View {
         }
         .buttonStyle(.borderedProminent)
       }
-      .padding(.horizontal, 18)
-      .padding(.vertical, 12)
-      .background(.bar)
+      .controlSize(.large)
 
-      Divider()
+      if accounts.isEmpty {
+        ContentUnavailableView(
+          filter == .demo ? "No Demo Accounts" : "No Accounts Connected",
+          systemImage: "person.crop.circle",
+          description: Text(filter == .demo
+            ? "Switch to All to see your connected accounts."
+            : "Choose Connect Account to start publishing and tracking analytics.")
+        )
+      } else {
+        GeometryReader { geometry in
+          // Reserve room for the handle before expanding the status columns.
+          let extra = min(50, max(0, (geometry.size.width - 740) / 4))
+          ScrollView {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 0) {
+              GridRow {
+                Text("Account").frame(maxWidth: .infinity, alignment: .leading)
+                Text("Publishing").frame(width: 110 + extra, alignment: .leading)
+                Text("Analytics").frame(width: 90 + extra, alignment: .leading)
+                Text("Refresh").frame(width: 90 + extra * 0.7, alignment: .leading)
+                Color.clear.frame(width: 90, height: 1).gridColumnAlignment(.trailing)
+              }
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(.secondary)
+              .padding(.vertical, 12)
 
-      ScrollView {
-        VStack(alignment: .leading, spacing: 20) {
-          // Accounts Table
-          VStack(spacing: 0) {
-            HStack {
-              Text("Platform").frame(width: 110, alignment: .leading)
-              Text("Account").frame(width: 150, alignment: .leading)
-              Text("Publishing").frame(width: 130, alignment: .leading)
-              Text("Analytics").frame(width: 120, alignment: .leading)
-              Text("Refresh").frame(width: 110, alignment: .leading)
-              Spacer()
-              Text("Actions").frame(width: 140, alignment: .trailing)
+              ForEach(accounts) { account in
+                Divider().gridCellUnsizedAxes(.horizontal)
+                accountRow(account)
+              }
             }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.background.secondary)
-
-            Divider()
-
-            ForEach(studio.accounts) { account in
-              accountRow(account)
-              Divider()
-            }
+            .padding(.horizontal, 18)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.separator.opacity(0.6)))
           }
-          .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-          .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
-
-          // Metered API Refresh Budget Controls (Section 5 mockup)
-          meteredBudgetCard
-
-          // Official connector availability & documentation status
-          connectorCapabilitiesCard
         }
-        .padding(24)
       }
+    }
+    .padding(22)
+    .frame(maxWidth: 1150, maxHeight: .infinity, alignment: .top)
+    .sheet(isPresented: $showSetupSheet) {
+      APISetupSheet()
+    }
+    .sheet(item: $selectedAccount) { account in
+      AccountSettingsSheet(account: account)
     }
     .sheet(isPresented: $showConnectSheet) {
-      ConnectAccountSheet { newAccount, accessToken in
-        studio.context.insert(newAccount)
-        OAuthPKCEHelper.storeTokens(for: newAccount, accessToken: accessToken)
-        try? studio.context.save()
-        studio.reloadAll()
-        studio.showOverlay("Connected \(newAccount.platform.displayName) (\(newAccount.handle))", symbol: "checkmark.circle")
-      }
-    }
-    .confirmationDialog(
-      "Disconnect \(pendingDisconnect?.handle ?? "")?",
-      isPresented: Binding(
-        get: { pendingDisconnect != nil },
-        set: { if !$0 { pendingDisconnect = nil } }
-      ),
-      titleVisibility: .visible
-    ) {
-      Button("Disconnect", role: .destructive) {
-        if let acct = pendingDisconnect {
-          OAuthPKCEHelper.clearTokens(for: acct)
-          studio.context.delete(acct)
-          try? studio.context.save()
+      ConnectAccountSheet { result, alias in
+        let account = PublishingAccount(
+          platform: result.platform,
+          handle: result.handle,
+          displayName: result.displayName,
+          alias: alias,
+          accountKind: result.accountKind,
+          remoteAccountID: result.remoteAccountID,
+          grantedScopes: result.grantedScopes,
+          publishingPermission: result.publishingPermission,
+          analyticsPermission: result.analyticsPermission,
+          tokenExpiresAt: result.expiresAt,
+          isSimulated: false
+        )
+        account.lastVerifiedAt = .now
+        studio.context.insert(account)
+        do {
+          try studio.context.save()
+          OAuthPKCEHelper.storeTokens(
+            for: account,
+            accessToken: result.accessToken,
+            refreshToken: result.refreshToken
+          )
           studio.reloadAll()
-          studio.showOverlay("Disconnected \(acct.platform.displayName) & cleared Keychain tokens", symbol: "key.slash")
+          if filter == .demo { filter = .all }
+          studio.showOverlay("Connected \(account.platform.displayName) (\(account.handle))", symbol: "checkmark.circle")
+        } catch {
+          studio.context.delete(account)
+          studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
         }
-        pendingDisconnect = nil
       }
-    } message: {
-      Text("Local drafts and permitted historical metrics remain stored on this Mac. OAuth tokens will be removed from macOS Keychain.")
     }
   }
 
   private func accountRow(_ account: PublishingAccount) -> some View {
-    HStack {
-      Label(account.platform.displayName, systemImage: account.platform.symbolName)
-        .font(.callout.weight(.semibold))
-        .frame(width: 110, alignment: .leading)
-
-      VStack(alignment: .leading, spacing: 1) {
-        Text(account.handle).font(.callout)
-        Text(account.accountKind).font(.caption2).foregroundStyle(.secondary)
+    let publishing = account.publishingPermission
+    let analytics = account.analyticsPermission
+    return GridRow {
+      Button {
+        selectedAccount = account
+      } label: {
+        AccountIdentity(account: account)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(Rectangle())
       }
-      .frame(width: 150, alignment: .leading)
+      .buttonStyle(.plain)
+      .disabled(renewingAccountID == account.id)
 
-      Label(
-        account.publishingPermission.displayName,
-        systemImage: account.publishingPermission.canDirectPublish ? "checkmark.circle.fill" : "clock.badge.exclamationmark"
-      )
-      .font(.caption)
-      .foregroundStyle(account.publishingPermission.canDirectPublish ? .green : .orange)
-      .frame(width: 130, alignment: .leading)
+      permission(publishing.displayName, active: publishing.canDirectPublish, warning: !publishing.canDirectPublish)
+      permission(analytics.displayName, active: analytics.canCollectAnalytics, warning: analytics == .expired || analytics == .revoked)
 
-      Label(
-        account.analyticsPermission.displayName,
-        systemImage: account.analyticsPermission.canCollectAnalytics ? "checkmark.circle.fill" : (account.analyticsPermission == .expired ? "exclamationmark.triangle.fill" : "minus.circle")
-      )
-      .font(.caption)
-      .foregroundStyle(account.analyticsPermission.canCollectAnalytics ? .green : (account.analyticsPermission == .expired ? .orange : .secondary))
-      .frame(width: 120, alignment: .leading)
-
-      Picker("Refresh", selection: Binding(
-        get: { account.refreshPolicy },
-        set: { policy in
-          account.refreshPolicy = policy
-          account.autoRefreshEnabled = (policy == .auto || policy == .interval6h)
-          try? studio.context.save()
-          studio.reloadAll()
-        }
-      )) {
-        ForEach(AnalyticsRefreshPolicy.allCases) { p in Text(p.displayName).tag(p) }
-      }
-      .labelsHidden()
-      .frame(width: 105)
-
-      Spacer()
-
-      HStack(spacing: 6) {
-        if account.publishingPermission == .expired || account.analyticsPermission == .expired {
-          Button("Renew") {
-            account.publishingPermission = .direct
-            account.analyticsPermission = .active
-            account.lastVerifiedAt = .now
-            OAuthPKCEHelper.storeTokens(for: account, accessToken: "renewed_\(UUID().uuidString)")
-            try? studio.context.save()
-            studio.reloadAll()
-            studio.showOverlay("Renewed \(account.platform.displayName) OAuth authorization", symbol: "checkmark.seal.fill")
-          }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
-        }
-        Button(role: .destructive) {
-          pendingDisconnect = account
-        } label: {
-          Image(systemName: "trash")
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-      }
-      .frame(width: 140, alignment: .trailing)
-    }
-    .padding(.horizontal, 14)
-    .padding(.vertical, 10)
-  }
-
-  private var meteredBudgetCard: some View {
-    let meteredAccounts = studio.accounts.filter(\.isMetered)
-    return VStack(alignment: .leading, spacing: 12) {
-      Text("METERED API REFRESH")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(.secondary)
-
-      if let xAccount = meteredAccounts.first {
-        Toggle("Limit automatic requests (\(xAccount.platform.displayName) · \(xAccount.handle))", isOn: Binding(
-          get: { xAccount.autoRefreshEnabled },
-          set: { enabled in
-            xAccount.autoRefreshEnabled = enabled
-            xAccount.refreshPolicy = enabled ? .interval6h : .manual
-            try? studio.context.save()
-            studio.reloadAll()
-          }
-        ))
-
-        HStack(spacing: 14) {
-          Picker("Monthly request limit", selection: Binding(
-            get: { xAccount.monthlyRequestBudget },
-            set: { val in
-              xAccount.monthlyRequestBudget = val
-              try? studio.context.save()
-              studio.reloadAll()
-            }
-          )) {
-            Text("100 requests / month").tag(100)
-            Text("250 requests / month").tag(250)
-            Text("500 requests / month").tag(500)
-            Text("1,000 requests / month").tag(1000)
-          }
-          .frame(width: 240)
-
-          Text("Used: \(xAccount.monthlyRequestsUsed) / \(xAccount.monthlyRequestBudget)")
+      VStack(alignment: .leading, spacing: 4) {
+        Text(account.refreshPolicy.displayName)
+          .foregroundStyle(account.refreshPolicy == .off ? .secondary : .primary)
+        if account.isMetered {
+          Text("\(account.monthlyRequestsUsed) / \(account.monthlyRequestBudget) used")
             .font(.caption.monospacedDigit())
-            .foregroundStyle(xAccount.isBudgetExhausted ? .red : .secondary)
-
-          Spacer()
-
-          Toggle("Manual refresh only", isOn: Binding(
-            get: { !xAccount.autoRefreshEnabled },
-            set: { manualOnly in
-              xAccount.autoRefreshEnabled = !manualOnly
-              xAccount.refreshPolicy = manualOnly ? .manual : .interval6h
-              try? studio.context.save()
-              studio.reloadAll()
-            }
-          ))
+            .foregroundStyle(account.isBudgetExhausted ? Color.orange : .secondary)
         }
-      } else {
-        Text("Metered connectors (such as X) default to manual refresh until you enable automatic collection with a monthly request budget.")
-          .font(.callout)
-          .foregroundStyle(.secondary)
+      }
+
+      HStack(spacing: 10) {
+        if !account.isSimulated && (publishing == .expired || analytics == .expired) {
+          Button("Renew") {
+            Task { await renewAccount(account) }
+          }
+          .controlSize(.small)
+          .disabled(renewingAccountID != nil)
+        }
+        Button {
+          selectedAccount = account
+        } label: {
+          Image(systemName: "slider.horizontal.3")
+            .frame(width: 26, height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .help("Manage \(account.platform.displayName) account")
+        .accessibilityLabel("Manage \(account.platform.displayName) \(account.handle)")
+        .disabled(renewingAccountID == account.id)
       }
     }
-    .padding(16)
-    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
+    .padding(.vertical, 14)
   }
 
-  private var connectorCapabilitiesCard: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("PLATFORM CONNECTOR CAPABILITIES")
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(.secondary)
-
-      ForEach(PublishingPlatform.allCases) { platform in
-        let cap = studio.publishingService.registry.connector(for: platform).capabilities
-        HStack(alignment: .top, spacing: 12) {
-          Label(platform.displayName, systemImage: platform.symbolName)
-            .font(.callout.weight(.medium))
-            .frame(width: 110, alignment: .leading)
-          Text(cap.availabilityNote)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-          Spacer()
-          if let docs = URL(string: cap.officialDocsURL) {
-            Link("API Docs", destination: docs)
-              .font(.caption)
-          }
-        }
-      }
+  private func permission(_ title: String, active: Bool, warning: Bool) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: active ? "checkmark.circle.fill" : warning ? "exclamationmark.triangle.fill" : "minus.circle")
+        .foregroundStyle(active ? Color.green : warning ? .orange : .secondary)
+      Text(title).foregroundStyle(active || warning ? .primary : .secondary)
     }
-    .padding(16)
-    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
+    .font(.callout)
+  }
+
+  private func renewAccount(_ account: PublishingAccount) async {
+    renewingAccountID = account.id
+    defer { renewingAccountID = nil }
+    studio.showOverlay("Renewing \(account.platform.displayName) access…", symbol: "arrow.clockwise", isWorking: true)
+    do {
+      let result = try await SocialOAuthService.authorize(
+        platform: account.platform,
+        grantPublishing: true,
+        grantAnalytics: true
+      )
+      try result.validateIdentity(in: studio.accounts, renewing: account)
+      account.handle = result.handle
+      account.displayName = result.displayName
+      account.accountKind = result.accountKind
+      account.grantedScopes = result.grantedScopes
+      account.publishingPermission = result.publishingPermission
+      account.analyticsPermission = result.analyticsPermission
+      account.tokenExpiresAt = result.expiresAt
+      account.isSimulated = false
+      account.lastVerifiedAt = .now
+      OAuthPKCEHelper.storeTokens(
+        for: account,
+        accessToken: result.accessToken,
+        refreshToken: result.refreshToken
+      )
+      try studio.context.save()
+      studio.reloadAll()
+      studio.showOverlay("Renewed \(account.platform.displayName) OAuth authorization", symbol: "checkmark.seal.fill")
+    } catch SocialOAuthError.userCancelled {
+      studio.clearOverlay()
+    } catch {
+      studio.showOverlay("Renew failed: \(error.localizedDescription)", symbol: "exclamationmark.triangle.fill", isError: true)
+    }
   }
 }
 
-/// Full-height macOS sheet for connecting a platform account via OAuth PKCE (stored in Keychain).
-struct ConnectAccountSheet: View {
-  @Environment(\.dismiss) private var dismiss
-  @State private var platform: PublishingPlatform = .x
-  @State private var handle = ""
-  @State private var displayName = ""
-  @State private var accountKind = "Brand"
-  @State private var grantPublishing = true
-  @State private var grantAnalytics = true
-  let onConnect: (PublishingAccount, String) -> Void
+private struct PlatformIcon: View {
+  let platform: PublishingPlatform
+
+  private var tint: Color {
+    switch platform {
+    case .x, .threads: .primary
+    case .instagram: .pink
+    case .facebook: .blue
+    case .linkedin: .indigo
+    case .youtube: .red
+    case .tiktok: .teal
+    }
+  }
 
   var body: some View {
-    let pkce = OAuthPKCEHelper.generatePKCE()
+    Image(systemName: platform.symbolName)
+      .font(.system(size: 17, weight: .medium))
+      .foregroundStyle(tint)
+      .frame(width: 36, height: 36)
+      .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+      .accessibilityHidden(true)
+  }
+}
 
-    return VStack(spacing: 0) {
+private struct AccountIdentity: View {
+  let account: PublishingAccount
+
+  var body: some View {
+    HStack(spacing: 12) {
+      PlatformIcon(platform: account.platform)
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 7) {
+          Text(account.accountLabel).font(.headline).lineLimit(1).truncationMode(.middle)
+          Text(account.isSimulated ? "Demo" : "Live")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(account.isSimulated ? Color.secondary : .green)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background((account.isSimulated ? Color.secondary : .green).opacity(0.12), in: Capsule())
+            .fixedSize()
+        }
+        Text("\(account.platform.displayName) · \(account.accountKind)")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+      }
+    }
+    .help(account.accountLabel)
+  }
+}
+
+private struct AccountSettingsSheet: View {
+  @Environment(StudioController.self) private var studio
+  @Environment(\.dismiss) private var dismiss
+  let account: PublishingAccount
+  @State private var alias: String
+  @State private var policy: AnalyticsRefreshPolicy
+  @State private var budget: Int
+  @State private var confirmDisconnect = false
+  @State private var errorMessage: String?
+
+  init(account: PublishingAccount) {
+    self.account = account
+    _alias = State(initialValue: account.alias ?? "")
+    _policy = State(initialValue: account.refreshPolicy)
+    _budget = State(initialValue: account.monthlyRequestBudget)
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        AccountIdentity(account: account)
+        Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+      .padding(20)
+      Divider()
+      Form {
+        TextField("Alias", text: $alias, prompt: Text("Optional, only visible in FineText"))
+        Section("Permissions") {
+          LabeledContent("Publishing", value: account.publishingPermission.displayName)
+          LabeledContent("Analytics", value: account.analyticsPermission.displayName)
+        }
+        Section("Analytics refresh") {
+          Picker("Schedule", selection: $policy) {
+            ForEach(AnalyticsRefreshPolicy.allCases) { policy in
+              Text(policy.displayName).tag(policy)
+            }
+          }
+          if account.isMetered {
+            Picker("Monthly request limit", selection: $budget) {
+              ForEach([100, 250, 500, 1000], id: \.self) { limit in
+                Text("\(limit) requests").tag(limit)
+              }
+            }
+            ProgressView(value: Double(min(account.monthlyRequestsUsed, budget)), total: Double(budget)) {
+              Text("\(account.monthlyRequestsUsed) of \(budget) requests used")
+            }
+            .font(.callout)
+            .tint(account.monthlyRequestsUsed >= budget ? .orange : .accentColor)
+            Text("Automatic refresh pauses at the limit. You can still refresh manually.")
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+      .formStyle(.grouped)
+      Divider()
+      HStack {
+        Button("Disconnect…", role: .destructive) { confirmDisconnect = true }
+          .confirmationDialog("Disconnect \(account.handle) from \(account.platform.displayName)?",
+                              isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { disconnect() }
+          } message: {
+            Text("FineText will remove the OAuth tokens from Keychain. Drafts and permitted historical metrics will stay on this Mac.")
+          }
+        Spacer()
+        Button("Save Changes") { save() }
+          .keyboardShortcut(.defaultAction)
+          .disabled(alias.trimmed == (account.alias ?? "") && policy == account.refreshPolicy && budget == account.monthlyRequestBudget)
+      }
+      .padding(16)
+    }
+    .frame(width: 510, height: 575)
+    .alert("Account update failed", isPresented: Binding(
+      get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+    )) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(errorMessage ?? "")
+    }
+  }
+
+  private func save() {
+    do {
+      try studio.context.save()
+      try studio.context.transaction {
+        account.alias = alias.trimmed.isEmpty ? nil : alias.trimmed
+        account.refreshPolicy = policy
+        account.autoRefreshEnabled = policy == .auto || policy == .interval6h
+        account.monthlyRequestBudget = budget
+      }
+      dismiss()
+      studio.showOverlay("Saved account settings for \(account.handle)", symbol: "checkmark.circle")
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  private func disconnect() {
+    let snapshot = PublishingAccountSnapshot(account)
+    do {
+      try studio.context.save()
+      try studio.context.transaction { studio.context.delete(account) }
+      if !snapshot.isSimulated { OAuthPKCEHelper.clearTokens(for: snapshot) }
+      dismiss()
+      studio.reloadAll()
+      studio.showOverlay("Disconnected \(snapshot.handle) from \(snapshot.platform.displayName)", symbol: "key.slash")
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+}
+
+/// Full-height macOS sheet for connecting a platform account via live OAuth 2.0 PKCE.
+struct ConnectAccountSheet: View {
+  @Environment(StudioController.self) private var studio
+  @Environment(\.dismiss) private var dismiss
+  @State private var platform: PublishingPlatform = .x
+  @State private var alias = ""
+  @State private var grantPublishing = true
+  @State private var grantAnalytics = true
+  @State private var isAuthorizing = false
+  @State private var errorMessage: String?
+
+  @State private var showSetupSheet = false
+  let onConnect: (OAuthAuthorizationResult, String?) -> Void
+
+  private var isMissingDirectClientID: Bool {
+    switch platform {
+    case .x: OAuthAppConfig.xClientID.isEmpty
+    case .youtube: OAuthAppConfig.youtubeClientID.isEmpty
+    default: false
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
       HStack {
         Text("Connect Publishing Account")
           .font(.headline)
@@ -294,17 +426,31 @@ struct ConnectAccountSheet: View {
             Label(p.displayName, systemImage: p.symbolName).tag(p)
           }
         }
-        TextField("Handle (e.g. @finetext)", text: $handle)
-        TextField("Display Name", text: $displayName)
-        TextField("Account Type (e.g. Professional, Managed Page)", text: $accountKind)
+
+        Section {
+          TextField("Alias", text: $alias, prompt: Text("e.g. Studio or Personal"))
+        } footer: {
+          Text("Optional. Only visible in FineText. You can connect multiple accounts on the same platform.")
+        }
+
         Section("Requested Permissions") {
           Toggle("Direct Publishing", isOn: $grantPublishing)
           Toggle("Analytics & Insights", isOn: $grantAnalytics)
         }
-        Section("OAuth PKCE Security") {
-          Text("Challenge: \(pkce.challenge.prefix(22))… · Credentials stored in macOS Keychain.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+
+        if isMissingDirectClientID {
+          Section {
+            Label("Add the \(platform.displayName) client ID in API Setup to continue.", systemImage: "key")
+              .foregroundStyle(.secondary)
+          }
+        }
+
+        if let errorMessage {
+          Section {
+            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+              .font(.caption)
+              .foregroundStyle(.red)
+          }
         }
       }
       .formStyle(.grouped)
@@ -312,28 +458,177 @@ struct ConnectAccountSheet: View {
       Divider()
 
       HStack {
+        Button("API Setup…") {
+          showSetupSheet = true
+        }
+        .buttonStyle(.bordered)
+
         Spacer()
-        Button("Authorize & Connect") {
-          let resolvedHandle = handle.trimmed.isEmpty ? "@\(platform.rawValue)_account" : handle.trimmed
-          let resolvedName = displayName.trimmed.isEmpty ? resolvedHandle : displayName.trimmed
-          let pubPerm: AccountPublishingPermission = platform == .tiktok ? .exportOnly : (grantPublishing ? .direct : .missingPermission)
-          let analyticsPerm: AccountAnalyticsPermission = grantAnalytics ? .active : .noAccess
-          let account = PublishingAccount(
-            platform: platform,
-            handle: resolvedHandle,
-            displayName: resolvedName,
-            accountKind: accountKind.trimmed.isEmpty ? "Account" : accountKind.trimmed,
-            publishingPermission: pubPerm,
-            analyticsPermission: analyticsPerm
-          )
-          onConnect(account, "pkce_token_\(pkce.state)")
-          dismiss()
+
+        Button {
+          Task { await startAuthorization() }
+        } label: {
+          if isAuthorizing {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.small)
+              Text("Authorizing…")
+            }
+          } else {
+            Text("Authorize with \(platform.displayName)")
+          }
         }
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.defaultAction)
+        .disabled(isAuthorizing || isMissingDirectClientID)
       }
       .padding(16)
     }
-    .frame(minWidth: 480, minHeight: 460)
+    .frame(width: 500, height: 550)
+    .sheet(isPresented: $showSetupSheet) {
+      APISetupSheet()
+    }
+    .overlay(alignment: .bottom) {
+      if let overlay = studio.actionOverlay {
+        ActionStatusOverlayView(overlay: overlay).padding(.bottom, 70)
+      }
+    }
+  }
+
+  private func startAuthorization() async {
+    isAuthorizing = true
+    errorMessage = nil
+    defer { isAuthorizing = false }
+    do {
+      let result = try await SocialOAuthService.authorize(
+        platform: platform,
+        grantPublishing: grantPublishing,
+        grantAnalytics: grantAnalytics
+      )
+      try result.validateIdentity(in: studio.accounts)
+      onConnect(result, alias.trimmed.isEmpty ? nil : alias.trimmed)
+      dismiss()
+    } catch SocialOAuthError.userCancelled {
+      // Cancelled cleanly
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+}
+
+private struct APISetupSheet: View {
+  private enum Page { case credentials, documentation }
+
+  @Environment(\.dismiss) private var dismiss
+  @Environment(StudioController.self) private var studio
+  @State private var page = Page.credentials
+  @State private var xClientID = OAuthAppConfig.xClientID
+  @State private var youtubeClientID = OAuthAppConfig.youtubeClientID
+  @State private var youtubeClientSecret = OAuthAppConfig.youtubeClientSecret
+  @State private var brokerBaseURL = OAuthAppConfig.brokerBaseURL
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text("API Setup").font(.title2.bold())
+        Spacer()
+        Picker("API Setup", selection: $page) {
+          Text("Credentials").tag(Page.credentials)
+          Text("Documentation").tag(Page.documentation)
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+      }
+      .padding(20)
+      Divider()
+
+      Form {
+        switch page {
+        case .credentials:
+          Section("X") {
+            TextField("OAuth 2.0 client ID", text: $xClientID)
+            LabeledContent("Callback URI", value: OAuthAppConfig.callbackURI)
+              .textSelection(.enabled)
+          }
+          Section("YouTube") {
+            TextField("Google client ID", text: $youtubeClientID)
+            SecureField("Desktop client secret (optional)", text: $youtubeClientSecret)
+          }
+          Section("Threads, Instagram, Facebook, LinkedIn and TikTok") {
+            TextField("OAuth broker URL", text: $brokerBaseURL)
+          }
+        case .documentation:
+          Section("Desktop apps") {
+            documentation(for: .x, detail: "Register a native public client with the callback URI \(OAuthAppConfig.callbackURI).")
+            documentation(for: .youtube, detail: "Create a Google desktop client. Enable YouTube Data API v3 and YouTube Analytics API.")
+          }
+          Section {
+            VStack(spacing: 8) {
+              ForEach(PublishingPlatform.allCases.filter { $0 != .x && $0 != .youtube }) { platform in
+                documentation(for: platform)
+              }
+            }
+          } header: {
+            Text("OAuth broker")
+          } footer: {
+            Text("These platforms use a shared broker. The default is http://localhost:3000 in Debug and https://finetext.app in Release.")
+          }
+        }
+      }
+      .formStyle(.grouped)
+
+      Divider()
+      HStack {
+        if page == .credentials {
+          Label("Saved in macOS Keychain", systemImage: "lock")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Button(page == .credentials ? "Cancel" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
+        if page == .credentials {
+          Button("Save Credentials") {
+            OAuthAppConfig.xClientID = xClientID
+            OAuthAppConfig.youtubeClientID = youtubeClientID
+            OAuthAppConfig.youtubeClientSecret = youtubeClientSecret
+            OAuthAppConfig.brokerBaseURL = brokerBaseURL
+            dismiss()
+            studio.showOverlay("Saved OAuth credentials to macOS Keychain", symbol: "key.fill")
+          }
+          .keyboardShortcut(.defaultAction)
+        }
+      }
+      .padding(16)
+    }
+    .frame(width: 600, height: 610)
+  }
+
+  private func documentation(for platform: PublishingPlatform, detail: String? = nil) -> some View {
+    let capabilities = studio.publishingService.registry.connector(for: platform).capabilities
+    return HStack(spacing: 12) {
+      if detail != nil {
+        PlatformIcon(platform: platform)
+      } else {
+        Image(systemName: platform.symbolName)
+          .foregroundStyle(.secondary)
+          .frame(width: 24, height: 23)
+      }
+      VStack(alignment: .leading, spacing: 3) {
+        Text(platform.displayName).fontWeight(.medium)
+        if let detail {
+          Text(detail).font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        }
+      }
+      Spacer()
+      if let url = URL(string: capabilities.officialDocsURL) {
+        Link(destination: url) {
+          Label("API Docs", systemImage: "arrow.up.right")
+        }
+        .fixedSize()
+        .accessibilityLabel("\(platform.displayName) API documentation")
+      }
+    }
   }
 }

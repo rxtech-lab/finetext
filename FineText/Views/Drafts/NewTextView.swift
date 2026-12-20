@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NewTextView: View {
   @Environment(StudioController.self) private var studio
+  @State private var checkWriting = false
   @State private var showAddTemporaryBranch = false
 
   var body: some View {
@@ -13,6 +14,7 @@ struct NewTextView: View {
           .frame(minWidth: 280, idealWidth: 310, maxWidth: 380, maxHeight: .infinity)
       }
       .id(draft.id)
+      .sheet(isPresented: $checkWriting) { WritingCheckSheet(draft: draft) }
       .sheet(isPresented: $showAddTemporaryBranch) {
         AddTemporaryBranchSheet { override in
           var branches = draft.temporaryBranches
@@ -41,10 +43,15 @@ struct NewTextView: View {
 
     return VStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 16) {
-        Label("Original text", systemImage: "doc.text")
-          .font(.subheadline.weight(.medium))
-          .foregroundStyle(.secondary)
-          .help("Your original text stays separate from generated versions.")
+        HStack {
+          Label("Original text", systemImage: "doc.text")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.secondary)
+            .help("Your original text stays separate from generated versions.")
+          Spacer()
+          Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
+            .disabled(draft.originalText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
+        }
 
         TextField("Draft title", text: $draft.title)
           .textFieldStyle(.plain)
@@ -101,7 +108,7 @@ struct NewTextView: View {
     let workflow = studio.selectedWorkflow
     let version = workflow?.currentVersion
     let steps = WorkflowExecutionEngine.effectiveSteps(
-      from: version?.steps ?? StarterFlows.multilingualLaunchSteps(),
+      from: version?.steps ?? [],
       enabledPlatforms: draft.enabledPlatforms,
       temporaryBranches: draft.temporaryBranches
     )
@@ -178,7 +185,7 @@ struct NewTextView: View {
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .keyboardShortcut(.return, modifiers: .command)
-      .disabled(draft.originalText.trimmed.isEmpty || draft.enabledPlatforms.isEmpty || !studio.storageHealth.isPersistent)
+      .disabled(version?.steps.isEmpty != false || draft.originalText.trimmed.isEmpty || draft.enabledPlatforms.isEmpty || !studio.storageHealth.isPersistent)
       .padding(.horizontal, 20)
       .frame(minHeight: 66)
     }
@@ -190,12 +197,12 @@ struct NewTextView: View {
       HStack {
         Text("Flow").font(.headline)
         Spacer()
-        Button("Edit Flow") { studio.selectedDestination = .flows }
+        Button(studio.activeWorkflows.isEmpty ? "Browse Flows" : "Edit Flow") { studio.selectedDestination = .flows }
           .buttonStyle(.borderless)
       }
 
       if studio.activeWorkflows.isEmpty {
-        Text("Multilingual Launch").foregroundStyle(.secondary)
+        Text("No saved flows").foregroundStyle(.secondary)
       } else {
         Picker("Saved Flow", selection: Binding(
           get: { studio.selectedWorkflow?.id },

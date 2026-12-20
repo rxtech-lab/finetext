@@ -1,4 +1,5 @@
 import SwiftUI
+import RxAgentSDK
 
 struct SettingsView: View {
   @AppStorage(DefaultsKey.settingsTab) private var tab = SettingsTab.general
@@ -148,87 +149,9 @@ struct StatusOverlay: View {
   }
 }
 
-// MARK: - Claude Code
-
-/// Codex and Claude Code: local CLIs that FineText drives with your existing sign-ins.
 struct CodingAgentsSettingsView: View {
   var body: some View {
-    Form {
-      CodexSettingsSection()
-      ClaudeCodeSettingsSection()
-    }
-    .formStyle(.grouped)
-  }
-}
-
-struct ClaudeCodeSettingsSection: View {
-  @Environment(ProviderStore.self) private var store
-
-  var body: some View {
-    Section {
-      LabeledContent(LocalizableKey.status.string) {
-        if store.detectingClaudeCode {
-          ProgressView().controlSize(.small)
-        } else if let install = store.claudeCode {
-          Label(LocalizableKey.installedVersion.format(install.version), systemImage: "checkmark.circle.fill")
-            .foregroundStyle(.green)
-        } else {
-          Label(LocalizableKey.notFound.string, systemImage: "xmark.circle").foregroundStyle(.secondary)
-        }
-      }
-      if let install = store.claudeCode {
-        LabeledContent(LocalizableKey.location.string) {
-          Text(install.executable.path).font(.caption.monospaced()).textSelection(.enabled)
-            .lineLimit(1).truncationMode(.middle)
-        }
-      }
-      Button(LocalizableKey.detectAgain.string) {
-        Haptics.tap()
-        Task { await store.detectClaudeCode() }
-      }
-      .disabled(store.detectingClaudeCode)
-    } header: {
-      Text("Claude Code")
-    } footer: {
-      Text(LocalizableKey.claudeCodeSetup.string).font(.caption).foregroundStyle(.secondary)
-    }
-  }
-}
-
-// MARK: - Codex
-
-struct CodexSettingsSection: View {
-  @Environment(ProviderStore.self) private var store
-
-  var body: some View {
-    Section {
-      LabeledContent(LocalizableKey.status.string) {
-        if store.detectingCodex {
-          ProgressView().controlSize(.small)
-        } else if let codex = store.codex {
-          Label(LocalizableKey.installedVersion.format(codex.version), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        } else {
-          Label(LocalizableKey.notFound.string, systemImage: "xmark.circle").foregroundStyle(.secondary)
-        }
-      }
-      if let codex = store.codex {
-        LabeledContent(LocalizableKey.location.string) {
-          Text(codex.executable.path).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
-        }
-      }
-      Button(LocalizableKey.detectAgain.string) {
-        Haptics.tap()
-        Task { await store.detectCodex() }
-      }
-      .disabled(store.detectingCodex)
-    } header: {
-      Text("Codex")
-    } footer: {
-      Text(store.codex == nil
-        ? LocalizableKey.installTheCodexCliToRewriteAndGenerateImagesWithYourChatgptPlan.string
-        : LocalizableKey.chooseCodexToRewriteTranslateAndGenerateImagesWithYourCodexSignIn.string)
-        .font(.caption).foregroundStyle(.secondary)
-    }
+    AgentClientSettingsView(manager: FineTextAgents.manager, embedded: true)
   }
 }
 

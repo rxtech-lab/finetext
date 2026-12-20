@@ -1,7 +1,7 @@
 import Foundation
 import SwiftData
 
-/// Supported publishing destinations across the workspace.
+/// Supported publishing destinations and connected email providers across the workspace.
 enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case x
   case threads
@@ -10,8 +10,22 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   case linkedin
   case youtube
   case tiktok
+  case gmail
+  case outlook
 
   var id: String { rawValue }
+
+  var isEmail: Bool {
+    self == .gmail || self == .outlook
+  }
+
+  static var socialPlatforms: [PublishingPlatform] {
+    allCases.filter { !$0.isEmail }
+  }
+
+  static var emailPlatforms: [PublishingPlatform] {
+    [.gmail, .outlook]
+  }
 
   var displayName: String {
     switch self {
@@ -22,6 +36,8 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: "LinkedIn"
     case .youtube: "YouTube"
     case .tiktok: "TikTok"
+    case .gmail: "Gmail"
+    case .outlook: "Outlook"
     }
   }
 
@@ -34,6 +50,8 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: "briefcase"
     case .youtube: "play.rectangle.fill"
     case .tiktok: "music.note.tv"
+    case .gmail: "envelope.fill"
+    case .outlook: "envelope.open.fill"
     }
   }
 
@@ -46,6 +64,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: "linkedin"
     case .youtube: "youtube"
     case .tiktok: "tiktok"
+    case .gmail, .outlook: "email"
     }
   }
 
@@ -58,6 +77,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: 3000
     case .youtube: 5000
     case .tiktok: 2200
+    case .gmail, .outlook: nil
     }
   }
 
@@ -68,14 +88,14 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   var requiresMedia: Bool {
     switch self {
     case .instagram, .youtube, .tiktok: true
-    case .x, .threads, .facebook, .linkedin: false
+    case .x, .threads, .facebook, .linkedin, .gmail, .outlook: false
     }
   }
 
   var supportsCarousel: Bool {
     switch self {
     case .threads, .instagram, .linkedin, .facebook, .x: true
-    case .youtube, .tiktok: false
+    case .youtube, .tiktok, .gmail, .outlook: false
     }
   }
 
@@ -84,7 +104,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .youtube: "16:9"
     case .tiktok: "9:16"
     case .instagram: "4:5"
-    case .x, .threads, .facebook, .linkedin: "16:9"
+    case .x, .threads, .facebook, .linkedin, .gmail, .outlook: "16:9"
     }
   }
 
@@ -136,6 +156,11 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case originalText
   case findReferences
   case factCheck
+  case grammarFix
+  case webCheck
+  case sourcePageCheck
+  case newsCheck
+  case referenceCheck
   case translate
   case rewrite
   case humanize
@@ -148,6 +173,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case splitByPlatform
   case compose
   case review
+  case sendEmail
 
   var id: String { rawValue }
 
@@ -156,6 +182,11 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .originalText: "Original Text"
     case .findReferences: "Find References"
     case .factCheck: "Fact Check"
+    case .grammarFix: "Grammar Fix"
+    case .webCheck: "Web Check"
+    case .sourcePageCheck: "Source Page Check"
+    case .newsCheck: "News Check"
+    case .referenceCheck: "Reference Check"
     case .translate: "Translate"
     case .rewrite: "Rewrite"
     case .humanize: "Humanize"
@@ -168,6 +199,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .splitByPlatform: "Split by Platform"
     case .compose: "Compose"
     case .review: "Review"
+    case .sendEmail: "Send Email"
     }
   }
 
@@ -176,6 +208,11 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .originalText: "Supplies the starting content."
     case .findReferences: "Searches for relevant sources and supporting material."
     case .factCheck: "Checks claims against retrieved sources and flags uncertainty."
+    case .grammarFix: "Correct grammar, spelling and punctuation without rewriting."
+    case .webCheck: "Compare factual claims with web search results."
+    case .sourcePageCheck: "Read linked pages and compare them with the draft."
+    case .newsCheck: "Check dates and events against recent reporting."
+    case .referenceCheck: "Verify citations, quotations and attributions in the text."
     case .translate: "Translates into one or more selected languages."
     case .rewrite: "Changes structure, tone, length, or style."
     case .humanize: "Improves natural wording using FineText's humanization process."
@@ -188,6 +225,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .splitByPlatform: "Creates independent versions for selected destinations."
     case .compose: "Combines text and selected media into a platform-specific post."
     case .review: "Presents the finished content for approval."
+    case .sendEmail: "Sends the step's text via a connected Gmail or Outlook account."
     }
   }
 
@@ -196,6 +234,11 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .originalText: "doc.text"
     case .findReferences: "magnifyingglass.circle"
     case .factCheck: "checkmark.shield"
+    case .grammarFix: "text.badge.checkmark"
+    case .webCheck: "globe.americas"
+    case .sourcePageCheck: "doc.text.magnifyingglass"
+    case .newsCheck: "newspaper"
+    case .referenceCheck: "quote.bubble"
     case .translate: "globe"
     case .rewrite: "pencil.and.outline"
     case .humanize: "wand.and.sparkles"
@@ -208,17 +251,27 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .splitByPlatform: "arrow.triangle.branch"
     case .compose: "square.stack.3d.up"
     case .review: "checkmark.circle"
+    case .sendEmail: "envelope.fill"
     }
   }
 
   var category: StepCategory {
     switch self {
-    case .findReferences, .factCheck, .translate, .rewrite, .humanize:
+    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize:
       return .text
     case .generateImage, .generateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
-    case .originalText, .splitByPlatform, .compose, .review:
+    case .originalText, .splitByPlatform, .compose, .review, .sendEmail:
       return .workflow
+    }
+  }
+
+  var modelKind: ModelKind? {
+    switch self {
+    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .generateVideo: .text
+    case .generateImage: .image
+    case .originalText, .splitByPlatform, .compose, .review, .sendEmail,
+         .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
 
@@ -242,9 +295,9 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var outputType: StepDataType {
     switch self {
-    case .originalText, .translate, .rewrite, .humanize, .generateNarrative, .review:
+    case .originalText, .grammarFix, .translate, .rewrite, .humanize, .generateNarrative, .review, .sendEmail:
       return .text
-    case .findReferences, .factCheck:
+    case .findReferences, .factCheck, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck:
       return .references
     case .generateImage:
       return .image
@@ -259,6 +312,12 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .splitByPlatform, .compose:
       return .composition
     }
+  }
+
+  var isWritingCheck: Bool { self == .grammarFix || outputType == .references }
+
+  var usesSearch: Bool {
+    [.webCheck, .newsCheck, .referenceCheck, .findReferences].contains(self)
   }
 
   static var addableKinds: [StepKind] {
@@ -284,6 +343,12 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var generationLocation: MediaGenerationLocation
   var requiresReview: Bool
   var splitPlatforms: [PublishingPlatform]
+  // Send Email step configuration (optional for backward compatibility with existing saved flows)
+  var emailAccountID: UUID?
+  var emailTo: String?
+  var emailCc: String?
+  var emailBcc: String?
+  var emailSubject: String?
 
   init(
     id: UUID = UUID(),
@@ -301,7 +366,12 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     aspectRatio: String? = nil,
     generationLocation: MediaGenerationLocation = .cloud,
     requiresReview: Bool = false,
-    splitPlatforms: [PublishingPlatform] = []
+    splitPlatforms: [PublishingPlatform] = [],
+    emailAccountID: UUID? = nil,
+    emailTo: String? = nil,
+    emailCc: String? = nil,
+    emailBcc: String? = nil,
+    emailSubject: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -319,6 +389,11 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.generationLocation = generationLocation
     self.requiresReview = requiresReview
     self.splitPlatforms = splitPlatforms
+    self.emailAccountID = emailAccountID
+    self.emailTo = emailTo
+    self.emailCc = emailCc
+    self.emailBcc = emailBcc
+    self.emailSubject = emailSubject
   }
 
   var isShared: Bool {
@@ -329,6 +404,14 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     if kind == .translate, let code = targetLanguageCode {
       let langName = Language.named(code: code).name
       return "Translate → \(langName)"
+    }
+    if kind == .sendEmail, let to = emailTo?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty {
+      let first = to.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+      if let first {
+        return "Send Email → \(first)"
+      }
     }
     return title.isEmpty ? kind.title : title
   }
@@ -342,10 +425,15 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       targetLanguageCode ?? "",
       toneRaw ?? "",
       presetID ?? "",
-      modelRef?.modelID ?? "",
+      modelRef.map { "\($0.providerID.uuidString)/\($0.modelID)" } ?? "",
       durationSeconds.map(String.init) ?? "",
       aspectRatio ?? "",
       generationLocation.rawValue,
+      emailAccountID?.uuidString ?? "",
+      emailTo ?? "",
+      emailCc ?? "",
+      emailBcc ?? "",
+      emailSubject ?? "",
     ].joined(separator: "|")
   }
 }
@@ -441,7 +529,7 @@ enum WorkflowGraphBuilder {
   static func deriveEdges(from steps: [WorkflowStepDefinition]) -> [WorkflowEdge] {
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
     var edges: [WorkflowEdge] = []
-    for idx in 1..<shared.count {
+    for idx in shared.indices.dropFirst() {
       let prev = shared[idx - 1]
       let curr = shared[idx]
       edges.append(WorkflowEdge(fromStepID: prev.id, toStepID: curr.id, dataType: prev.kind.outputType))

@@ -35,7 +35,7 @@ enum AIDetectorEngine: String, CaseIterable, Identifiable, Sendable {
   }
   var license: String { self == .tropa ? "Apache-2.0" : "MIT" }
   static var selected: Self {
-    Self(rawValue: UserDefaults.standard.string(forKey: DefaultsKey.detectorEngine) ?? "") ?? .disabled
+    Self(rawValue: DefaultsKey.store.string(forKey: DefaultsKey.detectorEngine) ?? "") ?? .disabled
   }
 }
 
@@ -56,7 +56,7 @@ enum AIDetectorError: LocalizedError {
 
 actor AIDetector {
   static let shared = AIDetector()
-  static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+  static let support = FineTextSession.supportDirectory
     .appending(path: "FineText/DetectorRuntime-v1", directoryHint: .isDirectory)
   private static var python: URL { support.appending(path: "bin/python3") }
   private static var marker: URL { support.appending(path: "ready") }

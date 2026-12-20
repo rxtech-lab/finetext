@@ -11,6 +11,7 @@ struct PublishedDashboardView: View {
   @State private var mediaFilter: String = "All"
   @State private var daysFilter: Int = 30
   @State private var selectedMetric: MetricKey = .impressions
+  @State private var pendingDeletion: PublishedPost?
 
   private var availableFlows: [String] {
     ["All"] + Array(Set(studio.publishedPosts.map(\.workflowName).filter { !$0.isEmpty })).sorted()
@@ -127,6 +128,10 @@ struct PublishedDashboardView: View {
             .font(.caption)
           Text(post.platform.displayName)
             .font(.caption.weight(.semibold))
+          Text(accountLabel(for: post))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
           Spacer()
           Text(post.publishedAt.formatted(date: .abbreviated, time: .omitted))
             .font(.caption2)
@@ -163,9 +168,41 @@ struct PublishedDashboardView: View {
         }
       }
       .padding(.vertical, 4)
-      .tag(Optional(post.id))
+      .tag(post.id)
     }
     .listStyle(.inset)
+    .contextMenu(forSelectionType: UUID.self) { ids in
+      if let post = filteredPosts.first(where: { ids.contains($0.id) }) {
+        Button("Delete…", systemImage: "trash", role: .destructive) {
+          pendingDeletion = post
+        }
+      }
+    }
+    .onDeleteCommand {
+      pendingDeletion = filteredPosts.first { $0.id == studio.selectedPublishedPostID }
+    }
+    .alert("Delete published record?", isPresented: Binding(
+      get: { pendingDeletion != nil },
+      set: { if !$0 { pendingDeletion = nil } }
+    ), presenting: pendingDeletion) { post in
+      Button("Delete", role: .destructive) {
+        let remaining = filteredPosts.filter { $0.id != post.id }
+        guard studio.deletePublishedPost(post) else { return }
+        if !remaining.contains(where: { $0.id == studio.selectedPublishedPostID }) {
+          studio.selectedPublishedPostID = remaining.first?.id
+        }
+        if !availableFlows.contains(flowFilter) { flowFilter = "All" }
+        if !availableLanguages.contains(languageFilter) { languageFilter = "All" }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { post in
+      Text("This removes “\(post.title)” and its analytics from FineText. The post will stay on \(post.platform.displayName).")
+    }
+  }
+
+  private func accountLabel(for post: PublishedPost) -> String {
+    studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }?.accountLabel
+      ?? post.accountHandle
   }
 
   @ViewBuilder
@@ -187,6 +224,7 @@ struct PublishedDashboardView: View {
                   .font(.title3)
                   .foregroundStyle(.secondary)
               }
+              Text(accountLabel(for: post)).font(.callout.weight(.medium))
               Text("\(post.workflowName) v\(post.workflowVersionNumber) · \(post.languageCode.uppercased()) · \(post.translationTiming.displayName) · \(post.mediaKindRaw.capitalized)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -313,10 +351,15 @@ struct PublishedDashboardView: View {
               }
               Spacer()
               Button("Refresh This Post") {
-                let acct = studio.accounts.first { $0.id == post.accountID } ?? studio.accounts.first { $0.platform == post.platform }
+                let acct = studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }
                 Task {
-                  _ = await studio.performanceService.refresh(post: post, account: acct, manual: true)
+                  let snapshot = await studio.performanceService.refresh(post: post, account: acct, manual: true)
                   studio.reloadAll()
+                  guard post.modelContext != nil else { return }
+                  guard snapshot != nil else {
+                    studio.showOverlay("Couldn’t refresh this post. Check its original account and analytics access.", symbol: "exclamationmark.triangle", isError: true)
+                    return
+                  }
                   studio.showOverlay("Captured new local snapshot for \(post.title)", symbol: "chart.line.uptrend.xyaxis")
                 }
               }

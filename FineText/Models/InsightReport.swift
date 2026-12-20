@@ -33,6 +33,12 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
 /// Evidence-based analysis report produced by the Insights agent, with an optional proposed flow revision diff.
 @Model final class InsightReport {
   var id = UUID()
+  var conversationID: UUID?
+  var dashboardData: Data?
+  var generationError: String?
+  var dashboard: InsightDashboard? {
+    dashboardData.flatMap { try? JSONDecoder().decode(InsightDashboard.self, from: $0) }
+  }
   var question = ""
   var scopeSummary = ""
   var modelModeRaw = InsightModelMode.local.rawValue
@@ -108,5 +114,25 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
 
   var hasSuggestedRevision: Bool {
     suggestedWorkflowID != nil && newInstruction != nil
+  }
+}
+
+/// Only native, data-bound visualizations may be selected by a provider.
+struct InsightDashboard: Codable, Sendable {
+  enum Chart: String, Codable { case bars, cards, table }
+  enum Inline: String, Codable { case comparison, sample, none }
+  let title: String
+  let answer: String
+  let chart: Chart
+  let inline: Inline
+  let followUp: String
+
+  static func parse(_ text: String) throws -> Self {
+    guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else {
+      throw APIError.decoding("Expected a dashboard.")
+    }
+    let result = try JSONDecoder().decode(Self.self, from: Data(text[start...end].utf8))
+    guard !result.title.trimmed.isEmpty, !result.answer.trimmed.isEmpty else { throw APIError.empty }
+    return result
   }
 }

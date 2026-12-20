@@ -14,15 +14,17 @@ struct GrammarCorrectionsView: View {
   var unchecked: String?
   var showsCorrections = true
   var isStreaming = false
+  var warnings: [String] = []
 
   var body: some View {
-    let tokens = Self.tokens(GrammarMarkup.parse(output), unchecked: unchecked ?? "")
+    let tokens = Self.tokens(GrammarMarkup.parse(output), unchecked: unchecked ?? "", warnings: warnings)
     ScrollView {
       GrammarFlowLayout(lineSpacing: 5) {
         ForEach(tokens) { token in
           switch token.kind {
           case .word(let text):
             Text(text)
+              .background(token.warning ? Color.orange.opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 3))
               .opacity(token.pending ? 0.35 : 1)
               .layoutValue(key: SpaceAfter.self, value: token.spaceAfter)
           case .lineBreak:
@@ -51,17 +53,18 @@ struct GrammarCorrectionsView: View {
     let kind: Kind
     var spaceAfter = false
     var pending = false
+    var warning = false
   }
 
   /// Checked tokens followed by dimmed unchecked ones. IDs stay stable as words move from unchecked to checked.
-  static func tokens(_ segments: [GrammarSegment], unchecked: String) -> [Token] {
-    var checked = tokens(segments)
+  static func tokens(_ segments: [GrammarSegment], unchecked: String, warnings: [String] = []) -> [Token] {
+    var checked = tokens(segments, warnings: warnings)
     if unchecked.first?.isWhitespace == true, !checked.isEmpty { checked[checked.count - 1].spaceAfter = true }
     return checked + tokens([.text(unchecked)], pending: true, startID: checked.count)
   }
 
   /// Splits text into words so lines can wrap around corrections. Ideographic text wraps per character.
-  static func tokens(_ segments: [GrammarSegment], pending: Bool = false, startID: Int = 0) -> [Token] {
+  static func tokens(_ segments: [GrammarSegment], pending: Bool = false, startID: Int = 0, warnings: [String] = []) -> [Token] {
     var tokens: [Token] = []
     var ordinal = 0
     func add(_ kind: Token.Kind) { tokens.append(Token(id: startID + tokens.count, kind: kind, pending: pending)) }
@@ -74,18 +77,29 @@ struct GrammarCorrectionsView: View {
         add(.fix(index: index, ordinal: ordinal, fix))
         ordinal += 1
       case .text(let text):
+        let flagged = warnings.compactMap { text.range(of: $0) }
         var word = ""
+        var warning = false
         func flush() {
-          if !word.isEmpty { add(.word(word)); word = "" }
+          if !word.isEmpty {
+            add(.word(word))
+            tokens[tokens.count - 1].warning = warning
+            word = ""
+            warning = false
+          }
         }
-        for character in text {
+        for position in text.indices {
+          let character = text[position]
+          let highlighted = flagged.contains { $0.contains(position) }
           if character.isNewline {
             flush(); add(.lineBreak)
           } else if character.isWhitespace {
             flush(); markSpace()
           } else if character.unicodeScalars.first?.properties.isIdeographic == true {
             flush(); add(.word(String(character)))
+            tokens[tokens.count - 1].warning = highlighted
           } else {
+            warning = warning || highlighted
             word.append(character)
           }
         }

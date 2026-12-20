@@ -629,14 +629,15 @@ struct ModelMenuItems: View {
   let openSettings: OpenSettingsAction
 
   func entries(kind: ModelKind, purpose: Preferences.Purpose, onPick: @escaping (ModelRef) -> Void) -> [MenuEntry] {
-    guard providers.hasSources(for: kind) else {
-      var entries = [MenuEntry.action(LocalizableKey.addAProviderInSettings.string) { open(nil) }]
-      if kind == .text { entries.append(.action(LocalizableKey.downloadModelFromHub.string) { open(.local) }) }
-      return entries
+    entries(kind: kind, purpose: purpose, selected: preferences.lastModel(purpose), onPick: onPick)
+  }
+
+  func entries(kind: ModelKind, purpose: Preferences.Purpose, selected: ModelRef?, onPick: @escaping (ModelRef) -> Void) -> [MenuEntry] {
+    if kind == .image && !providers.hasSources(for: kind) {
+      return [.action(LocalizableKey.addAProviderInSettings.string) { open(.providers) }]
     }
-    let last = preferences.lastModel(purpose)
     func pick(_ title: String, _ ref: ModelRef) -> MenuEntry {
-      .action(title, checked: ref == last) { onPick(ref) }
+      .action(title, checked: ref == selected) { onPick(ref) }
     }
     var entries: [MenuEntry] = []
     let recent = preferences.recentModels(purpose).filter { ref in
@@ -647,12 +648,11 @@ struct ModelMenuItems: View {
       entries += recent.map { pick(providers.displayName($0), $0) }
       entries.append(.separator)
     }
-    let cliProviders = (providers.codex != nil ? [ProviderStore.codexProvider] : [])
-      + (kind == .text && providers.claudeCode != nil ? [ProviderStore.claudeCodeProvider] : [])
-    for provider in cliProviders {
-      entries.append(.submenu(provider.name) {
+    func agentMenu(_ provider: Provider) -> MenuEntry {
+      .submenu(provider.name, checked: provider.id == selected?.providerID) {
         var items = providers.models(for: provider.id, kind: kind).map { model in
-          pick(providers.modelName(ModelRef(providerID: provider.id, modelID: model.id)), ModelRef(providerID: provider.id, modelID: model.id))
+          let ref = ModelRef(providerID: provider.id, modelID: model.id)
+          return pick(providers.modelName(ref), ref)
         }
         if kind == .text {
           items.append(.separator)
@@ -662,39 +662,10 @@ struct ModelMenuItems: View {
           })
         }
         return items
-      })
+      }
     }
-    if kind == .text && providers.flowcy.isSignedIn {
-      let flowcy = ProviderStore.flowcyProvider
-      entries.append(.submenu(flowcy.name) {
-        let models = providers.models(for: flowcy.id, kind: .text)
-        var items: [MenuEntry] = models.map { model in
-          let ref = ModelRef(providerID: flowcy.id, modelID: model.id)
-          return pick(providers.modelName(ref), ref)
-        }
-        if models.isEmpty {
-          items.append(.note(providers.flowcy.loadingModels ? LocalizableKey.loadingModels.string
-            : (providers.flowcy.modelError ?? LocalizableKey.flowcyNoModels.string)))
-        }
-        items.append(.separator)
-        items.append(.action(LocalizableKey.refreshModels.string, enabled: !providers.flowcy.loadingModels) {
-          Haptics.tap()
-          Task { await providers.flowcy.loadModels() }
-        })
-        return items
-      })
-    }
-    if kind == .text {
-      entries.append(.submenu(Provider.localName) {
-        let local = providers.models(for: Provider.localID, kind: .text)
-        var items = local.map { pick($0.id, ModelRef(providerID: Provider.localID, modelID: $0.id)) }
-        if !local.isEmpty { items.append(.separator) }
-        items.append(.action(LocalizableKey.downloadFromHub.string) { open(.local) })
-        return items
-      })
-    }
-    for provider in providers.providers {
-      entries.append(.submenu(provider.name) {
+    func providerMenu(_ provider: Provider) -> MenuEntry {
+      .submenu(provider.name, checked: provider.id == selected?.providerID) {
         let models = providers.models(for: provider.id, kind: kind)
         guard !models.isEmpty else {
           let empty = providers.loading.contains(provider.id) ? LocalizableKey.loadingModels.string
@@ -702,14 +673,60 @@ struct ModelMenuItems: View {
           return [.note(empty), .action(LocalizableKey.refreshModels.string) { Task { await providers.refresh(provider.id) } }]
         }
         return models.map { pick($0.id, ModelRef(providerID: provider.id, modelID: $0.id)) }
-      })
+      }
     }
+    if kind == .image {
+      if providers.codex != nil { entries.append(agentMenu(ProviderStore.codexProvider)) }
+      return entries + providers.providers.map(providerMenu)
+    }
+
+    let flowcy = ProviderStore.flowcyProvider
+    entries.append(.submenu(flowcy.name, symbol: "cloud", checked: selected?.providerID == flowcy.id) {
+      guard providers.flowcy.isSignedIn else {
+        return [.action(LocalizableKey.flowcySignInTitle.string + "…") { open(.flowcy) }]
+      }
+      let models = providers.models(for: flowcy.id, kind: .text)
+      var items = models.map { model in
+        let ref = ModelRef(providerID: flowcy.id, modelID: model.id)
+        return pick(providers.modelName(ref), ref)
+      }
+      if models.isEmpty {
+        items.append(.note(providers.flowcy.loadingModels ? LocalizableKey.loadingModels.string
+          : (providers.flowcy.modelError ?? LocalizableKey.flowcyNoModels.string)))
+      }
+      items.append(.separator)
+      items.append(.action(LocalizableKey.refreshModels.string, enabled: !providers.flowcy.loadingModels) {
+        Haptics.tap()
+        Task { await providers.flowcy.loadModels() }
+      })
+      return items
+    })
+    entries.append(.submenu(LocalizableKey.codingAgents.string, symbol: "terminal", checked: selected.map(providers.isAgent) == true) {
+      var items = providers.textAgents.map(agentMenu)
+      if !items.isEmpty { items.append(.separator) }
+      items.append(.action(LocalizableKey.codingAgents.string + " " + LocalizableKey.settings.string + "…") { open(.agents) })
+      return items
+    })
+    entries.append(.submenu(LocalizableKey.providers.string, symbol: "server.rack",
+                            checked: providers.providers.contains { $0.id == selected?.providerID }) {
+      var items = providers.providers.map(providerMenu)
+      if !items.isEmpty { items.append(.separator) }
+      items.append(.action(LocalizableKey.addAProviderInSettings.string) { open(.providers) })
+      return items
+    })
+    entries.append(.submenu(Provider.localName, symbol: "desktopcomputer", checked: selected?.isLocal == true) {
+      let local = providers.models(for: Provider.localID, kind: .text)
+      var items = local.map { pick($0.id, ModelRef(providerID: Provider.localID, modelID: $0.id)) }
+      if !local.isEmpty { items.append(.separator) }
+      items.append(.action(LocalizableKey.downloadFromHub.string) { open(.local) })
+      return items
+    })
     return entries
   }
 
   /// Opens Settings, optionally on a specific tab.
   private func open(_ tab: SettingsTab?) {
-    if let tab { UserDefaults.standard.set(tab.rawValue, forKey: DefaultsKey.settingsTab) }
+    if let tab { DefaultsKey.store.set(tab.rawValue, forKey: DefaultsKey.settingsTab) }
     NSApp.activate()
     openSettings()
   }

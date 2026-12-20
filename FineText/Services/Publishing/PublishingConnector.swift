@@ -118,13 +118,19 @@ struct MediaAssetSnapshot: Sendable {
   let kind: MediaAssetKind
   let title: String
   let relativeFilePath: String
+  let mimeType: String
   let durationSeconds: Double?
+
+  var localFileURL: URL {
+    ManagedMediaStore.defaultDirectory.appending(path: relativeFilePath)
+  }
 
   @MainActor init(_ model: MediaAsset) {
     self.id = model.id
     self.kind = model.kind
     self.title = model.title
     self.relativeFilePath = model.relativeFilePath
+    self.mimeType = model.mimeType
     self.durationSeconds = model.durationSeconds
   }
 }
@@ -135,10 +141,14 @@ struct PublishingAccountSnapshot: Sendable {
   let handle: String
   let displayName: String
   let accountKind: String
+  let remoteAccountID: String
+  let grantedScopes: [String]
   let publishingPermission: AccountPublishingPermission
   let analyticsPermission: AccountAnalyticsPermission
   let isSimulated: Bool
   let accessTokenKey: String
+  let refreshTokenKey: String
+  let tokenExpiresAt: Date?
 
   @MainActor init(_ model: PublishingAccount) {
     self.id = model.id
@@ -146,10 +156,14 @@ struct PublishingAccountSnapshot: Sendable {
     self.handle = model.handle
     self.displayName = model.displayName
     self.accountKind = model.accountKind
+    self.remoteAccountID = model.remoteAccountID
+    self.grantedScopes = model.grantedScopes
     self.publishingPermission = model.publishingPermission
     self.analyticsPermission = model.analyticsPermission
     self.isSimulated = model.isSimulated
     self.accessTokenKey = model.keychainAccessTokenKey
+    self.refreshTokenKey = model.keychainRefreshTokenKey
+    self.tokenExpiresAt = model.tokenExpiresAt
   }
 }
 
@@ -177,14 +191,24 @@ enum OAuthPKCEHelper {
 
   static func storeTokens(for account: PublishingAccount, accessToken: String, refreshToken: String? = nil) {
     Keychain.set(accessToken, account: account.keychainAccessTokenKey)
-    if let refreshToken {
+    if let refreshToken, !refreshToken.isEmpty {
       Keychain.set(refreshToken, account: account.keychainRefreshTokenKey)
     }
   }
 
-  static func clearTokens(for account: PublishingAccount) {
-    Keychain.delete(account: account.keychainAccessTokenKey)
-    Keychain.delete(account: account.keychainRefreshTokenKey)
+  static func accessToken(for key: String) -> String? {
+    let val = Keychain.get(account: key)
+    return val.isEmpty ? nil : val
+  }
+
+  static func refreshToken(for key: String) -> String? {
+    let val = Keychain.get(account: key)
+    return val.isEmpty ? nil : val
+  }
+
+  static func clearTokens(for account: PublishingAccountSnapshot) {
+    Keychain.delete(account: account.accessTokenKey)
+    Keychain.delete(account: account.refreshTokenKey)
   }
 }
 
@@ -228,6 +252,12 @@ struct PublishingConnectorRegistry: Sendable {
     mediaAssets: [MediaAsset],
     account: PublishingAccount?
   ) -> [CompositionValidationIssue] {
+    if account == nil && composition.platform != .x {
+      return [.init(severity: .blocker, code: "account", message: "Choose a connected account for this post.", suggestedAction: "Choose account")]
+    }
+    if let account, account.platform != composition.platform {
+      return [.init(severity: .blocker, code: "account", message: "The account belongs to another platform.", suggestedAction: "Choose account")]
+    }
     let connector = registry.connector(for: composition.platform)
     return connector.validate(
       composition: PlatformCompositionSnapshot(composition),
@@ -250,6 +280,9 @@ struct PublishingConnectorRegistry: Sendable {
       throw PublishingError.temporaryStorageBlocksPublishing
     }
 
+    guard composition.accountID == nil || composition.accountID == account.id else {
+      throw PublishingError.missingAccount
+    }
     let issues = validate(composition: composition, mediaAssets: mediaAssets, account: account)
     let blockers = issues.filter { $0.severity == .blocker }
     guard blockers.isEmpty else {
@@ -258,7 +291,7 @@ struct PublishingConnectorRegistry: Sendable {
 
     // Check existing attempts for this composition to enforce duplicate prevention & re-auth guard.
     let existingAttempts = fetchAttempts(for: composition.id)
-    if let latest = existingAttempts.first {
+    if let latest = existingAttempts.first(where: { $0.accountID == account.id }) {
       if latest.state == .needsVerification && !confirmedManualResubmissionAfterAmbiguity {
         throw PublishingError.ambiguousAttemptRequiresVerification
       }
@@ -293,6 +326,9 @@ struct PublishingConnectorRegistry: Sendable {
     try? context.save()
 
     let connector = registry.connector(for: composition.platform)
+    if !account.isSimulated {
+      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
+    }
     let compSnap = PlatformCompositionSnapshot(composition)
     let mediaSnaps = mediaAssets.map(MediaAssetSnapshot.init)
     let accountSnap = PublishingAccountSnapshot(account)
@@ -331,6 +367,8 @@ struct PublishingConnectorRegistry: Sendable {
     workflowName: String,
     workflowVersionNumber: Int
   ) async throws -> PublishedPost? {
+    guard attempt.accountID == account.id, attempt.platform == account.platform,
+          attempt.compositionID == composition.id else { throw PublishingError.missingAccount }
     let connector = registry.connector(for: attempt.platform)
     let outcome = try await connector.checkStatus(
       attemptID: attempt.id,
@@ -360,6 +398,8 @@ struct PublishingConnectorRegistry: Sendable {
     workflowVersionNumber: Int,
     storageHealth: StorageHealth
   ) async throws -> (attempt: PublicationAttempt, post: PublishedPost?) {
+    guard attempt.accountID == account.id, attempt.platform == account.platform,
+          attempt.compositionID == composition.id else { throw PublishingError.missingAccount }
     guard attempt.state == .rejected else {
       if attempt.state == .authorizationExpired {
         throw PublishingError.retryBlockedUntilReauthorized

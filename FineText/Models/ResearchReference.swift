@@ -76,4 +76,18 @@ enum ClaimVerificationStatus: String, CaseIterable, Codable, Sendable {
   var requiresAttention: Bool {
     status.isWarning && !isResolved
   }
+
+  var payload: VerifiedClaimPayload {
+    VerifiedClaimPayload(claimText: claimText, status: status, summary: summary, sourceTitle: sourceTitle,
+                         sourceURL: sourceURL, supportingPassage: supportingPassage,
+                         conflictingSourceTitle: conflictingSourceTitle, conflictingSourceURL: conflictingSourceURL,
+                         conflictingPassage: conflictingPassage, introducedByRewrite: introducedByRewrite)
+  }
+}
+
+extension WorkflowRun {
+  func warningCount(for platform: PublishingPlatform, references: [ResearchReference]) -> Int {
+    let applicable = Set(activeSteps.filter { $0.branchPlatform == nil || $0.branchPlatform == platform }.map(\.id))
+    return references.filter { $0.runID == id && applicable.contains($0.stepID) && $0.requiresAttention }.count
+  }
 }

@@ -28,7 +28,7 @@ struct LibraryColumn<Content: View>: View {
       content
         .listStyle(.inset)
     }
-    .frame(minWidth: 280, idealWidth: 324, maxWidth: 400, maxHeight: .infinity)
+    .frame(maxHeight: .infinity)
   }
 }
 
@@ -55,7 +55,7 @@ struct DraftsView: View {
 
   var body: some View {
     let drafts = filteredDrafts
-    HSplitView {
+    HStack(spacing: 0) {
       LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
         List(drafts, selection: $selectedDraftID) { draft in
           VStack(alignment: .leading, spacing: 6) {
@@ -94,6 +94,9 @@ struct DraftsView: View {
           }
         }
       }
+      .frame(width: 280)
+
+      Divider()
 
       Group {
         if let draft = drafts.first(where: { $0.id == selectedDraftID }) {
@@ -281,6 +284,7 @@ private struct MenuBarHistoryResults: View {
           selection = ids.first
         }
       }
+      .frame(minWidth: 280, idealWidth: 324, maxWidth: 400)
 
       Group {
         if let session = results.first(where: { $0.id == selection }) {

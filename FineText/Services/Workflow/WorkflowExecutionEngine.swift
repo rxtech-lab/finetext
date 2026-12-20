@@ -20,6 +20,7 @@ struct StepExecutionInput: Sendable {
 struct StepExecutionOutput: Sendable {
   var state: StepExecutionState = .completed
   var text: String = ""
+  var correctionMarkup: String?
   var references: [VerifiedClaimPayload] = []
   var mediaAssets: [GeneratedMediaPayload] = []
   var externalFilmID: String?
@@ -54,11 +55,14 @@ protocol WorkflowStepExecutor: Sendable {
 enum WorkflowEngineError: LocalizedError, Sendable {
   case temporaryStorageBlocksExternalOperation
   case missingFilmStudio(branch: String)
+  case modelUnavailable(String)
 
   var errorDescription: String? {
     switch self {
     case .temporaryStorageBlocksExternalOperation:
       return "Paid generation and direct publishing are paused during a temporary session. Recover local storage or export your draft."
+    case .modelUnavailable(let id):
+      return "Model \(id) is unavailable. Choose another model or Automatic in the step inspector."
     case .missingFilmStudio(let branch):
       return "Your \(branch) branch requires Film Studio. Download Film Studio or import existing media."
     }
@@ -250,6 +254,10 @@ enum WorkflowEngineError: LocalizedError, Sendable {
       if result.state == .completed && result.inputVersionHash == inputHash && result.configFingerprint == step.configurationFingerprint {
         continue
       }
+      if result.state == .needsReview && result.inputVersionHash == inputHash {
+        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        continue
+      }
       if result.state == .skipped {
         continue
       }
@@ -284,27 +292,19 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         continue
       }
 
-      let existingRefs = fetchReferences(for: run.id)
+      let previous = fetchReferences(for: run.id)
+      let existingRefs = previous.filter { ref in
+        guard let source = stepByID[ref.stepID], source.kind.isWritingCheck,
+              run.result(for: ref.stepID)?.state == .completed else { return false }
+        return WorkflowGraphValidator.downstreamStepIDs(from: ref.stepID, edges: activeEdges).contains(stepID)
+      }
       let input = StepExecutionInput(
         runID: run.id,
         draftID: run.draftID,
         originalText: originalText,
         upstreamText: upstreamText,
         step: step,
-        upstreamReferences: existingRefs.map {
-          VerifiedClaimPayload(
-            claimText: $0.claimText,
-            status: $0.status,
-            summary: $0.summary,
-            sourceTitle: $0.sourceTitle,
-            sourceURL: $0.sourceURL,
-            supportingPassage: $0.supportingPassage,
-            conflictingSourceTitle: $0.conflictingSourceTitle,
-            conflictingSourceURL: $0.conflictingSourceURL,
-            conflictingPassage: $0.conflictingPassage,
-            introducedByRewrite: $0.introducedByRewrite
-          )
-        },
+        upstreamReferences: existingRefs.map(\.payload),
         upstreamMediaIDs: upstreamMediaIDs,
         existingFilmID: result.externalFilmID,
         existingItemID: result.externalItemID,
@@ -331,6 +331,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         if step.kind == .rewrite && !output.text.isEmpty {
           allNewRefs.append(contentsOf: ResearchService.detectNewClaimsInRewrite(originalText: originalText, rewrittenText: output.text))
         }
+        for old in previous where old.stepID == step.id { context.delete(old) }
         for ref in allNewRefs {
           let record = ResearchReference(
             runID: run.id,
@@ -357,6 +358,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
           }
         }
 
+        result.correctionMarkup = output.correctionMarkup
         result.outputText = output.text.isEmpty ? upstreamText : output.text
         result.outputMediaAssetIDs = savedMediaIDs
         result.externalFilmID = output.externalFilmID ?? result.externalFilmID
@@ -388,7 +390,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         if output.state == .interrupted || output.state == .needsVerification || output.state == .failed {
           result.state = output.state
           if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
-        } else if step.requiresReview || step.kind == .review {
+        } else if output.state == .needsReview || step.requiresReview || step.kind == .review {
           result.state = .needsReview
           if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
         } else {
@@ -448,8 +450,16 @@ enum WorkflowEngineError: LocalizedError, Sendable {
   }
 
   /// Approves a step currently paused in `.needsReview` and marks it `.completed`.
-  func approveReviewStep(in run: WorkflowRun, stepID: UUID) {
+  func approveReviewStep(in run: WorkflowRun, stepID: UUID, markup: String? = nil) {
     guard let result = run.result(for: stepID), result.state == .needsReview else { return }
+    if let markup, let original = result.correctionMarkup {
+      guard GrammarMarkup.originalText(GrammarMarkup.parse(markup)) == GrammarMarkup.originalText(GrammarMarkup.parse(original)) else { return }
+      result.correctionMarkup = markup
+      result.outputText = GrammarMarkup.plainText(markup)
+      for ref in fetchReferences(for: run.id) where ref.stepID == stepID && ref.status == .conflicting {
+        if !result.outputText.contains(ref.claimText) { ref.isResolved = true }
+      }
+    }
     result.state = .completed
     result.completedAt = .now
     run.updatedAt = .now
@@ -510,13 +520,13 @@ enum WorkflowEngineError: LocalizedError, Sendable {
       ? Array(Set(run.frozenSteps.compactMap(\.branchPlatform)))
       : run.enabledPlatforms
     let refs = fetchReferences(for: run.id)
-    let unresolvedCount = refs.filter(\.requiresAttention).count
 
     let existingComps = ((try? context.fetch(FetchDescriptor<PlatformComposition>())) ?? [])
       .filter { $0.runID == run.id }
 
     var output: [PlatformComposition] = []
     for platform in platforms {
+      let unresolvedCount = run.warningCount(for: platform, references: refs)
       let branchSteps = run.frozenSteps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
       let branchResults = branchSteps.compactMap { run.result(for: $0.id) }
       let sharedResults = run.frozenSteps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }.compactMap { run.result(for: $0.id) }
@@ -552,6 +562,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
           languageCode: lang,
           translationTimingRaw: timing.rawValue
         )
+        // One output per branch. Preserve any Composer override on subsequent runs.
+        comp.accountID = branchSteps.last(where: { $0.preferredAccountID != nil })?.preferredAccountID
         comp.mediaAssetIDs = mediaIDs
         comp.unresolvedClaimCount = unresolvedCount
         context.insert(comp)
@@ -602,15 +614,18 @@ enum WorkflowEngineError: LocalizedError, Sendable {
 /// Live step executor backed by FineText's existing providers, presets, local translation/humanizer, and Film Studio MCP client.
 final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
   let filmStudio: FilmStudioClient
+  let evidence: EvidenceClient
   let textGenerator: @Sendable (_ prompt: String, _ modelRef: ModelRef?) async throws -> (text: String, modelID: String?, costUSD: Double?)
   let imageGenerator: @Sendable (_ prompt: String, _ aspectRatio: String, _ modelRef: ModelRef?) async throws -> Data?
 
   init(
     filmStudio: FilmStudioClient = FilmStudioClient(),
+    evidence: EvidenceClient = .live(key: { "" }),
     textGenerator: @escaping @Sendable (_ prompt: String, _ modelRef: ModelRef?) async throws -> (text: String, modelID: String?, costUSD: Double?),
     imageGenerator: @escaping @Sendable (_ prompt: String, _ aspectRatio: String, _ modelRef: ModelRef?) async throws -> Data?
   ) {
     self.filmStudio = filmStudio
+    self.evidence = evidence
     self.textGenerator = textGenerator
     self.imageGenerator = imageGenerator
   }
@@ -621,25 +636,21 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     case .originalText, .splitByPlatform:
       return StepExecutionOutput(state: .completed, text: input.upstreamText)
 
-    case .findReferences:
-      let refs = await ResearchService.factCheck(text: input.upstreamText) { prompt in
-        try await self.textGenerator(prompt, step.modelRef).text
+    case .findReferences, .factCheck, .webCheck, .newsCheck, .sourcePageCheck, .referenceCheck, .grammarFix:
+      var modelID = step.modelRef?.modelID
+      var cost: Double?
+      let (markup, refs) = try await ResearchService.check(input, client: evidence) { prompt in
+        let generated = try await self.textGenerator(prompt, step.modelRef)
+        if let amount = generated.costUSD { cost = (cost ?? 0) + amount }
+        modelID = generated.modelID ?? modelID
+        guard !generated.text.trimmed.isEmpty else { throw CheckError("Choose an available text model to run this check.") }
+        return generated.text
       }
-      return StepExecutionOutput(state: .completed, text: input.upstreamText, references: refs)
-
-    case .factCheck:
-      let refs = await ResearchService.factCheck(
-        text: input.upstreamText,
-        existingReferences: input.upstreamReferences
-      ) { prompt in
-        try await self.textGenerator(prompt, step.modelRef).text
-      }
-      let hasWarnings = refs.contains { $0.status.isWarning }
-      return StepExecutionOutput(
-        state: hasWarnings && step.requiresReview ? .needsReview : .completed,
-        text: input.upstreamText,
-        references: refs
-      )
+      let changes = !GrammarMarkup.fixes(in: markup).isEmpty
+      let unresolved = [.webCheck, .sourcePageCheck, .referenceCheck, .newsCheck].contains(step.kind)
+        && refs.contains { $0.status.isWarning }
+      return StepExecutionOutput(state: changes || unresolved ? .needsReview : .completed, text: input.upstreamText,
+                                 correctionMarkup: markup, references: refs, costUSD: cost, modelID: modelID)
 
     case .translate:
       let targetLang = Language.named(code: step.targetLanguageCode ?? "ja")
@@ -650,14 +661,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
 
       \(input.upstreamText)
       """
-      if let generated = try? await textGenerator(prompt, step.modelRef), !generated.text.trimmed.isEmpty {
-        return StepExecutionOutput(
-          state: .completed,
-          text: Prompts.clean(generated.text),
-          costUSD: generated.costUSD,
-          modelID: generated.modelID
-        )
-      }
+      if let output = try await textOutput(prompt, model: step.modelRef) { return output }
       // Graceful offline fallback so flows remain demonstrable even with no provider configured yet
       return StepExecutionOutput(
         state: .completed,
@@ -676,14 +680,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
 
       \(input.upstreamText)
       """
-      if let generated = try? await textGenerator(prompt, step.modelRef), !generated.text.trimmed.isEmpty {
-        return StepExecutionOutput(
-          state: .completed,
-          text: Prompts.clean(generated.text),
-          costUSD: generated.costUSD,
-          modelID: generated.modelID
-        )
-      }
+      if let output = try await textOutput(prompt, model: step.modelRef) { return output }
       let fallback = Self.offlineRewrite(input.upstreamText, platform: step.branchPlatform, isNarrative: step.kind == .generateNarrative)
       return StepExecutionOutput(state: .completed, text: fallback, modelID: "local-fallback")
 
@@ -694,18 +691,18 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
 
       \(input.upstreamText)
       """
-      if let generated = try? await textGenerator(prompt, step.modelRef), !generated.text.trimmed.isEmpty {
-        return StepExecutionOutput(
-          state: .completed,
-          text: Prompts.clean(generated.text),
-          costUSD: generated.costUSD,
-          modelID: generated.modelID
-        )
-      }
+      if let output = try await textOutput(prompt, model: step.modelRef) { return output }
       return StepExecutionOutput(state: .completed, text: input.upstreamText, modelID: "local-fallback")
 
     case .generateImage:
-      if let data = try? await imageGenerator("\(step.instructions)\n\n\(input.upstreamText)", step.aspectRatio ?? "16:9", step.modelRef) {
+      let data: Data?
+      do {
+        data = try await imageGenerator("\(step.instructions)\n\n\(input.upstreamText)", step.aspectRatio ?? "16:9", step.modelRef)
+      } catch {
+        if step.modelRef != nil || error is CancellationError { throw error }
+        data = nil
+      }
+      if let data, !data.isEmpty {
         return StepExecutionOutput(
           state: .completed,
           text: input.upstreamText,
@@ -722,9 +719,11 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
               filmStudioDocumentID: nil,
               filmStudioAssetID: nil
             )
-          ]
+          ],
+          modelID: step.modelRef?.modelID
         )
       }
+      if step.modelRef != nil { throw APIError.empty }
       if filmStudio.isInstalled, let films = try? await filmStudio.discoverFilms(), let film = films.first {
         let resp = try await filmStudio.generateImage(filmID: film.id, prompt: step.instructions.isEmpty ? input.upstreamText : step.instructions, aspectRatio: step.aspectRatio ?? "16:9")
         return StepExecutionOutput(
@@ -755,14 +754,36 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         throw FilmStudioError.notInstalled
       }
       let filmID = try await resolveFilmID(existing: input.existingFilmID)
+      let duration = step.durationSeconds ?? 10
+      let aspect = step.aspectRatio ?? "16:9"
+      var prompt = step.instructions.isEmpty ? input.upstreamText : step.instructions
+      var preparation: StepExecutionOutput?
+      if let model = step.modelRef {
+        let request = """
+        Write a single production-ready video prompt for a \(duration)-second \(aspect) clip for \(step.branchPlatform?.displayName ?? "general publishing").
+        Describe the subject, action, framing, camera movement and timing. Preserve the facts in the draft.
+        Return only the prompt, without commentary or markdown.
+        Creative instructions: \(step.instructions)
+
+        Draft:
+        \(input.upstreamText)
+        """
+        preparation = try await textOutput(request, model: model)
+        guard let prepared = preparation?.text else { throw APIError.empty }
+        prompt = prepared
+      }
+      try Task.checkCancellation()
       let resp = try await filmStudio.generateVideo(
         filmID: filmID,
-        prompt: step.instructions.isEmpty ? input.upstreamText : step.instructions,
-        durationSeconds: step.durationSeconds ?? 10,
-        aspectRatio: step.aspectRatio ?? "16:9",
+        prompt: prompt,
+        durationSeconds: duration,
+        aspectRatio: aspect,
         location: step.generationLocation
       )
-      return mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
+      var output = mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
+      output.modelID = preparation?.modelID
+      output.costUSD = preparation?.costUSD
+      return output
 
     case .generateNarration:
       guard filmStudio.isInstalled else { throw FilmStudioError.notInstalled }
@@ -785,6 +806,19 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
 
     case .compose, .review:
       return StepExecutionOutput(state: step.kind == .review ? .needsReview : .completed, text: input.upstreamText)
+    }
+  }
+
+  /// Only Automatic can substitute an offline result for a failed request.
+  private func textOutput(_ prompt: String, model: ModelRef?) async throws -> StepExecutionOutput? {
+    do {
+      let generated = try await textGenerator(prompt, model)
+      let text = Prompts.clean(generated.text)
+      guard !text.trimmed.isEmpty else { throw APIError.empty }
+      return StepExecutionOutput(text: text, costUSD: generated.costUSD, modelID: generated.modelID ?? model?.modelID)
+    } catch {
+      if model != nil || error is CancellationError { throw error }
+      return nil
     }
   }
 

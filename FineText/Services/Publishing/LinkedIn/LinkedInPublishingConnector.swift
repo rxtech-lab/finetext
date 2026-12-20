@@ -3,15 +3,16 @@ import Foundation
 /// LinkedIn Posts API connector with independent member/organization analytics qualification.
 struct LinkedInPublishingConnector: PublishingConnector {
   let platform: PublishingPlatform = .linkedin
+  private static let apiVersion = "202501"
 
   var capabilities: ConnectorCapabilities {
     ConnectorCapabilities(
       platform: .linkedin,
       supportedMediaKinds: [.image, .video, .renderedVideo],
-      requiresCompanionBackend: false,
+      requiresCompanionBackend: true,
       requiresHostedMedia: false,
       isMetered: false,
-      availabilityNote: "Publishing and member/organization post statistics require separate LinkedIn API permissions.",
+      availabilityNote: "Publishing and member/organization post statistics require separate LinkedIn API permissions (via companion broker).",
       oauthAuthorizeURL: "https://www.linkedin.com/oauth/v2/authorization",
       officialDocsURL: "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api",
       nativeMetrics: MetricKey.nativeKeys(for: .linkedin)
@@ -48,34 +49,155 @@ struct LinkedInPublishingConnector: PublishingConnector {
     guard account.publishingPermission.canDirectPublish else {
       return PublishOutcome(state: .authorizationExpired, remotePostID: nil, remotePostURL: nil, errorMessage: "LinkedIn authorization expired.")
     }
-    let postID = "urn:li:share:\(idempotencyKey.prefix(10))"
+
+    if account.isSimulated {
+      let postID = "urn:li:share:\(idempotencyKey.prefix(10))"
+      return PublishOutcome(
+        state: .published,
+        remotePostID: postID,
+        remotePostURL: "https://www.linkedin.com/feed/update/\(postID)/",
+        errorMessage: nil
+      )
+    }
+
+    let token: String
+    do {
+      token = try await SocialOAuthService.validAccessToken(for: account)
+    } catch {
+      return PublishOutcome(state: .authorizationExpired, remotePostID: nil, remotePostURL: nil, errorMessage: error.localizedDescription)
+    }
+
+    guard !account.remoteAccountID.isEmpty else {
+      return PublishOutcome(state: .rejected, remotePostID: nil, remotePostURL: nil, errorMessage: "Missing LinkedIn author URN. Reconnect LinkedIn.")
+    }
+
+    let visibility = composition.visibility == .publicPost ? "PUBLIC" : "CONNECTIONS"
+    let payload: [String: Any] = [
+      "author": account.remoteAccountID,
+      "commentary": composition.caption.trimmed,
+      "visibility": visibility,
+      "distribution": [
+        "feedDistribution": "MAIN_FEED",
+        "targetEntities": [],
+        "thirdPartyDistributionChannels": [],
+      ],
+      "lifecycleState": "PUBLISHED",
+      "isReshareDisabledByAuthor": false,
+    ]
+
+    var req = URLRequest(url: URL(string: "https://api.linkedin.com/rest/posts")!)
+    req.httpMethod = "POST"
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue(Self.apiVersion, forHTTPHeaderField: "LinkedIn-Version")
+    req.setValue("2.0.0", forHTTPHeaderField: "X-Restli-Protocol-Version")
+    req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+    let (data, resp) = try await URLSession.shared.data(for: req)
+    guard let http = resp as? HTTPURLResponse else {
+      return PublishOutcome(state: .needsVerification, remotePostID: nil, remotePostURL: nil, errorMessage: "Invalid response from LinkedIn API.")
+    }
+    if http.statusCode == 401 || http.statusCode == 403 {
+      return PublishOutcome(state: .authorizationExpired, remotePostID: nil, remotePostURL: nil, errorMessage: "LinkedIn authorization expired or missing w_member_social scope.")
+    }
+    guard (200...299).contains(http.statusCode) else {
+      let bodyText = String(data: data.prefix(300), encoding: .utf8) ?? ""
+      return PublishOutcome(state: .rejected, remotePostID: nil, remotePostURL: nil, errorMessage: "LinkedIn rejected post (HTTP \(http.statusCode)): \(bodyText)")
+    }
+
+    let postURN = http.value(forHTTPHeaderField: "x-restli-id") ?? "urn:li:share:\(idempotencyKey.prefix(10))"
     return PublishOutcome(
       state: .published,
-      remotePostID: postID,
-      remotePostURL: "https://www.linkedin.com/feed/update/\(postID)/",
+      remotePostID: postURN,
+      remotePostURL: "https://www.linkedin.com/feed/update/\(postURN)/",
       errorMessage: nil
     )
   }
 
   func checkStatus(attemptID: UUID, idempotencyKey: String, remotePostID: String?, account: PublishingAccountSnapshot) async throws -> PublishOutcome {
-    if let remotePostID {
+    guard let remotePostID else {
+      return PublishOutcome(state: .needsVerification, remotePostID: nil, remotePostURL: nil, errorMessage: "Confirm post presence on LinkedIn before resubmitting.")
+    }
+    if account.isSimulated {
       return PublishOutcome(state: .published, remotePostID: remotePostID, remotePostURL: "https://www.linkedin.com/feed/update/\(remotePostID)/", errorMessage: nil)
     }
-    return PublishOutcome(state: .needsVerification, remotePostID: nil, remotePostURL: nil, errorMessage: "Confirm post presence on LinkedIn before resubmitting.")
+
+    let token = try await SocialOAuthService.validAccessToken(for: account)
+    let encodedURN = remotePostID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? remotePostID
+    var req = URLRequest(url: URL(string: "https://api.linkedin.com/rest/posts/\(encodedURN)")!)
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    req.setValue(Self.apiVersion, forHTTPHeaderField: "LinkedIn-Version")
+    req.setValue("2.0.0", forHTTPHeaderField: "X-Restli-Protocol-Version")
+
+    let (_, resp) = try await URLSession.shared.data(for: req)
+    if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+      return PublishOutcome(state: .published, remotePostID: remotePostID, remotePostURL: "https://www.linkedin.com/feed/update/\(remotePostID)/", errorMessage: nil)
+    }
+    return PublishOutcome(state: .needsVerification, remotePostID: remotePostID, remotePostURL: nil, errorMessage: "Confirm post presence on LinkedIn.")
   }
 
   func fetchAnalytics(remotePostID: String, hoursSincePublish: Double, account: PublishingAccountSnapshot) async throws -> AnalyticsFetchOutcome {
     guard account.analyticsPermission.canCollectAnalytics else {
       return AnalyticsFetchOutcome(metrics: [:], periodKind: .cumulative, remoteStatus: .live, analyticsState: .unavailable, isProcessing: false, errorMessage: "LinkedIn analytics permission not granted.")
     }
-    let impressions = max(50, Int(hoursSincePublish * 180))
+
+    if account.isSimulated {
+      let impressions = max(50, Int(hoursSincePublish * 180))
+      return AnalyticsFetchOutcome(
+        metrics: [
+          .impressions: impressions,
+          .reactions: impressions / 22,
+          .comments: impressions / 110,
+          .reposts: impressions / 160,
+        ],
+        periodKind: .cumulative,
+        remoteStatus: .live,
+        analyticsState: .active,
+        isProcessing: false,
+        errorMessage: nil
+      )
+    }
+
+    let token: String
+    do {
+      token = try await SocialOAuthService.validAccessToken(for: account)
+    } catch {
+      return AnalyticsFetchOutcome(metrics: [:], periodKind: .cumulative, remoteStatus: .live, analyticsState: .reconnectRequired, isProcessing: false, errorMessage: error.localizedDescription)
+    }
+
+    let encodedURN = remotePostID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? remotePostID
+    let queryTypes: [(MetricKey, String)] = [
+      (.impressions, "IMPRESSION"),
+      (.reactions, "REACTION"),
+      (.comments, "COMMENT"),
+      (.reposts, "RESHARE"),
+    ]
+
+    var metrics: [MetricKey: Int?] = [:]
+    for (key, queryType) in queryTypes {
+      let urlStr = "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(share:\(encodedURN))&queryType=\(queryType)"
+      guard let url = URL(string: urlStr) else { continue }
+      var req = URLRequest(url: url)
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      req.setValue(Self.apiVersion, forHTTPHeaderField: "LinkedIn-Version")
+      req.setValue("2.0.0", forHTTPHeaderField: "X-Restli-Protocol-Version")
+
+      let (data, resp) = try await URLSession.shared.data(for: req)
+      guard let http = resp as? HTTPURLResponse else { continue }
+      if http.statusCode == 401 || http.statusCode == 403 {
+        return AnalyticsFetchOutcome(metrics: [:], periodKind: .cumulative, remoteStatus: .live, analyticsState: .unavailable, isProcessing: false, errorMessage: "LinkedIn Community Management API analytics scope not authorized.")
+      }
+      if (200...299).contains(http.statusCode) {
+        struct LIAnalyticsResp: Decodable {
+          struct Element: Decodable { let count: Int? }
+          let elements: [Element]?
+        }
+        metrics[key] = (try? JSONDecoder().decode(LIAnalyticsResp.self, from: data))?.elements?.first?.count
+      }
+    }
+
     return AnalyticsFetchOutcome(
-      metrics: [
-        .impressions: impressions,
-        .reactions: impressions / 22,
-        .comments: impressions / 110,
-        .reposts: impressions / 160,
-      ],
+      metrics: metrics,
       periodKind: .cumulative,
       remoteStatus: .live,
       analyticsState: .active,

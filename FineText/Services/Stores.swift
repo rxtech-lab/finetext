@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Security
 import RxAgentSDK
@@ -6,7 +7,7 @@ import RxAgentSDK
 // MARK: - Keychain
 
 enum Keychain {
-  private static let service = "app.rxlab.finetext.providers"
+  private static let service = FineTextSession.keychainService("app.rxlab.finetext.providers")
 
   private static func query(_ account: String) -> [String: Any] {
     [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
@@ -74,19 +75,21 @@ enum Keychain {
   ]
 
   init() {
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     if let data = defaults.data(forKey: DefaultsKey.providers), let saved = try? JSONDecoder().decode([Provider].self, from: data) {
       providers = saved
     }
     if let data = defaults.data(forKey: DefaultsKey.modelCache), let cache = try? JSONDecoder().decode([UUID: [RemoteModel]].self, from: data) {
       models = cache
     }
-    #if DEBUG
-    if ProcessInfo.processInfo.arguments.contains("-FineTextCaptureDir") { return }
-    #endif
+    guard FineTextSession.current == .normal else { return }
     Task { await refreshAll() }
-    Task { await detectCodex() }
-    Task { await detectClaudeCode() }
+    Task {
+      await FineTextAgents.manager.refresh(checkUpdates: false)
+      async let codex: Void = detectCodex()
+      async let claude: Void = detectClaudeCode()
+      _ = await (codex, claude)
+    }
   }
 
   func detectCodex() async {
@@ -105,12 +108,46 @@ enum Keychain {
     await refreshCLIModels(Self.claudeCodeProvider.id)
   }
 
+  /// Keep the original Codex and Claude IDs so existing flows and recent models still resolve.
+  /// SDK profiles have string identifiers, while ModelRef stores a provider UUID.
+  private var managedAgents: [(provider: Provider, client: AgentClientID)] {
+    guard FineTextSession.current == .normal else { return [] }
+    let manager = FineTextAgents.manager
+    var agents: [(Provider, AgentClientID)] = []
+    if manager.readiness(for: .codex).executablePath != nil { agents.append((Self.codexProvider, .codex)) }
+    if manager.readiness(for: .claudeCode).executablePath != nil { agents.append((Self.claudeCodeProvider, .claudeCode)) }
+    func add(_ client: AgentClientID, _ name: String) {
+      let digest = SHA256.hash(data: Data("finetext.agent.\(client.rawValue)".utf8))
+      let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+      agents.append((Provider(id: id, name: name, baseURL: ""), client))
+    }
+    if manager.antigravity != nil { add(.antigravity, "Antigravity") }
+    for profile in manager.profiles where profile.enabled {
+      add(.acp(profile.id), profile.installation.name)
+    }
+    return agents
+  }
+
+  var textAgents: [Provider] {
+    var agents = managedAgents.map(\.provider)
+    if codex != nil && !agents.contains(Self.codexProvider) { agents.append(Self.codexProvider) }
+    if claudeCode != nil && !agents.contains(Self.claudeCodeProvider) { agents.append(Self.claudeCodeProvider) }
+    return agents
+  }
+
+  func isAgent(_ ref: ModelRef) -> Bool {
+    isCodex(ref) || isClaudeCode(ref) || managedAgents.contains { $0.provider.id == ref.providerID }
+  }
+
   func agentClient(for ref: ModelRef) throws -> any AgentClient {
+    if let agent = managedAgents.first(where: { $0.provider.id == ref.providerID }) {
+      return try FineTextAgents.client(agent.client)
+    }
     if isCodex(ref) {
       guard let codex else { throw CodexError.notInstalled }
       return AgentTextSession.codex(codex)
     }
-    guard let claudeCode else { throw ClaudeCodeError.notInstalled }
+    guard isClaudeCode(ref), let claudeCode else { throw ClaudeCodeError.notInstalled }
     return AgentTextSession.claude(claudeCode)
   }
 
@@ -122,7 +159,11 @@ enum Keychain {
     guard let client = try? agentClient(for: ref) else { return }
     loading.insert(id)
     defer { loading.remove(id) }
-    let options = await client.availableModels()
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+    catch { return }
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let options = await client.availableModels(workingDirectory: directory)
     var seen = Set<String>()
     let unique = options.filter { !$0.id.isEmpty && seen.insert($0.id).inserted && CLIModels.explicitModel($0.id) != nil }
     models[id] = unique.map { RemoteModel(id: $0.id, generatesImages: false, generatesText: true) }
@@ -132,7 +173,7 @@ enum Keychain {
 
   func modelName(_ ref: ModelRef) -> String {
     if isFlowcy(ref) { return flowcy.alias(for: ref.modelID) ?? ref.modelID }
-    if (isCodex(ref) || isClaudeCode(ref)) && CLIModels.explicitModel(ref.modelID) == nil {
+    if isAgent(ref) && CLIModels.explicitModel(ref.modelID) == nil {
       return LocalizableKey.cliDefaultModel.string
     }
     return cliModelNames[ref.providerID]?[ref.modelID] ?? ref.modelID
@@ -150,12 +191,13 @@ enum Keychain {
   }
 
   private func persist() {
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     defaults.set(try? JSONEncoder().encode(providers), forKey: DefaultsKey.providers)
     defaults.set(try? JSONEncoder().encode(models), forKey: DefaultsKey.modelCache)
   }
 
   func provider(_ id: UUID) -> Provider? {
+    if let agent = managedAgents.first(where: { $0.provider.id == id }) { return agent.provider }
     if id == Self.codexProvider.id { return codex == nil ? nil : Self.codexProvider }
     if id == Self.claudeCodeProvider.id { return claudeCode == nil ? nil : Self.claudeCodeProvider }
     if id == Self.flowcyProvider.id { return flowcy.isSignedIn ? Self.flowcyProvider : nil }
@@ -218,11 +260,11 @@ enum Keychain {
 
   func models(for id: UUID, kind: ModelKind) -> [RemoteModel] {
     if id == Self.codexProvider.id {
-      guard codex != nil else { return [] }
-      return kind == .image ? [Self.codexImageModel] : [Self.codexTextModel] + (models[id] ?? [])
+      if kind == .image { return codex == nil ? [] : [Self.codexImageModel] }
+      return provider(id) == nil ? [] : [Self.codexTextModel] + (models[id] ?? [])
     }
     if id == Self.claudeCodeProvider.id {
-      return kind == .text && claudeCode != nil ? [Self.claudeCodeTextModel] + (models[id] ?? []) : []
+      return kind == .text && provider(id) != nil ? [Self.claudeCodeTextModel] + (models[id] ?? []) : []
     }
     if id == Self.flowcyProvider.id {
       guard kind == .text, flowcy.isSignedIn else { return [] }
@@ -231,12 +273,17 @@ enum Keychain {
     if id == Provider.localID {
       return kind == .text ? local.models.map { RemoteModel(id: $0.id, generatesImages: false, generatesText: true) } : []
     }
+    if managedAgents.contains(where: { $0.provider.id == id }) {
+      let option = RemoteModel(id: "agent-default", generatesImages: false, generatesText: true)
+      return kind == .text ? [option] + (models[id] ?? []) : []
+    }
+    guard providers.contains(where: { $0.id == id }) else { return [] }
     return (models[id] ?? []).filter { kind == .image ? $0.generatesImages : $0.generatesText }
   }
 
   func displayName(_ ref: ModelRef) -> String {
-    if isClaudeCode(ref) || isCodex(ref) {
-      let provider = isCodex(ref) ? "Codex" : "Claude Code"
+    if isAgent(ref) {
+      let provider = provider(ref.providerID)?.name ?? (isCodex(ref) ? "Codex" : "Claude Code")
       return CLIModels.explicitModel(ref.modelID) == nil ? provider : "\(modelName(ref)) · \(provider)"
     }
     if isFlowcy(ref) { return "\(modelName(ref)) · Flowcy" }
@@ -263,11 +310,11 @@ enum Keychain {
   }
 
   private(set) var stored: Stored {
-    didSet { UserDefaults.standard.set(try? JSONEncoder().encode(stored), forKey: DefaultsKey.preferences) }
+    didSet { DefaultsKey.store.set(try? JSONEncoder().encode(stored), forKey: DefaultsKey.preferences) }
   }
 
   init() {
-    if let data = UserDefaults.standard.data(forKey: DefaultsKey.preferences), let saved = try? JSONDecoder().decode(Stored.self, from: data) {
+    if let data = DefaultsKey.store.data(forKey: DefaultsKey.preferences), let saved = try? JSONDecoder().decode(Stored.self, from: data) {
       stored = saved
     } else {
       stored = Stored()

@@ -224,9 +224,48 @@ enum ImageSize: String, CaseIterable, Identifiable, Sendable {
   }
 }
 
+// MARK: - Launch isolation
+
+/// Automation arguments select a disposable workspace even outside Debug builds.
+enum FineTextSession: Sendable {
+  case normal, demo, empty, storageFailure
+
+  static let current = FineTextSession(arguments: ProcessInfo.processInfo.arguments)
+  static let identifier = "app.rxlab.finetext.preview." + UUID().uuidString
+
+  init(arguments: [String]) {
+    let flags = Set(arguments)
+    if flags.contains("-FineTextSimulateStorageFailure") {
+      self = .storageFailure
+    } else if flags.contains("-FineTextEmptyWorkspace") {
+      self = .empty
+    } else if !flags.isDisjoint(with: [
+      "-FineTextDemo", "-FineTextUITesting", "-FineTextCaptureDir",
+      "-FineTextInsightPreview", "-FineTextDestination", "-FineTextAppearance"
+    ]) {
+      self = .demo
+    } else {
+      self = .normal
+    }
+  }
+
+  static var supportDirectory: URL {
+    current == .normal ? .applicationSupportDirectory :
+      FileManager.default.temporaryDirectory.appending(path: identifier, directoryHint: .isDirectory)
+  }
+
+  static func keychainService(_ name: String) -> String {
+    current == .normal ? name : identifier + "." + name
+  }
+}
+
 // MARK: - Defaults
 
 enum DefaultsKey {
+  static var store: UserDefaults {
+    FineTextSession.current == .normal ? .standard : UserDefaults(suiteName: FineTextSession.identifier)!
+  }
+
   static let humanizationMode = "humanizationMode"
   static let humanizationEngine = "humanizationEngine"
   static let detectorEngine = "aiDetectorEngine"
@@ -243,7 +282,7 @@ enum DefaultsKey {
   static let analyticsEnabled = "analyticsEnabled"
 
   static func register() {
-    UserDefaults.standard.register(defaults: [
+    DefaultsKey.store.register(defaults: [
       humanizeRounds: 3,
       pivotLanguage: Language.japanese.code,
       gemmaModel: TranslationModel.default.id,

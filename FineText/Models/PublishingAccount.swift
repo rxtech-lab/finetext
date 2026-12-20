@@ -72,7 +72,11 @@ enum AnalyticsRefreshPolicy: String, CaseIterable, Codable, Identifiable, Sendab
   var platformRaw = PublishingPlatform.x.rawValue
   var handle = ""
   var displayName = ""
+  // Local label only. Provider identity and credentials survive alias edits.
+  var alias: String?
   var accountKind = "Personal"
+  var remoteAccountID = ""
+  var grantedScopesRaw = ""
   var publishingPermissionRaw = AccountPublishingPermission.direct.rawValue
   var analyticsPermissionRaw = AccountAnalyticsPermission.active.rawValue
   var refreshPolicyRaw = AnalyticsRefreshPolicy.auto.rawValue
@@ -80,7 +84,7 @@ enum AnalyticsRefreshPolicy: String, CaseIterable, Codable, Identifiable, Sendab
   var autoRefreshEnabled = true
   var monthlyRequestBudget = 500
   var monthlyRequestsUsed = 0
-  var isSimulated = true
+  var isSimulated = false
   var tokenExpiresAt: Date?
   var connectedAt = Date.now
   var lastVerifiedAt: Date?
@@ -89,31 +93,43 @@ enum AnalyticsRefreshPolicy: String, CaseIterable, Codable, Identifiable, Sendab
     platform: PublishingPlatform,
     handle: String,
     displayName: String,
+    alias: String? = nil,
     accountKind: String = "Account",
+    remoteAccountID: String = "",
+    grantedScopes: [String] = [],
     publishingPermission: AccountPublishingPermission = .direct,
     analyticsPermission: AccountAnalyticsPermission = .active,
     refreshPolicy: AnalyticsRefreshPolicy? = nil,
-    isSimulated: Bool = true
+    tokenExpiresAt: Date? = nil,
+    isSimulated: Bool = false
   ) {
     self.platformRaw = platform.rawValue
     self.handle = handle
     self.displayName = displayName
+    self.alias = alias?.trimmed
     self.accountKind = accountKind
+    self.remoteAccountID = remoteAccountID
+    self.grantedScopesRaw = grantedScopes.joined(separator: " ")
     self.publishingPermissionRaw = publishingPermission.rawValue
-    self.analyticsPermissionRaw = analyticsPermission.rawValue
+    let resolvedAnalyticsPermission: AccountAnalyticsPermission = platform.isEmail ? .noAccess : analyticsPermission
+    self.analyticsPermissionRaw = resolvedAnalyticsPermission.rawValue
+    self.tokenExpiresAt = tokenExpiresAt
     self.isMetered = platform.isMeteredAPI
     // Metered connectors default to manual refresh until the user enables automatic collection with a budget.
-    if let refreshPolicy {
+    if platform.isEmail {
+      self.refreshPolicyRaw = AnalyticsRefreshPolicy.off.rawValue
+      self.autoRefreshEnabled = false
+    } else if let refreshPolicy {
       self.refreshPolicyRaw = refreshPolicy.rawValue
       self.autoRefreshEnabled = (refreshPolicy == .auto || refreshPolicy == .interval6h)
     } else if platform.isMeteredAPI {
       self.refreshPolicyRaw = AnalyticsRefreshPolicy.manual.rawValue
       self.autoRefreshEnabled = false
     } else {
-      self.refreshPolicyRaw = analyticsPermission.canCollectAnalytics
+      self.refreshPolicyRaw = resolvedAnalyticsPermission.canCollectAnalytics
         ? AnalyticsRefreshPolicy.auto.rawValue
         : AnalyticsRefreshPolicy.off.rawValue
-      self.autoRefreshEnabled = analyticsPermission.canCollectAnalytics
+      self.autoRefreshEnabled = resolvedAnalyticsPermission.canCollectAnalytics
     }
     self.isSimulated = isSimulated
   }
@@ -138,6 +154,16 @@ enum AnalyticsRefreshPolicy: String, CaseIterable, Codable, Identifiable, Sendab
     set { refreshPolicyRaw = newValue.rawValue }
   }
 
+  var grantedScopes: [String] {
+    get { grantedScopesRaw.split(separator: " ").map(String.init) }
+    set { grantedScopesRaw = newValue.joined(separator: " ") }
+  }
+
+  var accountLabel: String {
+    guard let alias, !alias.isEmpty else { return handle }
+    return "\(alias) · \(handle)"
+  }
+
   var keychainAccessTokenKey: String { "oauth.access.\(platformRaw).\(id.uuidString)" }
   var keychainRefreshTokenKey: String { "oauth.refresh.\(platformRaw).\(id.uuidString)" }
 
@@ -151,5 +177,21 @@ enum AnalyticsRefreshPolicy: String, CaseIterable, Codable, Identifiable, Sendab
       && refreshPolicy != .off
       && refreshPolicy != .manual
       && !isBudgetExhausted
+  }
+}
+
+extension Array where Element == PublishingAccount {
+  /// Only unassigned destinations may default to the sole connected account.
+  func publishingAccount(for platform: PublishingPlatform, id: UUID?) -> PublishingAccount? {
+    if let id { return first { $0.id == id && $0.platform == platform } }
+    let matches = filter { $0.platform == platform }
+    return matches.count == 1 ? matches.first : nil
+  }
+
+  /// Resolves an email account by explicit ID, or defaults only when a single email account is connected.
+  func emailAccount(id: UUID?) -> PublishingAccount? {
+    let matches = filter { $0.platform.isEmail }
+    if let id { return matches.first { $0.id == id } }
+    return matches.count == 1 ? matches.first : nil
   }
 }

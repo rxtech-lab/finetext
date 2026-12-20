@@ -307,7 +307,7 @@ enum StructuredOutput {
     let catalog = cached ?? fallback ?? PresetCatalog(schemaVersion: 1, version: "empty", items: [])
     self.catalog = catalog
     entries = catalog.entries
-    lastChecked = UserDefaults.standard.object(forKey: Self.lastCheckedKey) as? Date
+    lastChecked = DefaultsKey.store.object(forKey: Self.lastCheckedKey) as? Date
   }
 
   /// `PresetsURL` in Info.plist: localhost for Debug, the production website for Release.
@@ -317,7 +317,7 @@ enum StructuredOutput {
   }
 
   static var defaultCacheURL: URL {
-    URL.applicationSupportDirectory.appending(path: "FineText", directoryHint: .isDirectory).appending(path: "presets.json")
+    FineTextSession.supportDirectory.appending(path: "FineText", directoryHint: .isDirectory).appending(path: "presets.json")
   }
 
   func entry(id: String) -> PresetEntry? { entries.first { $0.id == id } }
@@ -353,7 +353,7 @@ enum StructuredOutput {
       if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { throw Failure.http(http.statusCode) }
       let fresh = try PresetCatalog.decode(data)
       lastChecked = .now
-      UserDefaults.standard.set(lastChecked, forKey: Self.lastCheckedKey)
+      DefaultsKey.store.set(lastChecked, forKey: Self.lastCheckedKey)
       lastError = nil
       guard fresh.version != catalog.version else { return false }
       try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
