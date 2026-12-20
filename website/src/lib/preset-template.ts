@@ -240,7 +240,7 @@ export function parseTemplate(source: string): Node[] {
 
 // MARK: Rendering
 
-const graphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("en", { granularity: "grapheme" }) : null;
 const missing = (v: TemplateValue) => v === undefined || v === null;
 const truthy = (v: TemplateValue) =>
   !missing(v) && v !== false && v !== 0 && v !== "" && !(typeof v === "object" && !Object.keys(v!).length);
@@ -288,8 +288,8 @@ function evaluate(e: Expr, context: Record<string, TemplateValue>): TemplateValu
         case "capitalize": return text ? text[0].toUpperCase() + text.slice(1).toLowerCase() : text;
         case "title": return text.toLowerCase().replace(/(^|[^A-Za-z0-9'])([a-z])/g, (_, a, b) => a + b.toUpperCase());
         case "trim": return text.trim();
-        // Grapheme count, like Swift's String.count.
-        case "length": return typeof value === "object" && value ? Object.keys(value).length : [...graphemes.segment(text)].length;
+        // Match Swift's String.count, falling back to Unicode code points in older browsers.
+        case "length": return typeof value === "object" && value ? Object.keys(value).length : [...(graphemes?.segment(text) ?? text)].length;
         case "default": return missing(value) || value === "" ? args[0] : value;
         case "replace": return text.split(stringify(args[0])).join(stringify(args[1]));
       }

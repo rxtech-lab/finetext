@@ -14,10 +14,7 @@ struct ComposerView: View {
   @State private var showAttachLiveURLSheet = false
 
   private var activeCompositions: [PlatformComposition] {
-    let list = studio.compositions(for: studio.activeRun?.id)
-    let source = list.isEmpty ? studio.compositions : list
-    let order = Dictionary(uniqueKeysWithValues: PublishingPlatform.allCases.enumerated().map { ($0.element, $0.offset) })
-    return source.sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
+    studio.compositions(for: studio.activeRun?.id)
   }
 
   private var selectedComposition: PlatformComposition? {
@@ -48,8 +45,9 @@ struct ComposerView: View {
       Divider()
       footerActionBar
     }
-    .onAppear {
-      if selectedCompositionID == nil { selectedCompositionID = activeCompositions.first?.id }
+    .onChange(of: activeCompositions.map(\.id), initial: true) { _, ids in
+      if let selectedCompositionID, ids.contains(selectedCompositionID) { return }
+      selectedCompositionID = ids.first
     }
     .sheet(isPresented: $showPublishConfirmSheet) {
       PublishConfirmationSheet(
@@ -119,14 +117,25 @@ struct ComposerView: View {
 
   private var emptyState: some View {
     ContentUnavailableView {
-      Label("No Platform Compositions Yet", systemImage: "square.and.pencil")
+      Label("No Posts to Review", systemImage: "paperplane")
     } description: {
-      Text("Run a flow from New Text, or create platform drafts to compose and preview posts before publishing.")
-    } actions: {
-      Button("Create Sample Batch for Current Draft") {
-        seedQuickCompositionsFromActiveDraft()
+      if studio.activeDraft == nil {
+        Text("Open a draft to review its posts.")
+      } else if let run = studio.activeRun {
+        Text("This run of \(run.workflowName) has no posts yet.")
+      } else {
+        Text("Run a flow from the editor or create sample posts for this draft.")
       }
-      .buttonStyle(.borderedProminent)
+    } actions: {
+      if studio.activeDraft == nil {
+        Button("Browse Drafts") { studio.selectedDestination = .drafts }
+      } else if studio.activeRun != nil {
+        Button("Open Flows") { studio.selectedDestination = .flows }
+      } else {
+        Button("Open in Editor") { studio.selectedDestination = .newText }
+        Button("Create Sample Posts") { seedQuickCompositionsFromActiveDraft() }
+          .buttonStyle(.borderedProminent)
+      }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
@@ -670,12 +679,11 @@ struct ComposerView: View {
   }
 
   private func seedQuickCompositionsFromActiveDraft() {
-    guard let draft = studio.activeDraft else { return }
+    guard let draft = studio.activeDraft, studio.activeRun == nil else { return }
     let platforms: [PublishingPlatform] = [.x, .youtube, .tiktok]
     for platform in platforms {
       let comp = PlatformComposition(
         draftID: draft.id,
-        runID: studio.activeRun?.id,
         platform: platform,
         title: platform == .youtube ? draft.displayTitle : "",
         caption: draft.originalText.trimmed.isEmpty ? "Today we're launching FineText flows across platforms." : draft.originalText
@@ -686,7 +694,7 @@ struct ComposerView: View {
     }
     try? studio.context.save()
     studio.reloadAll()
-    selectedCompositionID = activeCompositions.first?.id
+    studio.showOverlay("Created sample posts for this draft", symbol: "paperplane")
   }
 }
 

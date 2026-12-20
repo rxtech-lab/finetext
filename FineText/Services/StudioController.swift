@@ -6,6 +6,7 @@ import SwiftData
 enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   case newText
   case drafts
+  case menuBarHistory
   case flows
   case mediaLibrary
   case composer
@@ -17,8 +18,9 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   var title: String {
     switch self {
-    case .newText: "New Text"
+    case .newText: "Editor"
     case .drafts: "Drafts"
+    case .menuBarHistory: LocalizableKey.menuBarHistory.string
     case .flows: "Flows"
     case .mediaLibrary: "Media Library"
     case .composer: "Composer"
@@ -30,19 +32,16 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   var symbolName: String {
     switch self {
-    case .newText: "plus.square.on.square"
-    case .drafts: "doc.text"
+    case .newText: "square.and.pencil"
+    case .drafts: "doc.on.doc"
+    case .menuBarHistory: "clock.arrow.circlepath"
     case .flows: "arrow.triangle.branch"
     case .mediaLibrary: "photo.on.rectangle.angled"
-    case .composer: "square.and.pencil"
-    case .published: "chart.line.uptrend.xyaxis"
-    case .insights: "sparkles.rectangle.stack"
-    case .accounts: "person.crop.circle.badge.checkmark"
+    case .composer: "paperplane"
+    case .published: "checkmark.circle"
+    case .insights: "chart.line.uptrend.xyaxis"
+    case .accounts: "person.crop.circle"
     }
-  }
-
-  static var primarySidebarItems: [StudioDestination] {
-    [.newText, .drafts, .flows, .mediaLibrary, .published, .insights]
   }
 }
 
@@ -58,7 +57,14 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
 
-  var selectedDestination: StudioDestination = .newText
+  var selectedDestination: StudioDestination = .newText {
+    didSet {
+      // Browsing the saved flows library doesn't change the editor's assigned flow.
+      if selectedDestination == .newText, let draft = activeDraft {
+        selectedWorkflowID = draft.selectedWorkflowID
+      }
+    }
+  }
   var activeDraft: ContentDraft?
   var activeRun: WorkflowRun?
   var selectedWorkflowID: UUID?
@@ -82,7 +88,6 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   private(set) var publishedPosts: [PublishedPost] = []
   private(set) var insightReports: [InsightReport] = []
   private(set) var researchReferences: [ResearchReference] = []
-  private(set) var legacySessions: [RefinementSession] = []
 
   init(
     container: ModelContainer,
@@ -198,7 +203,6 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     publishedPosts = (try? context.fetch(FetchDescriptor<PublishedPost>(sortBy: [SortDescriptor(\.publishedAt, order: .reverse)]))) ?? []
     insightReports = (try? context.fetch(FetchDescriptor<InsightReport>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
     researchReferences = (try? context.fetch(FetchDescriptor<ResearchReference>(sortBy: [SortDescriptor(\.createdAt, order: .forward)]))) ?? []
-    legacySessions = (try? HistoryStore.page(in: context, query: "", offset: 0)) ?? []
   }
 
   // MARK: - Overlay feedback
@@ -258,47 +262,60 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   // MARK: - Draft CRUD
 
-  @discardableResult
-  func createNewDraft(title: String = "", originalText: String = "", workflow: Workflow? = nil) -> ContentDraft {
-    let wf = workflow ?? selectedWorkflow ?? activeWorkflows.first
+  func createNewDraft(from session: RefinementSession? = nil) {
+    let wf = selectedWorkflow
     let draft = ContentDraft(
-      title: title,
-      originalText: originalText,
+      title: session?.title ?? "",
+      originalText: session?.originalText ?? "",
       workflowID: wf?.id,
       enabledPlatforms: wf?.targetPlatforms ?? [.x, .linkedin, .youtube]
     )
     draft.selectedWorkflowVersionNumber = wf?.currentVersionNumber
+    draft.legacySessionID = session?.id
     context.insert(draft)
-    try? context.save()
-    reloadAll()
+    do {
+      try context.save()
+    } catch {
+      // Cancel only this insert. Quick Edit can have unsaved changes in the same context.
+      context.delete(draft)
+      showOverlay("Couldn’t create draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return
+    }
+    drafts.insert(draft, at: 0)
     activeDraft = draft
     activeRun = nil
-    selectedWorkflowID = wf?.id
     selectedDestination = .newText
-    return draft
+    showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
   }
 
-  func saveDraft(_ draft: ContentDraft) {
+  /// Keep the cached draft list in edit order without refetching the store on every keystroke.
+  func markDraftEdited(_ draft: ContentDraft) {
     draft.updatedAt = .now
-    try? context.save()
-    reloadAll()
-    showOverlay(storageHealth.isPersistent ? "Draft saved locally" : "Draft updated in temporary session", symbol: "checkmark.circle")
+    guard drafts.first?.id != draft.id, let index = drafts.firstIndex(where: { $0.id == draft.id }) else { return }
+    drafts.remove(at: index)
+    drafts.insert(draft, at: 0)
+  }
+
+  func saveDraft(_ draft: ContentDraft, successMessage: String? = nil) {
+    markDraftEdited(draft)
+    do {
+      try context.save()
+      let message = storageHealth.isPersistent ? "Draft saved locally" : "Draft updated in temporary session"
+      showOverlay(successMessage ?? message, symbol: "checkmark.circle")
+    } catch {
+      showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+    }
   }
 
   func deleteDraft(_ draft: ContentDraft) {
-    if activeDraft?.id == draft.id { activeDraft = nil }
+    if activeDraft?.id == draft.id {
+      activeDraft = nil
+      activeRun = nil
+    }
     context.delete(draft)
     try? context.save()
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
-  }
-
-  func importLegacySessionAsDraft(_ session: RefinementSession) {
-    let draft = createNewDraft(title: session.title, originalText: session.originalText)
-    draft.legacySessionID = session.id
-    try? context.save()
-    reloadAll()
-    showOverlay("Opened history session in workspace", symbol: "clock.arrow.circlepath")
   }
 
   // MARK: - Workflow CRUD & Versioning
@@ -394,13 +411,19 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 
     showOverlay("Running \(wf?.name ?? "Flow")…", symbol: "play.circle", isWorking: true)
+    let progressID = actionOverlay?.id
     do {
       let run = try workflowEngine.createRun(for: draft, workflow: wf, baseSteps: baseSteps)
+      runs.insert(run, at: 0)
       activeRun = run
       selectedDestination = .flows
       _ = try await workflowEngine.execute(run: run, originalText: draft.originalText, storageHealth: storageHealth)
       reloadAll()
-      activeRun = runs.first { $0.id == run.id } ?? run
+      // A different draft or run may have been opened while this one was executing.
+      guard activeRun?.id == run.id else {
+        if actionOverlay?.id == progressID { clearOverlay() }
+        return
+      }
 
       if run.stepResults.contains(where: { $0.errorMessage?.contains("Film Studio") == true }) {
         let missingBranch = run.stepResults.first(where: { $0.errorMessage?.contains("Film Studio") == true })?.branchPlatform?.displayName ?? "Media"
@@ -414,7 +437,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   }
 
   func resumeRun(_ run: WorkflowRun) async {
-    guard let draft = drafts.first(where: { $0.id == run.draftID }) ?? activeDraft else { return }
+    guard let draft = drafts.first(where: { $0.id == run.draftID }) else { return }
     showOverlay("Resuming \(run.workflowName)…", symbol: "play.circle", isWorking: true)
     do {
       _ = try await workflowEngine.execute(run: run, originalText: draft.originalText, storageHealth: storageHealth)
@@ -436,18 +459,11 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   // MARK: - Composer & Publishing
 
   func compositions(for runID: UUID?) -> [PlatformComposition] {
+    guard let draft = activeDraft else { return [] }
     let order = Dictionary(uniqueKeysWithValues: PublishingPlatform.allCases.enumerated().map { ($1, $0) })
-    let sortByPlatform: ([PlatformComposition]) -> [PlatformComposition] = { list in
-      list.sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
-    }
-    if let runID {
-      let matching = compositions.filter { $0.runID == runID }
-      if !matching.isEmpty { return sortByPlatform(matching) }
-    }
-    if let draft = activeDraft {
-      return sortByPlatform(compositions.filter { $0.draftID == draft.id })
-    }
-    return sortByPlatform(compositions)
+    return compositions
+      .filter { $0.draftID == draft.id && $0.runID == runID }
+      .sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
   }
 
   func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone) async {

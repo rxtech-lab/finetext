@@ -35,6 +35,9 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case customPlatformUpdated
   case customPlatformSaved
   case customPlatformDeleted
+  case quickEdit
+  case openFineText
+  case menuBarHistory
   case history
   case costUnavailable
   case costTrackingHint

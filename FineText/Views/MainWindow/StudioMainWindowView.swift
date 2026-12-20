@@ -5,16 +5,13 @@ import SwiftUI
 /// and destination-specific center + inspector panes.
 struct StudioMainWindowView: View {
   @Environment(StudioController.self) private var studio
-  @Environment(Workspace.self) private var workspace
   @Environment(\.openSettings) private var openSettings
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
   var body: some View {
-    @Bindable var studio = studio
-
     NavigationSplitView(columnVisibility: $columnVisibility) {
       sidebar
-        .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
+        .navigationSplitViewColumnWidth(min: 205, ideal: 224, max: 270)
     } detail: {
       VStack(spacing: 0) {
         if !studio.storageHealth.isPersistent {
@@ -26,32 +23,17 @@ struct StudioMainWindowView: View {
       }
     }
     .navigationSplitViewStyle(.balanced)
+    .navigationTitle(studio.selectedDestination.title)
     .toolbar {
-      ToolbarItem(placement: .navigation) {
-        HStack(spacing: 6) {
-          Image(systemName: "wand.and.sparkles")
-            .foregroundStyle(Color.accentColor)
-          Text(studio.selectedDestination.title)
-            .font(.headline)
-        }
-      }
-      ToolbarItemGroup(placement: .primaryAction) {
-        storageBadge
-        if studio.selectedDestination != .composer, !studio.compositions(for: studio.activeRun?.id).isEmpty {
-          Button {
-            studio.selectedDestination = .composer
-          } label: {
-            Label("Composer", systemImage: "paperplane")
-          }
-          .help("Open platform publishing composer")
-        }
+      ToolbarItem(placement: .primaryAction) {
         Button {
-          NSApp.activate()
-          openSettings()
+          studio.createNewDraft()
         } label: {
-          Label("Settings", systemImage: "gearshape")
+          Label("New Draft", systemImage: "plus")
         }
-        .help("Open FineText Settings")
+        .labelStyle(.titleAndIcon)
+        .keyboardShortcut("n", modifiers: .command)
+        .help("Start a new draft in the editor")
       }
     }
     .overlay(alignment: .bottom) {
@@ -99,68 +81,53 @@ struct StudioMainWindowView: View {
     @Bindable var studio = studio
     return List(selection: $studio.selectedDestination) {
       Section("Workspace") {
-        ForEach(StudioDestination.primarySidebarItems) { item in
-          HStack {
-            Label(item.title, systemImage: item.symbolName)
-            Spacer()
-            if let badge = sidebarBadge(for: item) {
-              Text(badge)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(.quaternary, in: Capsule())
-            }
-          }
-          .tag(item)
-        }
-        HStack {
-          Label("Composer", systemImage: StudioDestination.composer.symbolName)
-          Spacer()
-          let count = studio.compositions(for: studio.activeRun?.id).count
-          if count > 0 {
-            Text("\(count)")
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1)
-              .background(.quaternary, in: Capsule())
-          }
-        }
-        .tag(StudioDestination.composer)
+        sidebarItem(.newText)
+        sidebarItem(.drafts, count: studio.drafts.count)
+        sidebarItem(.flows, count: studio.activeWorkflows.count)
+        sidebarItem(.mediaLibrary, count: studio.mediaAssets.count)
       }
-
-      Section("Connections") {
+      Section("Publishing") {
+        sidebarItem(.composer, count: studio.compositions(for: studio.activeRun?.id).count)
+        sidebarItem(.published, count: studio.publishedPosts.count)
+        sidebarItem(.insights)
         HStack {
-          Label("Accounts", systemImage: StudioDestination.accounts.symbolName)
-          Spacer()
-          let attention = studio.accounts.filter { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }.count
-          if attention > 0 {
+          sidebarItem(.accounts)
+          if studio.accounts.contains(where: { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }) {
+            Spacer()
             Image(systemName: "exclamationmark.circle.fill")
               .foregroundStyle(.orange)
-              .font(.caption)
+              .help("An account needs attention")
           }
         }
         .tag(StudioDestination.accounts)
       }
+      Section(LocalizableKey.quickEdit.string) {
+        sidebarItem(.menuBarHistory)
+      }
     }
     .listStyle(.sidebar)
+    .safeAreaInset(edge: .bottom) {
+      HStack {
+        storageBadge
+        Spacer()
+        Button {
+          NSApp.activate()
+          openSettings()
+        } label: {
+          Label(LocalizableKey.settings.string, systemImage: "gearshape")
+        }
+        .buttonStyle(.borderless)
+        .labelStyle(.iconOnly)
+        .help("Open FineText Settings")
+      }
+      .padding(16)
+    }
   }
 
-  private func sidebarBadge(for item: StudioDestination) -> String? {
-    switch item {
-    case .drafts:
-      let count = studio.drafts.count + studio.legacySessions.count
-      return count > 0 ? "\(count)" : nil
-    case .flows:
-      return "\(studio.activeWorkflows.count)"
-    case .mediaLibrary:
-      return studio.mediaAssets.isEmpty ? nil : "\(studio.mediaAssets.count)"
-    case .published:
-      return studio.publishedPosts.isEmpty ? nil : "\(studio.publishedPosts.count)"
-    default:
-      return nil
-    }
+  private func sidebarItem(_ destination: StudioDestination, count: Int = 0) -> some View {
+    Label(destination.title, systemImage: destination.symbolName)
+      .badge(count)
+      .tag(destination)
   }
 
   @ViewBuilder
@@ -170,6 +137,8 @@ struct StudioMainWindowView: View {
       NewTextView()
     case .drafts:
       DraftsView()
+    case .menuBarHistory:
+      MenuBarHistoryView()
     case .flows:
       FlowsView()
     case .mediaLibrary:
@@ -194,9 +163,6 @@ struct StudioMainWindowView: View {
         .font(.caption)
         .foregroundStyle(.secondary)
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 4)
-    .background(.quaternary.opacity(0.6), in: Capsule())
     .help(studio.storageHealth.isPersistent ? "All drafts, flows, and analytics snapshots are saved locally." : "Temporary in-memory session.")
   }
 }

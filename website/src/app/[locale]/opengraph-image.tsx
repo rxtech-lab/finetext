@@ -1,6 +1,6 @@
 import { ImageResponse } from "next/og";
 import { isLocale, locales, type Locale } from "@/lib/locales";
-import { messages } from "@/lib/messages";
+import { headline, messages } from "@/lib/messages";
 import { iconSvg } from "@/lib/icon-svg";
 
 export const alt = "FineText — rewrite, translate, and create images from your Mac’s menu bar";
@@ -24,12 +24,6 @@ async function loadFont(family: string, weight: number, text: string): Promise<A
 
 export function generateStaticParams() {
   return locales.map(locale => ({ locale }));
-}
-
-/** Splits the headline after its first clause so each half can be lit on its own line. */
-function headline(title: string): [string, string] {
-  const match = title.match(/^(.+?[.。，,])\s*(.+)$/);
-  return match ? [match[1], match[2]] : [title, ""];
 }
 
 export default async function Image({ params }: { params: Promise<{ locale: string }> }) {

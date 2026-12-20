@@ -1,345 +1,272 @@
 import SwiftUI
 
-/// Step 1: Enter original content, choose a saved flow, customize active platforms/branches for this draft, and run.
 struct NewTextView: View {
   @Environment(StudioController.self) private var studio
   @State private var showAddTemporaryBranch = false
-  @State private var draftTitle = ""
-  @State private var originalText = ""
 
   var body: some View {
-    HSplitView {
-      mainEditorPane
-        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
-      rightInspectorPane
-        .frame(minWidth: 260, idealWidth: 300, maxWidth: 360, maxHeight: .infinity)
-    }
-    .onAppear { syncFromActiveDraft() }
-    .onChange(of: studio.activeDraft?.id) { syncFromActiveDraft() }
-    .sheet(isPresented: $showAddTemporaryBranch) {
-      AddTemporaryBranchSheet { override in
-        guard let draft = studio.activeDraft else { return }
-        var temp = draft.temporaryBranches
-        temp.removeAll { $0.platform == override.platform }
-        temp.append(override)
-        draft.temporaryBranches = temp
-        var enabled = draft.enabledPlatforms
-        if !enabled.contains(override.platform) {
-          enabled.append(override.platform)
-          draft.enabledPlatforms = enabled
+    if let draft = studio.activeDraft {
+      HSplitView {
+        editor(for: draft)
+          .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+        inspector(for: draft)
+          .frame(minWidth: 280, idealWidth: 310, maxWidth: 380, maxHeight: .infinity)
+      }
+      .id(draft.id)
+      .sheet(isPresented: $showAddTemporaryBranch) {
+        AddTemporaryBranchSheet { override in
+          var branches = draft.temporaryBranches
+          branches.removeAll { $0.platform == override.platform }
+          branches.append(override)
+          draft.temporaryBranches = branches
+          if !draft.enabledPlatforms.contains(override.platform) {
+            draft.enabledPlatforms.append(override.platform)
+          }
+          studio.saveDraft(draft, successMessage: "Added \(override.platform.displayName) to this draft")
         }
-        studio.saveDraft(draft)
-        studio.showOverlay("Added temporary \(override.platform.displayName) branch (saved flow unchanged)", symbol: "arrow.triangle.branch")
+      }
+    } else {
+      ContentUnavailableView {
+        Label("No Draft Open", systemImage: "doc.text")
+      } description: {
+        Text("Open a saved draft or start a new one.")
+      } actions: {
+        Button("Browse Drafts") { studio.selectedDestination = .drafts }
       }
     }
   }
 
-  private var mainEditorPane: some View {
-    @Bindable var studio = studio
+  private func editor(for draft: ContentDraft) -> some View {
+    @Bindable var draft = draft
+
+    return VStack(spacing: 0) {
+      VStack(alignment: .leading, spacing: 16) {
+        Label("Original text", systemImage: "doc.text")
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(.secondary)
+          .help("Your original text stays separate from generated versions.")
+
+        TextField("Draft title", text: $draft.title)
+          .textFieldStyle(.plain)
+          .font(.largeTitle.weight(.bold))
+          .onChange(of: draft.title) { studio.markDraftEdited(draft) }
+
+        Divider()
+
+        TextEditor(text: $draft.originalText)
+          .scrollContentBackground(.hidden)
+          .padding(.horizontal, -5)
+          .accessibilityLabel("Original text")
+          .overlay(alignment: .topLeading) {
+            if draft.originalText.isEmpty {
+              Text("Write or paste your text here…")
+                .foregroundStyle(.tertiary)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+          }
+          .font(.system(size: 16))
+          .lineSpacing(6)
+          .onChange(of: draft.originalText) { studio.markDraftEdited(draft) }
+      }
+      .padding(.horizontal, 36)
+      .padding(.top, 32)
+      .padding(.bottom, 16)
+      .frame(maxWidth: 800)
+
+      Divider()
+
+      HStack(spacing: 10) {
+        Text(LocalizableKey.characterCount.format(draft.originalText.count))
+          .font(.callout.monospacedDigit())
+          .foregroundStyle(.secondary)
+        Spacer()
+        if studio.activeRun?.draftID == draft.id {
+          Button("Review Results") { studio.selectedDestination = .composer }
+        }
+        if !studio.storageHealth.isPersistent {
+          Button("Export Draft") { studio.exportDraft(draft) }
+        }
+        Button("Save Draft") { studio.saveDraft(draft) }
+          .keyboardShortcut("s", modifiers: .command)
+      }
+      .buttonStyle(.bordered)
+      .padding(.horizontal, 22)
+      .frame(minHeight: 66)
+    }
+    .background(Color(nsColor: .textBackgroundColor))
+  }
+
+  private func inspector(for draft: ContentDraft) -> some View {
     let workflow = studio.selectedWorkflow
-    let draft = studio.activeDraft
+    let version = workflow?.currentVersion
+    let steps = WorkflowExecutionEngine.effectiveSteps(
+      from: version?.steps ?? StarterFlows.multilingualLaunchSteps(),
+      enabledPlatforms: draft.enabledPlatforms,
+      temporaryBranches: draft.temporaryBranches
+    )
+    let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
 
     return VStack(spacing: 0) {
       ScrollView {
         VStack(alignment: .leading, spacing: 20) {
-          // Draft title
-          VStack(alignment: .leading, spacing: 6) {
-            TextField("Draft title (e.g. Product announcement)", text: $draftTitle)
-              .font(.title2.weight(.semibold))
-              .textFieldStyle(.plain)
-              .onChange(of: draftTitle) { _, newValue in
-                draft?.title = newValue
-                draft?.updatedAt = .now
-              }
-            Divider()
-          }
+          flowPicker(for: draft)
 
-          // Saved flow picker + ordered step summary
-          VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-              Text("Flow")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 44, alignment: .leading)
-
-              Picker("Saved Flow", selection: Binding(
-                get: { studio.selectedWorkflowID ?? studio.activeWorkflows.first?.id },
-                set: { newID in
-                  studio.selectedWorkflowID = newID
-                  if let wf = studio.workflows.first(where: { $0.id == newID }), let draft {
-                    draft.selectedWorkflowID = wf.id
-                    draft.selectedWorkflowVersionNumber = wf.currentVersionNumber
-                    draft.enabledPlatforms = wf.targetPlatforms
-                    studio.saveDraft(draft)
-                  }
-                }
-              )) {
-                ForEach(studio.activeWorkflows) { wf in
-                  Text("\(wf.name) (v\(wf.currentVersionNumber))")
-                    .tag(Optional(wf.id))
-                }
-              }
-              .labelsHidden()
-              .frame(maxWidth: 320)
-
-              Button("Edit") {
-                studio.selectedDestination = .flows
-              }
-              .buttonStyle(.bordered)
-              .controlSize(.regular)
-
-              Spacer()
-
-              Button {
-                _ = studio.createNewDraft(title: "", originalText: "")
-              } label: {
-                Label("New Draft", systemImage: "square.and.pencil")
-              }
-              .buttonStyle(.borderless)
-            }
-
-            if let workflow {
-              HStack(spacing: 6) {
-                Color.clear.frame(width: 44, height: 1)
-                Image(systemName: "arrow.triangle.branch")
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                Text(workflow.orderedStepSummary)
-                  .font(.callout)
-                  .foregroundStyle(.secondary)
-              }
-            }
-          }
-          .padding(14)
-          .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-          .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
-
-          // Original text editor
-          VStack(alignment: .leading, spacing: 8) {
-            HStack {
-              Text("Original text")
-                .font(.subheadline.weight(.semibold))
-              Spacer()
-              Text("\(originalText.count) characters · Preserved separately from edits")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            ZStack(alignment: .topLeading) {
-              TextEditor(text: $originalText)
-                .font(.body)
-                .scrollContentBackground(.hidden)
-                .padding(10)
-                .onChange(of: originalText) { _, newValue in
-                  draft?.originalText = newValue
-                  draft?.updatedAt = .now
-                }
-              if originalText.isEmpty {
-                Text("Write or paste your original announcement, article, or script…")
-                  .foregroundStyle(.tertiary)
-                  .padding(.horizontal, 15)
-                  .padding(.vertical, 12)
-                  .allowsHitTesting(false)
-              }
-            }
-            .frame(minHeight: 260)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
-          }
-
-          // Run for platform selection + temporary branch customization
-          VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-              Text("Run for")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-              let candidatePlatforms = orderedCandidatePlatforms(for: draft, workflow: workflow)
-              ForEach(candidatePlatforms) { platform in
-                let isEnabled = draft?.enabledPlatforms.contains(platform) ?? false
-                Toggle(isOn: Binding(
-                  get: { isEnabled },
-                  set: { checked in
-                    guard let draft else { return }
-                    var list = draft.enabledPlatforms
-                    if checked {
-                      if !list.contains(platform) { list.append(platform) }
-                    } else {
-                      list.removeAll { $0 == platform }
-                    }
-                    draft.enabledPlatforms = list
-                    draft.updatedAt = .now
-                    try? studio.context.save()
-                  }
-                )) {
-                  Label(platform.displayName, systemImage: platform.symbolName)
+          if !shared.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(shared) { step in
+                HStack(spacing: 10) {
+                  Image(systemName: step.kind.symbolName)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 26, height: 26)
+                    .background(Color.accentColor.opacity(0.1), in: Circle())
+                  Text(step.displayLabel)
                     .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .toggleStyle(.checkbox)
+                .help(step.kind.subtitle)
+                if step.id != shared.last?.id {
+                  Rectangle()
+                    .fill(.separator)
+                    .frame(width: 1, height: 9)
+                    .frame(width: 26)
+                }
               }
+            }
+          }
 
+          Divider()
+
+          VStack(alignment: .leading, spacing: 16) {
+            HStack {
+              Text("Platforms").font(.headline)
+              Spacer()
               Button {
                 showAddTemporaryBranch = true
               } label: {
-                Label("Branch", systemImage: "plus")
+                Label("Add Branch", systemImage: "plus")
               }
-              .buttonStyle(.bordered)
-              .controlSize(.small)
+              .buttonStyle(.borderless)
+              .help("Add a platform branch to this draft only")
             }
 
-            if let draft, !draft.temporaryBranches.isEmpty {
-              HStack(spacing: 8) {
-                Image(systemName: "info.circle")
-                  .foregroundStyle(.secondary)
-                  .font(.caption)
-                Text("Temporary branches for this draft only: \(draft.temporaryBranches.map { $0.platform.displayName }.joined(separator: ", ")). Saved flow remains unchanged.")
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-              }
+            ForEach(orderedCandidatePlatforms(for: draft, workflow: workflow)) { platform in
+              let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+              platformToggle(platform, draft: draft, steps: branch)
             }
           }
         }
-        .padding(24)
+        .padding(20)
       }
+
+      Text("You’ll review each post before publishing.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal)
+        .padding(.vertical, 10)
 
       Divider()
 
-      // Action bar
+      Button {
+        Task { await studio.runFlowForActiveDraft() }
+      } label: {
+        Label("Run Flow", systemImage: "play.fill")
+          .frame(maxWidth: .infinity)
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.large)
+      .keyboardShortcut(.return, modifiers: .command)
+      .disabled(draft.originalText.trimmed.isEmpty || draft.enabledPlatforms.isEmpty || !studio.storageHealth.isPersistent)
+      .padding(.horizontal, 20)
+      .frame(minHeight: 66)
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  private func flowPicker(for draft: ContentDraft) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
       HStack {
-        if let draft {
-          Button("Save Draft") {
+        Text("Flow").font(.headline)
+        Spacer()
+        Button("Edit Flow") { studio.selectedDestination = .flows }
+          .buttonStyle(.borderless)
+      }
+
+      if studio.activeWorkflows.isEmpty {
+        Text("Multilingual Launch").foregroundStyle(.secondary)
+      } else {
+        Picker("Saved Flow", selection: Binding(
+          get: { studio.selectedWorkflow?.id },
+          set: { id in
+            guard let workflow = studio.activeWorkflows.first(where: { $0.id == id }) else { return }
+            studio.selectedWorkflowID = workflow.id
+            draft.selectedWorkflowID = workflow.id
+            draft.selectedWorkflowVersionNumber = workflow.currentVersionNumber
+            draft.enabledPlatforms = workflow.targetPlatforms
             studio.saveDraft(draft)
           }
-          .buttonStyle(.bordered)
-
-          if !studio.storageHealth.isPersistent {
-            Button("Export Draft") {
-              studio.exportDraft(draft)
-            }
-            .buttonStyle(.bordered)
+        )) {
+          ForEach(studio.activeWorkflows) { workflow in
+            Text("\(workflow.name) v\(workflow.currentVersionNumber)").tag(Optional(workflow.id))
           }
         }
-
-        Spacer()
-
-        if let run = studio.activeRun, run.draftID == studio.activeDraft?.id {
-          Button("Review Results") {
-            studio.selectedDestination = .composer
-          }
-          .buttonStyle(.bordered)
-        }
-
-        Button {
-          Task { await studio.runFlowForActiveDraft() }
-        } label: {
-          Label("Run Flow", systemImage: "play.fill")
-        }
-        .buttonStyle(.borderedProminent)
+        .labelsHidden()
         .controlSize(.large)
-        .keyboardShortcut(.return, modifiers: .command)
-        .disabled(originalText.trimmed.isEmpty || (draft?.enabledPlatforms.isEmpty ?? true) || !studio.storageHealth.isPersistent)
       }
-      .padding(.horizontal, 24)
-      .padding(.vertical, 14)
-      .background(.bar)
     }
   }
 
-  private var rightInspectorPane: some View {
-    let workflow = studio.selectedWorkflow
-    return ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        Text("FLOW PREVIEW")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.secondary)
+  private func platformToggle(
+    _ platform: PublishingPlatform,
+    draft: ContentDraft,
+    steps: [WorkflowStepDefinition]
+  ) -> some View {
+    let isEnabled = Binding(
+      get: { draft.enabledPlatforms.contains(platform) },
+      set: { enabled in
+        if enabled {
+          draft.enabledPlatforms.append(platform)
+        } else {
+          draft.enabledPlatforms.removeAll { $0 == platform }
+        }
+        studio.saveDraft(draft)
+      }
+    )
 
-        if let workflow, let version = workflow.currentVersion {
-          VStack(alignment: .leading, spacing: 4) {
-            Text(workflow.name)
-              .font(.headline)
-            Text("Version \(version.versionNumber) · \(version.steps.count) steps")
+    return Toggle(isOn: isEnabled) {
+      HStack(alignment: .top, spacing: 9) {
+        Image(systemName: platform.symbolName)
+          .foregroundStyle(.secondary)
+          .frame(width: 20, height: 16)
+        VStack(alignment: .leading, spacing: 4) {
+          HStack {
+            Text(platform.displayName).font(.body.weight(.medium))
+            if draft.temporaryBranches.contains(where: { $0.platform == platform }) {
+              Text("Draft only").font(.caption).foregroundStyle(.secondary)
+            }
+          }
+          if !steps.isEmpty {
+            Text(steps.map(\.displayLabel).joined(separator: " → "))
               .font(.caption)
               .foregroundStyle(.secondary)
-          }
-
-          VStack(alignment: .leading, spacing: 8) {
-            ForEach(version.sharedSteps) { step in
-              HStack(spacing: 8) {
-                Image(systemName: step.kind.symbolName)
-                  .foregroundStyle(Color.accentColor)
-                  .frame(width: 18)
-                Text(step.displayLabel)
-                  .font(.callout)
-                Spacer()
-                if step.isShared {
-                  Text("SHARED")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
-                }
-              }
-            }
-
-            ForEach(version.targetPlatforms) { platform in
-              let active = studio.activeDraft?.enabledPlatforms.contains(platform) ?? true
-              VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                  Image(systemName: platform.symbolName)
-                    .font(.caption)
-                  Text(platform.displayName)
-                    .font(.caption.weight(.semibold))
-                  Spacer()
-                  Text(active ? "Active" : "Skipped")
-                    .font(.caption2)
-                    .foregroundStyle(active ? Color.accentColor : .secondary)
-                }
-                ForEach(version.branchSteps(for: platform)) { step in
-                  HStack(spacing: 6) {
-                    Text("•")
-                    Text(step.displayLabel)
-                      .font(.caption)
-                      .foregroundStyle(.secondary)
-                  }
-                  .padding(.leading, 14)
-                }
-              }
-              .padding(8)
-              .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
-              .opacity(active ? 1.0 : 0.5)
-            }
+              .fixedSize(horizontal: false, vertical: true)
           }
         }
-
-        Divider()
-
-        VStack(alignment: .leading, spacing: 6) {
-          Text("PUBLISHING SAFETY")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-          Text("Running a flow stops at the Publishing Composer preview. Publishing always requires explicit confirmation.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
+        Spacer(minLength: 0)
       }
-      .padding(18)
     }
-    .background(.background.secondary.opacity(0.45))
+    .toggleStyle(.switch)
+    .controlSize(.small)
+    .accessibilityLabel(platform.displayName)
   }
 
-  private func orderedCandidatePlatforms(for draft: ContentDraft?, workflow: Workflow?) -> [PublishingPlatform] {
+  private func orderedCandidatePlatforms(for draft: ContentDraft, workflow: Workflow?) -> [PublishingPlatform] {
     var list: [PublishingPlatform] = workflow?.targetPlatforms ?? [.x, .linkedin, .youtube]
-    if let draft {
-      for p in draft.enabledPlatforms where !list.contains(p) { list.append(p) }
-      for b in draft.temporaryBranches where !list.contains(b.platform) { list.append(b.platform) }
-    }
+    for p in draft.enabledPlatforms where !list.contains(p) { list.append(p) }
+    for b in draft.temporaryBranches where !list.contains(b.platform) { list.append(b.platform) }
     return list
-  }
-
-  private func syncFromActiveDraft() {
-    draftTitle = studio.activeDraft?.title ?? ""
-    originalText = studio.activeDraft?.originalText ?? ""
   }
 }
 

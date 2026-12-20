@@ -1,11 +1,14 @@
 /* FineText interface strings. Keep placeholders consistent across languages. */
+"quickEdit" = "Quick Edit";
+"openFineText" = "Open FineText";
+"menuBarHistory" = "Menu Bar History";
 "history" = "History";
 "settings" = "Settings";
 "checkForUpdates" = "Check for Updates…";
 "quitFinetext" = "Quit FineText";
 "clearThisSession" = "Clear this session?";
 "clear" = "Clear";
-"startsANewSessionTheCurrentOneStaysInHistory" = "Starts a new session. The current one stays in History.";
+"startsANewSessionTheCurrentOneStaysInHistory" = "Starts a new session. The current one stays in Menu Bar History.";
 "rewriteAll" = "Rewrite All";
 "translateAll" = "Translate All";
 "generateAll" = "Generate All";

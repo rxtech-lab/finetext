@@ -1,4 +1,7 @@
 import { test, expect } from "@playwright/test";
+import { locales } from "../src/lib/locales";
+import { messages } from "../src/lib/messages";
+
 test("negotiates browser language and preserves explicit paths", async ({ browser }) => {
   const context = await browser.newContext({ locale: "zh-HK" });
   const page = await context.newPage();
@@ -21,15 +24,54 @@ test("dialog remembers explicit locale on future visits", async ({ page, context
   await page.goto("/");
   await expect(page).toHaveURL(/\/zh-TW$/);
 });
-test("renders all locales without horizontal overflow", async ({ page }, testInfo) => {
-  await page.setViewportSize({ width: 375, height: 812 });
-  for (const locale of ["en", "zh-CN", "zh-TW", "zh-HK"]) {
-    await page.goto(`/${locale}`);
-    await expect(page.locator("html")).toHaveAttribute("lang", locale);
-    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    if (locale === "en") await page.screenshot({ path: testInfo.outputPath("mobile.png"), fullPage: true });
+for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+  for (const locale of locales) {
+    test(`switches ${locale} feature previews without overflow at ${viewport.width}px`, async ({ page }, testInfo) => {
+      await page.setViewportSize(viewport);
+      const t = messages[locale];
+      await page.goto(`/${locale}`);
+      await expect(page.locator("html")).toHaveAttribute("lang", locale);
+      await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+      const preview = page.getByRole("figure", { name: t.previewNote });
+      const [rewrite, translate, image] = t.features;
+      const controls = page.locator("#features");
+      await expect(controls.getByRole("button", { name: rewrite.title, pressed: true })).toBeVisible();
+      await expect(preview.getByText(t.result)).toBeVisible();
+      if (locale === "en" && viewport.width === 375) {
+        await page.screenshot({ path: testInfo.outputPath("mobile.png"), fullPage: true });
+      }
+
+      for (const feature of [translate, image, rewrite]) {
+        const button = controls.getByRole("button", { name: feature.title, exact: true });
+        await button.click();
+        await expect(button).toHaveAttribute("aria-pressed", "true");
+        await expect(controls.getByRole("button", { pressed: true })).toHaveCount(1);
+        await expect(controls.getByText(feature.body)).toBeVisible();
+        await expect(preview.getByText(t.draft)).toBeVisible();
+        if (feature === translate) {
+          await expect(preview.locator('[lang="ja"]')).toContainText("湖");
+        } else if (feature === image) {
+          const sample = preview.getByRole("img", { name: t.imageAlt });
+          await expect(sample).toBeVisible();
+          await expect.poll(() => sample.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+        } else {
+          await expect(preview.getByText(t.result)).toBeVisible();
+        }
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      }
+    });
   }
+}
+
+test("animates the landscape and respects reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/en");
+  const bird = page.locator(".flock svg").first();
+  await expect(bird).toBeVisible();
+  await expect(bird).not.toHaveCSS("animation-name", "none");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(bird).toHaveCSS("animation-name", "none");
+  await expect(page.locator("html")).toHaveCSS("scroll-behavior", "auto");
 });
 test("offers a direct asset download or an honest release fallback", async ({ page }, testInfo) => {
   const errors: string[] = [];
@@ -40,7 +82,7 @@ test("offers a direct asset download or an honest release fallback", async ({ pa
     await expect(download).toHaveAttribute("href", /^https:\/\/github.com\/rxtech-lab\/finetext\/releases\/download\/[^/]+\/FineText.dmg$/);
   } else {
     await expect(page.getByText("Download details are temporarily unavailable.")).toBeVisible();
-    await expect(page.locator(".hero-actions a")).toHaveAttribute("href", "https://github.com/rxtech-lab/finetext/releases");
+    await expect(page.getByRole("link", { name: "View on GitHub" })).toHaveAttribute("href", "https://github.com/rxtech-lab/finetext/releases");
   }
   await page.screenshot({ path: testInfo.outputPath("desktop.png"), fullPage: true });
   expect(errors).toEqual([]);

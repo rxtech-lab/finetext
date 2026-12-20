@@ -3,10 +3,9 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { isLocale } from "@/lib/locales";
 import { tutorialUI, tutorialsFor, tutorialAppLinks } from "@/lib/tutorials";
-import { TutorialHeader } from "@/components/tutorials";
 import { TutorialImage } from "@/components/tutorial-image";
 import dimensions from "@/lib/tutorial-images.json";
-import { messages } from "@/lib/messages";
+import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 type Props = { params: Promise<{ locale: string; slug: string }> };
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { locale, slug } = await params;
@@ -24,7 +23,7 @@ export default async function Tutorial({ params }: Props) {
   const guide = guides[index];
   const next = guides[index + 1];
   const ui = tutorialUI(locale);
-  return <><a href="#main" className="skip-link">{messages[locale].skip}</a><TutorialHeader locale={locale} />
+  return <><SiteHeader locale={locale} active="tutorials" />
     <main id="main" className="wrap tutorial-detail">
       <nav className="tutorial-breadcrumb" aria-label={ui.nav}><Link href={`/${locale}/tutorials`}>← {ui.all}</Link><span>{String(index + 1).padStart(2, "0")} / 05</span></nav>
       <div className="tutorial-layout">
@@ -39,6 +38,6 @@ export default async function Tutorial({ params }: Props) {
           <nav className="tutorial-next" aria-label={ui.next}>{next ? <Link href={`/${locale}/tutorials/${next.slug}`}><span>{ui.next} →</span><strong>{next.title}</strong></Link> : <Link href={`/${locale}/tutorials`}>{ui.all} →</Link>}</nav>
         </article>
       </div>
-    </main>
+    </main><SiteFooter locale={locale} />
   </>;
 }

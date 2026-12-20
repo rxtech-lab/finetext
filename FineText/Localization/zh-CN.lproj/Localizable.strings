@@ -1,11 +1,14 @@
 /* FineText interface strings. Keep placeholders consistent across languages. */
+"quickEdit" = "快速编辑";
+"openFineText" = "打开 FineText";
+"menuBarHistory" = "菜单栏历史记录";
 "history" = "历史记录";
 "settings" = "设置";
 "checkForUpdates" = "检查更新…";
 "quitFinetext" = "退出 FineText";
 "clearThisSession" = "清除此会话？";
 "clear" = "清除";
-"startsANewSessionTheCurrentOneStaysInHistory" = "开始新会话。当前会话会保留在历史记录中。";
+"startsANewSessionTheCurrentOneStaysInHistory" = "开始新会话。当前会话会保留在菜单栏历史记录中。";
 "rewriteAll" = "全部改写";
 "translateAll" = "全部翻译";
 "generateAll" = "全部生成";

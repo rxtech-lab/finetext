@@ -39,13 +39,29 @@ struct MenuContentView: View {
   }
 }
 
+/// Bring the desktop workspace forward without changing either editor's selection.
+struct OpenFineTextButton: View {
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some View {
+    Button {
+      openWindow(id: AppNavigation.workspaceID)
+      NSApp.activate()
+    } label: {
+      Label(LocalizableKey.openFineText.string, systemImage: "macwindow")
+    }
+    .labelStyle(.titleAndIcon)
+    .buttonStyle(.bordered)
+    .fixedSize()
+  }
+}
+
 // MARK: - Home
 
 struct HomeView: View {
   @Environment(Workspace.self) private var workspace
   @Environment(AppUpdater.self) private var updater
   @Environment(\.openSettings) private var openSettings
-  @Environment(\.openWindow) private var openWindow
   @State private var confirmClear = false
   @State private var showCosts = false
 
@@ -53,22 +69,18 @@ struct HomeView: View {
     @Bindable var workspace = workspace
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        Label("FineText", systemImage: "wand.and.sparkles")
+        Label(LocalizableKey.quickEdit.string, systemImage: "wand.and.sparkles")
           .font(.headline)
         Spacer()
-        IconButton("macwindow", help: "Open FineText Workspace") {
-          openWindow(id: "main")
-          NSApp.activate()
+        Button {
+          workspace.route = .history
+        } label: {
+          Label(LocalizableKey.history.string, systemImage: "clock.arrow.circlepath")
         }
-        Button { showCosts = true } label: {
-          if workspace.providers.flowcy.isSignedIn {
-            FlowcyUsageLabel()
-          } else {
-            Label(workspace.sessionCost(workspace.session.id).totalLabel, systemImage: "dollarsign.circle")
-              .font(.caption).monospacedDigit()
-          }
-        }.buttonStyle(.borderless).help(LocalizableKey.usageCosts.string)
-        IconButton("clock.arrow.circlepath", help: LocalizableKey.history.string) { workspace.route = .history }
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(.borderless)
+        .help(LocalizableKey.menuBarHistory.string)
+        .accessibilityLabel(LocalizableKey.menuBarHistory.string)
         IconButton("gearshape", help: LocalizableKey.settings.string) {
           NSApp.activate()
           openSettings()
@@ -84,6 +96,7 @@ struct HomeView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        OpenFineTextButton()
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 10)
@@ -110,8 +123,20 @@ struct HomeView: View {
 
       Divider()
 
-      HStack {
-        Text(footerHint).font(.caption).foregroundStyle(.secondary)
+      HStack(spacing: 10) {
+        Text(footerHint).font(.caption).foregroundStyle(.secondary).fixedSize()
+        Divider().frame(height: 12)
+        Button { showCosts = true } label: {
+          if workspace.providers.flowcy.isSignedIn {
+            FlowcyUsageLabel()
+          } else {
+            Label(workspace.sessionCost(workspace.session.id).totalLabel, systemImage: "dollarsign.circle")
+              .font(.caption).monospacedDigit()
+          }
+        }
+        .buttonStyle(.borderless)
+        .lineLimit(1)
+        .help(LocalizableKey.usageCosts.string)
         Spacer()
         Button {
           workspace.runAll()
@@ -119,6 +144,7 @@ struct HomeView: View {
           Label(runTitle, systemImage: "sparkles")
         }
         .buttonStyle(.borderedProminent)
+        .fixedSize()
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!workspace.canRunAll)
       }

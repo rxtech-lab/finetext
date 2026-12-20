@@ -194,6 +194,8 @@ struct FailingNetworkConnector: PublishingConnector {
     precondition(survivingSessions[0].rewrites.first?.output == "Legacy X output")
     precondition(survivingSessions[0].translations.first?.output == "レガシー翻訳")
     precondition(survivingCharges.count == 1 && abs((survivingCharges[0].costUSD ?? 0) - 0.042) < 0.0001)
+    let migratedDraftCount = try context.fetchCount(FetchDescriptor<ContentDraft>())
+    precondition(migratedDraftCount == 0, "Menu bar history must not become studio drafts during migration")
 
     // 2. Simulated storage failure -> Temporary session blocks external operations while allowing export
     let tempSession = StudioPersistence.makeContainer(simulatePersistentFailure: true)
@@ -243,6 +245,14 @@ struct FailingNetworkConnector: PublishingConnector {
     draft.temporaryBranches = [TemporaryBranchOverride(platform: .threads, languageCode: "es", customInstructions: "Casual thread")]
     draft.enabledPlatforms = [.x, .linkedin, .threads]
     context.insert(draft)
+    try context.save()
+
+    // Both collections share a store, but browsing history must only show menu sessions.
+    let drafts = try context.fetch(FetchDescriptor<ContentDraft>())
+    let history = try context.fetch(HistoryStore.descriptor(query: "", limit: HistoryStore.pageSize))
+    let draftMatches = try HistoryStore.page(in: context, query: draft.originalText, offset: 0)
+    precondition(drafts.map(\.id) == [draft.id])
+    precondition(history.map(\.id) == [survivingSessions[0].id] && draftMatches.isEmpty)
 
     let sourceImageFile = tempDir.appending(path: "filmstudio_hero.png")
     try Data("PNG-BYTES".utf8).write(to: sourceImageFile)

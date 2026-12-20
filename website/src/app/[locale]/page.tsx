@@ -2,16 +2,18 @@ import type { Metadata } from "next";
 import Image from "next/image";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
-import { Button } from "@mui/material";
+import Link from "next/link";
 import { isLocale } from "@/lib/locales";
-import { messages } from "@/lib/messages";
+import { headline, messages } from "@/lib/messages";
 import { getLatestRelease } from "@/lib/releases";
 import { repository } from "@/lib/release-data";
-import { LanguagePicker } from "@/components/language-picker";
+import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 import { Icon } from "@/components/icon";
 import { ModelChips } from "@/components/model-chips";
-import { TutorialCards } from "@/components/tutorials";
-import { tutorialUI } from "@/lib/tutorials";
+import { FeaturePreview } from "@/components/feature-preview";
+import { tutorialsFor, tutorialUI } from "@/lib/tutorials";
+import "./home.css";
+
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
   const { locale } = await params;
   if (!isLocale(locale)) return {};
@@ -25,56 +27,81 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
     twitter: { card: "summary_large_image", title: `FineText — ${t.title}`, description: t.description },
   };
 }
+
+function Landscape() {
+  return <div className="landscape" aria-hidden="true">
+    <Image src="/lakeside.webp" alt="" fill unoptimized preload />
+    <div className="flock">
+      {[0, 1, 2, 3, 4].map(i => <svg key={i} viewBox="0 0 40 20" fill="currentColor">
+        <path d="M0 1Q12 1 19 9Q26 2 40 4Q27 5 20 15L18 14Q13 5 0 1Z" />
+      </svg>)}
+    </div>
+  </div>;
+}
+
 export default async function Home({ params }: { params: Promise<{ locale: string }> }) {
   const { locale } = await params;
   if (!isLocale(locale)) notFound();
   const t = messages[locale];
+  const [lead, payoff] = headline(t.title);
+  const tutorial = tutorialUI(locale);
   await connection();
   const release = await getLatestRelease();
-  const tutorial = tutorialUI(locale);
+
   return <>
-    <a href="#main" className="skip-link">{t.skip}</a>
-    <header className="header wrap">
-      <a href={`/${locale}`} className="brand"><Image src="/icon.svg" alt="" width={38} height={38} priority />FineText</a>
-      <nav aria-label="FineText"><a className="nav-feature" href="#features">{t.featuresLink}</a><a href={`/${locale}/tutorials`}>{tutorial.nav}</a><LanguagePicker locale={locale} text={t} /></nav>
-    </header>
+    <SiteHeader locale={locale} active="home" />
     <main id="main">
-      <section className="hero wrap">
-        <div className="hero-copy">
-          <p className="eyebrow"><span className="tiny-star" aria-hidden="true">✧</span>{t.eyebrow}</p>
-          <h1>{t.title}</h1>
+      <section className="hero">
+        <Landscape />
+        <div className="hero-copy wrap">
+          <h1><span>{lead}</span>{" "}<em>{payoff}</em></h1>
           <p className="hero-description">{t.description}</p>
           <div className="hero-actions">
-            {release ? <Button href={release.downloadUrl} variant="contained" size="large" startIcon={<Icon kind="download" />}>{t.download}</Button> : <Button href={`${repository}/releases`} variant="contained" size="large" endIcon={<Icon kind="arrow" />}>{t.github}</Button>}
-            {release && <a className="text-link" href={release.url}>{t.releaseNotes}<Icon kind="arrow" /></a>}
+            <a className="download-link" href={release?.downloadUrl ?? `${repository}/releases`}>
+              <Icon kind={release ? "apple" : "download"} />{release ? t.download : t.github}
+            </a>
+            <Link className="playground-link" href={`/${locale}/playground`}>
+              {t.tryPlayground}<Icon kind="arrow" />
+            </Link>
           </div>
-          <p className="requirements">{t.requirements}{release && <> · {release.version}{release.size !== null && <> · {Math.ceil(release.size / 1024 / 1024)} MB</>}</>}</p>
-          {!release && <div className="release-status"><span className="status-dot" aria-hidden="true"/><div><strong>{t.unavailable}</strong><p>{t.unavailableDetail}</p></div></div>}
+          <div className="release-info">
+            {t.requirements}
+            {release ? <>
+              {" · "}<a href={release.url} title={t.releaseNotes}>{release.version}</a>
+              {release.size !== null && <> · {Math.ceil(release.size / 1024 / 1024)} MB</>}
+            </> : <div>{t.unavailable}</div>}
+          </div>
         </div>
-        <figure className="preview" aria-label={t.previewNote}>
-          <div className="preview-orbit" aria-hidden="true"/><span className="preview-spark" aria-hidden="true">✧</span>
-          <div className="app-preview">
-            <div className="preview-title"><span className="preview-brand"><Image src="/icon.svg" alt="" width={24} height={24}/>FineText</span><span aria-hidden="true">◷ &nbsp; ⚙</span></div>
-            <div className="preview-content">
-              <p className="draft-label">{t.original}</p><p className="draft-text">{t.draft}</p>
-              <div className="preview-tabs"><span className="selected">{t.rewrite}</span><span>{t.translate}</span><span>{t.image}</span></div>
-              <div className="result-card"><div className="result-label"><Icon kind="rewrite"/>{t.platform}<span aria-hidden="true">✓</span></div><p>{t.result}</p></div>
-            </div>
-            <div className="preview-footer"><span aria-hidden="true">✧</span>{t.ready}</div>
-          </div>
-          <figcaption>{t.preview}</figcaption>
-        </figure>
       </section>
-      <section className="features wrap" id="features">
-        <p className="eyebrow">{t.sectionLabel}</p><h2>{t.sectionTitle}</h2>
-        <div className="feature-grid">{t.features.map((feature, index) => <article key={feature.title} className={`feature-card feature-${index}`}>
-          <span className="feature-icon"><Icon kind={(["rewrite", "translate", "image"] as const)[index]}/></span><span className="feature-number" aria-hidden="true">0{index + 1}</span>
-          <h3>{feature.title}</h3><p>{feature.body}</p>
-        </article>)}</div>
+
+      <FeaturePreview text={t} />
+
+      <section className="models">
+        <div className="wrap">
+          <p className="eyebrow">{t.modelLabel}</p>
+          <h2>{t.modelTitle}</h2>
+          <p className="model-body">{t.modelBody}</p>
+          <ModelChips labels={t.modelChips} />
+        </div>
       </section>
-      <section className="tutorial-section wrap" id="tutorials"><div className="tutorial-section-heading"><div><p className="eyebrow">{tutorial.label}</p><h2>{tutorial.section}</h2><p>{tutorial.sectionBody}</p></div><a className="text-link" href={`/${locale}/tutorials`}>{tutorial.all}<Icon kind="arrow" /></a></div><TutorialCards locale={locale} /></section>
-      <section className="model-section wrap"><div className="model-inner"><div><p className="eyebrow">{t.modelLabel}</p><h2>{t.modelTitle}</h2><p className="model-body">{t.modelBody}</p><a href={repository} className="text-link">{t.github}<Icon kind="arrow"/></a></div><ModelChips labels={t.modelChips}/></div></section>
+
+      <section className="guides wrap" id="tutorials">
+        <div className="guide-intro">
+          <p className="eyebrow">{tutorial.label}</p>
+          <h2>{tutorial.section}</h2>
+          <p>{tutorial.sectionBody}</p>
+          <Link className="text-link" href={`/${locale}/tutorials`}>{tutorial.all}<Icon kind="arrow" /></Link>
+        </div>
+        <ol>
+          {tutorialsFor(locale).map((guide, i) => <li key={guide.slug}>
+            <Link href={`/${locale}/tutorials/${guide.slug}`}>
+              <span className="guide-number">0{i + 1}</span>
+              <span>{guide.title}</span><small>{guide.time}</small><Icon kind="arrow" />
+            </Link>
+          </li>)}
+        </ol>
+      </section>
     </main>
-    <footer className="footer wrap"><div><a href={`/${locale}`} className="brand"><Image src="/icon.svg" alt="" width={28} height={28}/>FineText</a><p>{t.footer}</p></div><div className="footer-links"><a href={repository}>{t.source}</a><span>© {new Date().getFullYear()} RxLab</span></div></footer>
+    <SiteFooter locale={locale} />
   </>;
 }

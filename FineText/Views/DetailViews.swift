@@ -19,6 +19,7 @@ struct PageHeader<Trailing: View>: View {
       Text(title).font(.headline).lineLimit(1)
       Spacer()
       trailing
+      OpenFineTextButton()
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
@@ -446,7 +447,7 @@ struct HistoryView: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      PageHeader(title: LocalizableKey.history.string) {
+      PageHeader(title: LocalizableKey.menuBarHistory.string) {
         IconButton(showingSearch ? "xmark" : "magnifyingglass", help: LocalizableKey.searchHistory.string) {
           showingSearch.toggle()
           if showingSearch { searchFocused = true } else { searchText = "" }
@@ -543,7 +544,7 @@ struct HistoryView: View {
     do {
       let page = try HistoryStore.page(in: workspace.context, query: query, offset: sessions.count)
       sessions.append(contentsOf: page)
-      hasMore = page.count == 20
+      hasMore = page.count == HistoryStore.pageSize
       loadFailed = false
     } catch {
       hasMore = false
@@ -556,20 +557,23 @@ struct HistoryView: View {
     Button {
       workspace.open(session)
     } label: {
-      VStack(alignment: .leading, spacing: 3) {
+      VStack(alignment: .leading, spacing: 5) {
         HStack {
           Text(session.title).font(.subheadline.weight(.semibold)).lineLimit(1)
           if session.id == workspace.session.id {
             Text(LocalizableKey.current.string).font(.caption2.weight(.semibold)).padding(.horizontal, 6).padding(.vertical, 1)
               .background(.tint.opacity(0.2), in: Capsule())
+              .fixedSize()
           }
+          Spacer()
+          Text(session.updatedAt, format: .relative(presentation: .named))
+            .font(.caption2).foregroundStyle(.secondary).fixedSize()
         }
         Text(LocalizableKey.sessionCounts.format(session.rewrites.count, session.translations.count, session.images.count))
           .font(.caption).foregroundStyle(.secondary)
         CostLabel(summary: workspace.sessionCost(session.id))
-        Text(session.updatedAt, format: .relative(presentation: .named))
-          .font(.caption2).foregroundStyle(.tertiary)
       }
+      .padding(.vertical, 4)
       .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }
     .buttonStyle(.plain)

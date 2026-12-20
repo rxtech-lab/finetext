@@ -24,11 +24,12 @@ import SwiftUI
     let simulateFailure = args.contains("-FineTextSimulateStorageFailure")
     #if DEBUG
     let isDebugCapture = args.contains("-FineTextCaptureDir")
+    let useTemporaryStore = isDebugCapture || args.contains("-FineTextUITesting")
     #else
-    let isDebugCapture = false
+    let useTemporaryStore = false
     #endif
     let persistence: StudioPersistence.ContainerResult
-    if isDebugCapture {
+    if useTemporaryStore {
       let tempStore = FileManager.default.temporaryDirectory
         .appending(path: "finetext-capture-\(UUID().uuidString).store")
       persistence = StudioPersistence.makeContainer(url: tempStore)
@@ -92,7 +93,7 @@ import SwiftUI
   }
 
   var body: some Scene {
-    WindowGroup("FineText", id: "main") {
+    Window("FineText", id: AppNavigation.workspaceID) {
       StudioMainWindowView()
         .environment(studio)
         .environment(workspace)
