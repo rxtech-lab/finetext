@@ -10,6 +10,7 @@ import SwiftUI
   @State private var presets: PresetStore
   @State private var workspace: Workspace
   @State private var studio: StudioController
+  @State private var agentChat: StudioAgentChat
   @State private var gemma = TranslationModelManager()
   @State private var updater: AppUpdater
   @State private var detector = AIDetectorManager()
@@ -34,6 +35,7 @@ import SwiftUI
     _presets = State(initialValue: presets)
     let workspace = Workspace(container: container, providers: providers, preferences: preferences, presets: presets)
     let studio = StudioController(container: container, storageHealth: persistence.health, workspace: workspace)
+    let agentChat = StudioAgentChat(studio: studio, providers: providers)
     // Optional launch argument for deterministic UI screenshots in testing/verification
     if let idx = args.firstIndex(of: "-FineTextDestination"),
        idx + 1 < args.count,
@@ -44,6 +46,7 @@ import SwiftUI
     _updater = State(initialValue: updaterInstance)
     _workspace = State(initialValue: workspace)
     _studio = State(initialValue: studio)
+    _agentChat = State(initialValue: agentChat)
     _mcp = State(initialValue: MCPServer(tools: MCPTools(workspace: workspace)))
     #if DEBUG
     if let captureIndex = args.firstIndex(of: "-FineTextCaptureDir") {
@@ -54,6 +57,7 @@ import SwiftUI
             await DebugScreenshotRunner.captureAll(
               to: outDir,
               studio: studio,
+              agentChat: agentChat,
               workspace: workspace,
               providers: providers,
               preferences: preferences,
@@ -94,6 +98,23 @@ import SwiftUI
     .defaultSize(width: 1260, height: 820)
     .windowResizability(.contentMinSize)
     .defaultLaunchBehavior(.presented)
+    .commands {
+      FineTextWindowCommands()
+    }
+
+    Window("FineText Agent", id: AppNavigation.agentWindowID) {
+      AgentWindowView(chat: agentChat)
+        .environment(studio)
+        .environment(workspace)
+        .environment(providers)
+        .environment(preferences)
+        .environment(presets)
+        .defaultAppStorage(DefaultsKey.store)
+        .modelContainer(container)
+        .preferredColorScheme(forcedColorScheme)
+    }
+    .defaultSize(width: 560, height: 760)
+    .windowResizability(.contentMinSize)
 
     MenuBarExtra {
       MenuContentView()
@@ -126,6 +147,19 @@ import SwiftUI
 }
 
 /// Sparkle updater. Only started when the build carries a public EdDSA key (CI release builds).
+@MainActor struct FineTextWindowCommands: Commands {
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some Commands {
+    CommandGroup(after: .windowList) {
+      Button("FineText Agent") {
+        openWindow(id: AppNavigation.agentWindowID)
+      }
+      .keyboardShortcut("a", modifiers: [.command, .shift])
+    }
+  }
+}
+
 @MainActor @Observable final class AppUpdater {
   private let controller: SPUStandardUpdaterController
   let isConfigured: Bool
@@ -159,6 +193,7 @@ import SwiftUI
   static func captureAll(
     to outputDir: URL,
     studio: StudioController,
+    agentChat: StudioAgentChat,
     workspace: Workspace,
     providers: ProviderStore,
     preferences: Preferences,
@@ -167,6 +202,49 @@ import SwiftUI
     container: ModelContainer
   ) async {
     try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+    let previewAgent = ProcessInfo.processInfo.arguments.contains("-FineTextAgentPreview")
+    if previewAgent {
+      let appearances: [(NSAppearance.Name, ColorScheme, String)] = [
+        (.aqua, .light, "light"),
+        (.darkAqua, .dark, "dark"),
+      ]
+      for (appearanceName, colorScheme, modeLabel) in appearances {
+        let appearance = NSAppearance(named: appearanceName)
+        NSApp.appearance = appearance
+
+        // 1. Empty state
+        agentChat.clear()
+        await captureAgentWindow(
+          chat: agentChat,
+          studio: studio,
+          workspace: workspace,
+          providers: providers,
+          preferences: preferences,
+          presets: presets,
+          container: container,
+          appearance: appearance,
+          colorScheme: colorScheme,
+          outputURL: outputDir.appending(path: "agent-empty-\(modeLabel).png")
+        )
+
+        // 2. Transcript with JSON-rendered UI card + interactive question card
+        agentChat.seedPreviewTranscript(includeQuestion: true)
+        await captureAgentWindow(
+          chat: agentChat,
+          studio: studio,
+          workspace: workspace,
+          providers: providers,
+          preferences: preferences,
+          presets: presets,
+          container: container,
+          appearance: appearance,
+          colorScheme: colorScheme,
+          outputURL: outputDir.appending(path: "agent-rich-\(modeLabel).png")
+        )
+      }
+      exit(0)
+    }
 
     let previewInsights = ProcessInfo.processInfo.arguments.contains("-FineTextInsightPreview")
     if previewInsights {
@@ -292,6 +370,61 @@ import SwiftUI
       }
     }
     exit(0)
+  }
+
+  private static func captureAgentWindow(
+    chat: StudioAgentChat,
+    studio: StudioController,
+    workspace: Workspace,
+    providers: ProviderStore,
+    preferences: Preferences,
+    presets: PresetStore,
+    container: ModelContainer,
+    appearance: NSAppearance?,
+    colorScheme: ColorScheme,
+    outputURL: URL
+  ) async {
+    let view = AgentWindowView(chat: chat)
+      .environment(studio)
+      .environment(workspace)
+      .environment(providers)
+      .environment(preferences)
+      .environment(presets)
+      .defaultAppStorage(DefaultsKey.store)
+      .modelContainer(container)
+      .preferredColorScheme(colorScheme)
+    let hosting = NSHostingView(rootView: view)
+    hosting.appearance = appearance
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 580, height: 820),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    window.title = "FineText Agent"
+    window.appearance = appearance
+    window.contentView = hosting
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+    try? await Task.sleep(for: .milliseconds(700))
+    hosting.layoutSubtreeIfNeeded()
+    window.displayIfNeeded()
+    try? FileManager.default.removeItem(at: outputURL)
+    let capture = Process()
+    capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    capture.arguments = ["-l", String(window.windowNumber), "-x", outputURL.path]
+    try? capture.run()
+    capture.waitUntilExit()
+    if !FileManager.default.fileExists(atPath: outputURL.path),
+       let viewToCapture = window.contentView?.superview ?? hosting as NSView?,
+       let rep = viewToCapture.bitmapImageRepForCachingDisplay(in: viewToCapture.bounds) {
+      viewToCapture.cacheDisplay(in: viewToCapture.bounds, to: rep)
+      if let png = rep.representation(using: .png, properties: [:]) {
+        try? png.write(to: outputURL)
+      }
+    }
+    window.orderOut(nil)
   }
 }
 #endif

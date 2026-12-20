@@ -11,7 +11,7 @@ struct FacebookPublishingConnector: PublishingConnector {
       requiresCompanionBackend: true,
       requiresHostedMedia: false,
       isMetered: false,
-      availabilityNote: "Targets managed Facebook Pages with pages_manage_posts and pages_read_engagement permissions (via companion broker).",
+      availabilityNote: "Share in your browser without connecting Facebook (caption copied automatically). Direct publishing targets managed Facebook Pages (via companion broker).",
       oauthAuthorizeURL: "https://www.facebook.com/v21.0/dialog/oauth",
       officialDocsURL: "https://developers.facebook.com/docs/pages-api/posts/",
       nativeMetrics: MetricKey.nativeKeys(for: .facebook)
@@ -32,10 +32,22 @@ struct FacebookPublishingConnector: PublishingConnector {
         issues.append(.init(severity: .blocker, code: "page_only", message: "Facebook publishing only supports managed Pages, not personal profiles.", suggestedAction: "Select Managed Page"))
       }
     }
-    if composition.caption.trimmed.isEmpty && mediaAssets.isEmpty {
-      issues.append(.init(severity: .blocker, code: "empty", message: "Facebook post needs text or media.", suggestedAction: "Add Post Text"))
+    if Self.composedText(for: composition).isEmpty && mediaAssets.isEmpty {
+      let message = account == nil ? "Add text or media to share on Facebook in your browser." : "Facebook post needs text or media."
+      issues.append(.init(severity: .blocker, code: "empty", message: message, suggestedAction: "Add Post Text"))
     }
     return issues
+  }
+
+  /// Meta removed `quote` text prefill from sharer.php; open Facebook in browser after copying the caption.
+  static func shareURL(for composition: PlatformCompositionSnapshot, hasMedia: Bool = false) -> URL? {
+    guard composition.platform == .facebook else { return nil }
+    guard !composedText(for: composition).isEmpty || hasMedia else { return nil }
+    return URL(string: "https://www.facebook.com/")
+  }
+
+  static func composedText(for composition: PlatformCompositionSnapshot) -> String {
+    BrowserSharePlan.composedText(for: composition, characterLimit: 63206)
   }
 
   func publish(

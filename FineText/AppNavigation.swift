@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor @Observable final class AppNavigation {
   static let shared = AppNavigation()
   static let workspaceID = "main"
+  static let agentWindowID = "agent"
   struct Request {
     let id = UUID()
     /// A Dock reopen has no new destination. Keep the current workspace selection.
@@ -69,6 +70,8 @@ struct DeepLinkMenuLabel: View {
           workspace.tab = .rewrite
           studio.selectedDestination = .newText
           openWindow(id: AppNavigation.workspaceID)
+        case .agent:
+          openWindow(id: AppNavigation.agentWindowID)
         case .studio(let raw):
           if let dest = StudioDestination(rawValue: raw) {
             studio.selectedDestination = dest

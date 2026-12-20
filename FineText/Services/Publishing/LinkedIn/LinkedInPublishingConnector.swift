@@ -12,7 +12,7 @@ struct LinkedInPublishingConnector: PublishingConnector {
       requiresCompanionBackend: true,
       requiresHostedMedia: false,
       isMetered: false,
-      availabilityNote: "Publishing and member/organization post statistics require separate LinkedIn API permissions (via companion broker).",
+      availabilityNote: "Share in your browser without connecting LinkedIn. Direct publishing and post statistics require separate LinkedIn API permissions (via companion broker).",
       oauthAuthorizeURL: "https://www.linkedin.com/oauth/v2/authorization",
       officialDocsURL: "https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api",
       nativeMetrics: MetricKey.nativeKeys(for: .linkedin)
@@ -28,16 +28,37 @@ struct LinkedInPublishingConnector: PublishingConnector {
     if let account, !account.publishingPermission.canDirectPublish {
       issues.append(.init(severity: .blocker, code: "auth", message: "LinkedIn publishing permission missing.", suggestedAction: "Reconnect LinkedIn"))
     }
-    if composition.caption.trimmed.isEmpty {
-      issues.append(.init(severity: .blocker, code: "empty", message: "LinkedIn post text cannot be empty.", suggestedAction: "Add Post Copy"))
+    if Self.composedText(for: composition).isEmpty {
+      let message = account == nil ? "Add post text to share on LinkedIn in your browser." : "LinkedIn post text cannot be empty."
+      issues.append(.init(severity: .blocker, code: "empty", message: message, suggestedAction: "Add Post Copy"))
     }
     if composition.caption.count > 3000 {
-      issues.append(.init(severity: .blocker, code: "length", message: "LinkedIn post exceeds 3,000 characters.", suggestedAction: "Shorten Post"))
+      issues.append(.init(severity: account == nil ? .warning : .blocker, code: "length", message: "LinkedIn post exceeds 3,000 characters.", suggestedAction: "Shorten Post"))
     }
     if let account, !account.analyticsPermission.canCollectAnalytics {
       issues.append(.init(severity: .info, code: "analytics_separate", message: "Publishing is ready. Analytics tracking is currently unavailable for this LinkedIn account.", suggestedAction: nil))
     }
     return issues
+  }
+
+  /// Opens LinkedIn's web post composer with prefilled text. FineText also copies the caption as a backup.
+  static func shareURL(for composition: PlatformCompositionSnapshot) -> URL? {
+    let text = composedText(for: composition)
+    guard composition.platform == .linkedin, !text.isEmpty else { return nil }
+    var components = URLComponents()
+    components.scheme = "https"
+    components.host = "www.linkedin.com"
+    components.path = "/feed/"
+    components.queryItems = [
+      URLQueryItem(name: "shareActive", value: "true"),
+      URLQueryItem(name: "text", value: text),
+    ]
+    components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    return components.url
+  }
+
+  static func composedText(for composition: PlatformCompositionSnapshot) -> String {
+    BrowserSharePlan.composedText(for: composition, characterLimit: 3000)
   }
 
   func publish(

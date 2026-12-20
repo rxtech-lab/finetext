@@ -21,6 +21,97 @@ struct PublishOutcome: Sendable {
   let errorMessage: String?
 }
 
+/// Describes how a composition opens in the user's web browser without requiring an API connection.
+struct BrowserSharePlan: Sendable, Equatable {
+  let platform: PublishingPlatform
+  let url: URL
+  let composedText: String
+  /// True when the destination URL itself prefills the post composer with `composedText`.
+  let prefillsTextInURL: Bool
+  /// True when FineText should copy `composedText` to the clipboard before opening `url`.
+  let copiesTextToClipboard: Bool
+  let helperNote: String
+  let openedMessage: String
+
+  static func composedText(for composition: PlatformCompositionSnapshot, characterLimit: Int? = nil) -> String {
+    let base = composition.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+    let missingTags = composition.hashtags.filter { !base.localizedCaseInsensitiveContains($0) }
+    guard !missingTags.isEmpty else { return base }
+    let combined = base.isEmpty ? missingTags.joined(separator: " ") : "\(base)\n\n\(missingTags.joined(separator: " "))"
+    if let limit = characterLimit, combined.count > limit {
+      return base
+    }
+    return combined
+  }
+
+  static func make(for composition: PlatformCompositionSnapshot, hasMedia: Bool = false) -> BrowserSharePlan? {
+    switch composition.platform {
+    case .x:
+      let text = XPublishingConnector.composedText(for: composition)
+      guard let url = XPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .x,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: true,
+        copiesTextToClipboard: false,
+        helperNote: "Share to X opens your caption in the browser. Right-click any media to copy and paste it into X.",
+        openedMessage: "Finish posting on X in your browser"
+      )
+    case .threads:
+      let text = ThreadsPublishingConnector.composedText(for: composition)
+      guard let url = ThreadsPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .threads,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: true,
+        copiesTextToClipboard: false,
+        helperNote: "Share to Threads opens your caption in the browser via Threads Web Intents. Right-click any media to copy and paste it into Threads.",
+        openedMessage: "Finish posting on Threads in your browser"
+      )
+    case .linkedin:
+      let text = LinkedInPublishingConnector.composedText(for: composition)
+      guard let url = LinkedInPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .linkedin,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: true,
+        copiesTextToClipboard: true,
+        helperNote: "Share to LinkedIn opens the post composer in your browser with your caption (and copies it to your clipboard as backup). Right-click any media to copy and paste it into LinkedIn.",
+        openedMessage: "Opened LinkedIn composer (caption copied as backup)"
+      )
+    case .facebook:
+      let text = FacebookPublishingConnector.composedText(for: composition)
+      guard let url = FacebookPublishingConnector.shareURL(for: composition, hasMedia: hasMedia) else { return nil }
+      return BrowserSharePlan(
+        platform: .facebook,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: false,
+        copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Facebook doesn’t support prefilling post text via URL. Share to Facebook copies your caption and opens Facebook in your browser so you can paste and post. Right-click any media to copy and paste it.",
+        openedMessage: text.isEmpty ? "Opened Facebook in your browser" : "Caption copied — paste and finish posting on Facebook"
+      )
+    case .instagram:
+      let text = InstagramPublishingConnector.composedText(for: composition)
+      guard let url = InstagramPublishingConnector.shareURL(for: composition, hasMedia: hasMedia) else { return nil }
+      return BrowserSharePlan(
+        platform: .instagram,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: false,
+        copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Instagram doesn’t support prefilling captions via URL. Share to Instagram copies your caption and opens Instagram in your browser — click Create, add your media, and paste.",
+        openedMessage: text.isEmpty ? "Opened Instagram in your browser" : "Caption copied — click Create on Instagram and paste"
+      )
+    case .youtube, .tiktok, .gmail, .outlook:
+      return nil
+    }
+  }
+}
+
 struct AnalyticsFetchOutcome: Sendable {
   let metrics: [MetricKey: Int?]
   let periodKind: MetricPeriodKind
@@ -224,6 +315,8 @@ struct PublishingConnectorRegistry: Sendable {
     .linkedin: LinkedInPublishingConnector(),
     .youtube: YouTubePublishingConnector(),
     .tiktok: TikTokPublishingConnector(),
+    .gmail: GmailPublishingConnector(),
+    .outlook: OutlookPublishingConnector(),
   ])
 
   func connector(for platform: PublishingPlatform) -> any PublishingConnector {
@@ -250,9 +343,11 @@ struct PublishingConnectorRegistry: Sendable {
   func validate(
     composition: PlatformComposition,
     mediaAssets: [MediaAsset],
-    account: PublishingAccount?
+    account: PublishingAccount?,
+    forBrowserShare: Bool = false
   ) -> [CompositionValidationIssue] {
-    if account == nil && composition.platform != .x {
+    let allowBrowserWithoutAccount = composition.platform == .x || (forBrowserShare && composition.platform.supportsBrowserShare)
+    if account == nil && !allowBrowserWithoutAccount {
       return [.init(severity: .blocker, code: "account", message: "Choose a connected account for this post.", suggestedAction: "Choose account")]
     }
     if let account, account.platform != composition.platform {

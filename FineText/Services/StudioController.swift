@@ -67,6 +67,10 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   }
   var activeDraft: ContentDraft?
   var activeRun: WorkflowRun?
+  private(set) var executingRun: WorkflowRun?
+  private var flowTask: Task<Void, Never>?
+  var isExecutingFlow: Bool { executingRun != nil }
+  private(set) var isStoppingFlow = false
   var selectedWorkflowID: UUID?
   var selectedStepID: UUID?
   var selectedCompositionPlatform: PublishingPlatform = .x
@@ -74,7 +78,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   // Overlay status feedback (required by UI design guidelines for all CUD/action updates)
   var actionOverlay: ActionStatusOverlay?
-  var missingFilmStudioAlertBranch: String?
+  var filmStudioFailure: (step: String, error: FilmStudioError)?
   var showStorageRecoveryError: String?
 
   // Cached queries refreshed on mutation
@@ -110,6 +114,9 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
       imageGenerator: { [weak workspace] prompt, aspectRatio, modelRef in
         guard let workspace else { return nil }
         return try await Self.runImageGeneration(workspace: workspace, prompt: prompt, aspectRatio: aspectRatio, modelRef: modelRef)
+      },
+      emailSender: { input in
+        try await Self.runEmailSend(input: input, container: container)
       }
     )
 
@@ -370,6 +377,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   // MARK: - Running Flows
 
   func runFlowForActiveDraft() async {
+    guard !isExecutingFlow else { return }
     guard let draft = activeDraft else { return }
     guard let wf = selectedWorkflow, let baseSteps = wf.currentVersion?.steps, !baseSteps.isEmpty else {
       showOverlay("Choose a flow with steps before running", symbol: "arrow.triangle.branch", isError: true)
@@ -382,49 +390,114 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 
     showOverlay("Running \(wf.name)…", symbol: "play.circle", isWorking: true)
-    let progressID = actionOverlay?.id
     do {
       let run = try workflowEngine.createRun(for: draft, workflow: wf, baseSteps: baseSteps)
       runs.insert(run, at: 0)
       activeRun = run
       selectedDestination = .flows
-      _ = try await workflowEngine.execute(run: run, originalText: draft.originalText, storageHealth: storageHealth)
-      reloadAll()
-      // A different draft or run may have been opened while this one was executing.
-      guard activeRun?.id == run.id else {
-        if actionOverlay?.id == progressID { clearOverlay() }
-        return
-      }
-
-      if run.stepResults.contains(where: { $0.errorMessage?.contains("Film Studio") == true }) {
-        let missingBranch = run.stepResults.first(where: { $0.errorMessage?.contains("Film Studio") == true })?.branchPlatform?.displayName ?? "Media"
-        missingFilmStudioAlertBranch = missingBranch
-      }
-
-      showOverlay("Flow run updated (\(run.completedStepCount) of \(run.totalActiveStepCount) complete)", symbol: "checkmark.circle")
+      await executeFlow(run, draft: draft)
     } catch {
       showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
     }
   }
 
-  func resumeRun(_ run: WorkflowRun) async {
+  func resumeRun(_ run: WorkflowRun, scope: WorkflowExecutionScope = .resume) async {
+    guard !isExecutingFlow else { return }
     guard let draft = drafts.first(where: { $0.id == run.draftID }) else { return }
-    showOverlay("Resuming \(run.workflowName)…", symbol: "play.circle", isWorking: true)
+    if scope != .resume && !storageHealth.isPersistent {
+      showOverlay(WorkflowEngineError.temporaryStorageBlocksExternalOperation.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+      return
+    }
+    let message: String = switch scope {
+    case .resume: "Resuming \(run.workflowName)…"
+    case .failedOnly: "Retrying failed steps…"
+    case .step(let id): "Rerunning \(run.frozenSteps.first { $0.id == id }?.displayLabel ?? "step")…"
+    }
+    showOverlay(message, symbol: "play.circle", isWorking: true)
+    await executeFlow(run, draft: draft, scope: scope)
+  }
+
+  private func executeFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope = .resume) async {
+    executingRun = run
+    defer {
+      flowTask = nil
+      executingRun = nil
+      isStoppingFlow = false
+    }
+    let task = Task { await performFlow(run, draft: draft, scope: scope) }
+    flowTask = task
+    await withTaskCancellationHandler {
+      await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  private func performFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope) async {
+    let progressID = actionOverlay?.id
+    var failure: (step: String, error: FilmStudioError)?
     do {
-      _ = try await workflowEngine.execute(run: run, originalText: draft.originalText, storageHealth: storageHealth)
+      _ = try await workflowEngine.execute(
+        run: run,
+        originalText: draft.originalText,
+        draftTitle: draft.title,
+        storageHealth: storageHealth,
+        scope: scope
+      ) { step, error in
+        guard failure == nil else { return }
+        let prefix = step.branchPlatform.map { $0.displayName + " · " } ?? ""
+        failure = (prefix + step.title, error)
+      }
       reloadAll()
-      showOverlay("Resumed run (\(run.completedStepCount)/\(run.totalActiveStepCount) complete)", symbol: "checkmark.circle")
+      if run.status == .stopped {
+        showOverlay("Flow stopped. Submitted external jobs may continue.", symbol: "stop.circle")
+        return
+      }
+      // A different draft or run may have been opened while this one was executing.
+      guard activeRun?.id == run.id else {
+        if actionOverlay?.id == progressID { clearOverlay() }
+        return
+      }
+      if let failure {
+        if actionOverlay?.id == progressID { clearOverlay() }
+        filmStudioFailure = failure
+        return
+      }
+      let failed = run.stepResults.contains { $0.state == .failed }
+      showOverlay("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete",
+                  symbol: failed ? "exclamationmark.triangle" : "checkmark.circle", isError: failed)
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+    }
+  }
+
+  func checkFilmStudioConnection(for step: String) async {
+    showOverlay("Checking Film Studio…", symbol: "network", isWorking: true)
+    let progressID = actionOverlay?.id
+    do {
+      try await filmStudio.checkConnection()
+      guard actionOverlay?.id == progressID else { return }
+      showOverlay("Connected to Film Studio. Resume the flow from Drafts.", symbol: "checkmark.circle")
+    } catch let error as FilmStudioError {
+      guard actionOverlay?.id == progressID else { return }
+      clearOverlay()
+      filmStudioFailure = (step, error)
     } catch {
       showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
     }
   }
 
   func pauseActiveRun() {
+    guard isExecutingFlow, !isStoppingFlow else { return }
     workflowEngine.isPaused = true
-    activeRun?.status = .paused
-    try? context.save()
-    reloadAll()
-    showOverlay("Paused new steps. Existing external jobs continue running.", symbol: "pause.circle")
+    showOverlay("Pausing after the current step…", symbol: "pause.circle")
+  }
+
+  func stopFlow() {
+    guard let flowTask, !isStoppingFlow else { return }
+    isStoppingFlow = true
+    flowTask.cancel()
+    showOverlay("Stopping flow…", symbol: "stop.circle", isWorking: true)
   }
 
   // MARK: - Composer & Publishing
@@ -439,9 +512,20 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone) async {
     showOverlay("Rewriting \(composition.platform.displayName) caption…", symbol: "wand.and.sparkles", isWorking: true)
-    let presetPrompt = workspace.presets.entry(id: presetID)?.preset.template ?? "Rewrite for \(composition.platform.displayName) in a \(tone.rawValue) tone."
+    let presetEntry = workspace.presets.entry(id: presetID)
+    let presetPrompt = presetEntry?.preset.template ?? "Rewrite for \(composition.platform.displayName) in a \(tone.rawValue) tone."
+    let resolvedFormat = PlatformFormattingPolicy.preferredFormat(
+      for: composition.platform,
+      presetID: presetID,
+      presetTemplate: presetEntry?.preset.template
+    )
+    let formattingInstruction = PlatformFormattingPolicy.promptInstruction(
+      for: resolvedFormat,
+      platformName: composition.platform.displayName
+    )
     let prompt = """
     Rewrite ONLY this \(composition.platform.displayName) caption using tone \(tone.rawValue).
+    \(formattingInstruction)
     Guidelines: \(presetPrompt)
     Return only the updated caption.
 
@@ -450,9 +534,10 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     let generated = try? await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: nil)
     composition.prepareForEdit()
     if let text = generated?.text, !text.trimmed.isEmpty {
-      composition.caption = Prompts.clean(text)
+      composition.caption = PlatformFormattingPolicy.normalizeOutput(Prompts.clean(text), for: resolvedFormat)
     } else {
-      composition.caption = "[\(tone.rawValue.capitalized)] \(composition.caption)"
+      let normalized = PlatformFormattingPolicy.normalizeOutput(composition.caption, for: resolvedFormat)
+      composition.caption = "[\(tone.rawValue.capitalized)] \(normalized)"
     }
     composition.lastPresetID = presetID
     try? context.save()
@@ -542,6 +627,31 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     reloadAll()
     if count > 0 {
       showOverlay("Imported \(count) media file\(count == 1 ? "" : "s") into library", symbol: "photo.badge.plus")
+    }
+  }
+
+  func copyMediaAsset(_ asset: MediaAsset) {
+    if MediaClipboard.copyAsset(asset) {
+      let label = asset.kind == .image ? "Image copied — paste directly into web composers" : "\(asset.kind.displayName) copied"
+      showOverlay(label, symbol: "doc.on.doc")
+    } else {
+      showOverlay("Couldn’t copy media: local file unavailable", symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
+  func copyMediaFile(_ asset: MediaAsset) {
+    if MediaClipboard.copyFileURL(asset.localURL()) {
+      showOverlay("File copied to clipboard", symbol: "doc.on.clipboard")
+    } else {
+      showOverlay("Couldn’t copy file: local file unavailable", symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
+  func copyImageData(_ data: Data) {
+    if MediaClipboard.copyImageData(data) {
+      showOverlay("Image copied — paste directly into web composers", symbol: "doc.on.doc")
+    } else {
+      showOverlay("Couldn’t copy image", symbol: "exclamationmark.triangle", isError: true)
     }
   }
 
@@ -644,6 +754,62 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     let client = try providers.client(for: resolved)
     let text = try await client.streamChat(model: resolved.modelID, messages: messages, onUsage: { _ in }, onDelta: { _ in })
     return (text, resolved.modelID, nil)
+  }
+
+  @MainActor
+  private static func runEmailSend(
+    input: StepExecutionInput,
+    container: ModelContainer
+  ) async throws -> StepExecutionOutput {
+    let context = container.mainContext
+    let message = try EmailDeliveryService.buildMessage(
+      for: input.step,
+      draftTitle: input.draftTitle,
+      body: input.upstreamText
+    )
+    let allAccounts = (try? StudioPersistence.accounts(in: context, session: .current)) ?? []
+    let account = try EmailDeliveryService.resolveAccount(id: input.step.emailAccountID, in: allAccounts)
+    guard account.publishingPermission.canDirectPublish else {
+      throw EmailDeliveryError.authorizationExpired(
+        "\(account.platform.displayName) account '\(account.handle)' needs permission to send email. Reconnect it in Accounts."
+      )
+    }
+
+    if !account.isSimulated {
+      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
+    }
+    let snapshot = PublishingAccountSnapshot(account)
+
+    do {
+      try Task.checkCancellation()
+      let receipt = try await EmailDeliveryService.send(message, account: snapshot)
+      return StepExecutionOutput(
+        state: .completed,
+        text: input.upstreamText,
+        externalItemID: receipt.accountID.uuidString,
+        externalJobID: receipt.remoteMessageID,
+        modelID: "\(receipt.platform.displayName) · \(receipt.fromAddress)"
+      )
+    } catch let error as EmailDeliveryError {
+      switch error {
+      case .authorizationExpired(let detail):
+        account.publishingPermission = .expired
+        try? context.save()
+        return StepExecutionOutput(
+          state: .failed,
+          text: input.upstreamText,
+          errorMessage: detail
+        )
+      case .networkAmbiguous(let detail):
+        return StepExecutionOutput(
+          state: .needsVerification,
+          text: input.upstreamText,
+          errorMessage: detail
+        )
+      default:
+        throw error
+      }
+    }
   }
 
   private static func runImageGeneration(

@@ -6,7 +6,9 @@ import SwiftUI
 struct StudioMainWindowView: View {
   @Environment(StudioController.self) private var studio
   @Environment(\.openSettings) private var openSettings
+  @Environment(\.openWindow) private var openWindow
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  @State private var showFilmConnection = false
 
   var body: some View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -25,13 +27,33 @@ struct StudioMainWindowView: View {
     .navigationSplitViewStyle(.balanced)
     .navigationTitle(studio.selectedDestination.title)
     .toolbar {
+      if let run = studio.executingRun {
+        ToolbarItem(placement: .primaryAction) {
+          Button("Stop Flow", systemImage: "stop.fill", role: .destructive) {
+            studio.stopFlow()
+          }
+          .labelStyle(.iconOnly)
+          .disabled(studio.isStoppingFlow)
+          .help("Stop \(run.workflowName). Submitted external jobs may continue.")
+        }
+      }
+      ToolbarItem(placement: .primaryAction) {
+        Button {
+          openWindow(id: AppNavigation.agentWindowID)
+        } label: {
+          Label("Agent", systemImage: "sparkles")
+        }
+        .labelStyle(.iconOnly)
+        .keyboardShortcut("a", modifiers: [.command, .shift])
+        .help("Open the dedicated FineText Agent window (⇧⌘A)")
+      }
       ToolbarItem(placement: .primaryAction) {
         Button {
           studio.createNewDraft()
         } label: {
           Label("New Draft", systemImage: "plus")
         }
-        .labelStyle(.titleAndIcon)
+        .labelStyle(.iconOnly)
         .keyboardShortcut("n", modifiers: .command)
         .help("Start a new draft in the editor")
       }
@@ -39,40 +61,46 @@ struct StudioMainWindowView: View {
     .overlay(alignment: .bottom) {
       if let overlay = studio.actionOverlay {
         ActionStatusOverlayView(overlay: overlay)
+          .allowsHitTesting(false)
           .padding(.bottom, 18)
           .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
     .animation(.snappy(duration: 0.22), value: studio.actionOverlay?.id)
-    .alert(
-      "Film Studio is required",
-      isPresented: Binding(
-        get: { studio.missingFilmStudioAlertBranch != nil },
-        set: { if !$0 { studio.missingFilmStudioAlertBranch = nil } }
-      )
-    ) {
-      Button("Download Film Studio") {
-        NSWorkspace.shared.open(FilmStudioClient.downloadURL)
-        studio.missingFilmStudioAlertBranch = nil
+    .sheet(isPresented: $showFilmConnection) {
+      FilmConnectionSheet {
+        studio.showOverlay("Film Studio connection saved", symbol: "checkmark.circle")
       }
-      Button("Check Again") {
-        studio.missingFilmStudioAlertBranch = nil
-        if studio.filmStudio.isInstalled {
-          studio.showOverlay("Film Studio detected", symbol: "checkmark.circle")
-        } else {
-          studio.showOverlay("Film Studio not found in Applications", symbol: "exclamationmark.triangle", isError: true)
+    }
+    .alert(
+      studio.filmStudioFailure?.step ?? "Film Studio",
+      isPresented: Binding(
+        get: { studio.filmStudioFailure != nil },
+        set: { if !$0 { studio.filmStudioFailure = nil } }
+      ),
+      presenting: studio.filmStudioFailure
+    ) { failure in
+      switch failure.error.recovery {
+      case .install:
+        Button("Download Film Studio") { NSWorkspace.shared.open(FilmStudioClient.downloadURL) }
+        Button("Import Existing Video") { studio.importMediaFile() }
+      case .connection:
+        Button("Configure Connection…") { showFilmConnection = true }
+      case .selectFilm:
+        Button("Open Film Studio") {
+          if let url = LiveFilmStudioTransport.applicationURL { NSWorkspace.shared.open(url) }
+        }
+      case .inspectStep:
+        EmptyView()
+      }
+      if failure.error.recovery != .inspectStep {
+        Button("Check Again") {
+          Task { await studio.checkFilmStudioConnection(for: failure.step) }
         }
       }
-      Button("Import Existing Video") {
-        studio.missingFilmStudioAlertBranch = nil
-        studio.importMediaFile()
-      }
-      Button("Continue Later", role: .cancel) {
-        studio.missingFilmStudioAlertBranch = nil
-      }
-    } message: {
-      let branch = studio.missingFilmStudioAlertBranch ?? "Media"
-      Text("Your \(branch) branch needs Film Studio to generate media. Your independent text branches can still be prepared.")
+      Button("Close", role: .cancel) {}
+    } message: { failure in
+      Text(failure.error.localizedDescription)
     }
     .frame(minWidth: 1020, minHeight: 680)
   }

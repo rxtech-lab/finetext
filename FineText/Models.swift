@@ -241,7 +241,7 @@ enum FineTextSession: Sendable {
       self = .empty
     } else if !flags.isDisjoint(with: [
       "-FineTextDemo", "-FineTextUITesting", "-FineTextCaptureDir",
-      "-FineTextInsightPreview", "-FineTextDestination", "-FineTextAppearance"
+      "-FineTextInsightPreview", "-FineTextAgentPreview", "-FineTextDestination", "-FineTextAppearance"
     ]) {
       self = .demo
     } else {

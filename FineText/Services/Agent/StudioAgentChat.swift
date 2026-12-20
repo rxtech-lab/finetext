@@ -1,0 +1,749 @@
+import Foundation
+import Observation
+import RxAgentSDK
+
+/// Central `@Observable` controller for FineText's dedicated Agent Chat window.
+/// Supports all local coding agents (Codex, Claude Code, Google Antigravity, ACP agents)
+/// and the user's Flowcy subscription behind one unified `RxAgentSDK` event stream and toolset.
+@MainActor @Observable final class StudioAgentChat: StudioAgentInteractionHost {
+  enum Source: String, CaseIterable, Sendable {
+    case local
+    case flowcy
+
+    var title: String {
+      switch self {
+      case .local: "Coding Agents"
+      case .flowcy: "Flowcy"
+      }
+    }
+
+    var icon: String {
+      switch self {
+      case .local: "terminal"
+      case .flowcy: "cloud"
+      }
+    }
+  }
+
+  enum Sheet: String, Identifiable {
+    case agents
+    case flowcy
+    var id: String { rawValue }
+  }
+
+  private struct SavedPreference: Codable {
+    var source: String
+    var flowcyModel: String?
+    var localClient: String?
+    var localModel: String?
+    var effort: String?
+    var fast: Bool?
+  }
+
+  private struct PersistedChat: Codable {
+    var messages: [PersistedMessage]
+    var uiCards: [String: [AgentUICard]]
+  }
+
+  private struct PersistedMessage: Codable {
+    var id: UUID
+    var role: String
+    var text: String
+    var timestamp: Date
+  }
+
+  private static let preferenceKey = "agentChatPreference"
+
+  let studio: StudioController
+  let providers: ProviderStore
+  let local = StudioLocalAgents()
+
+  var source: Source = .local
+  var flowcyModel = ""
+  private var preferredFlowcyModel: String?
+
+  var messages: [AgentMessage] = []
+  /// Live message being streamed during the active turn (tool calls + text deltas).
+  var streamingMessage: AgentMessage?
+  /// Validated JSON-rendered UI cards keyed by assistant message ID.
+  var uiCardsByMessageID: [UUID: [AgentUICard]] = [:]
+  /// JSON UI cards emitted during the currently streaming turn.
+  var pendingUICards: [AgentUICard] = []
+  /// Currently presented dialog-mode or expanded JSON UI card.
+  var presentedDialogUI: AgentUICard?
+
+  /// Pending interactive prompts that suspend the corresponding tool call until the user responds.
+  var pendingQuestion: AgentQuestionPrompt?
+  var pendingPublish: AgentPublishConfirmationPrompt?
+  var pendingAddAccount: AgentAddAccountPrompt?
+
+  var sheet: Sheet?
+  var draft = ""
+  var attachments: [AgentAttachment] = []
+  var error: String?
+
+  private var turnTask: Task<Void, Never>?
+  private var activeTurnCancel: (@Sendable () async -> Void)?
+  private var questionContinuation: CheckedContinuation<[[String]]?, Never>?
+  private var publishContinuation: CheckedContinuation<[(compositionID: UUID, accountID: UUID)]?, Never>?
+  private var addAccountContinuation: CheckedContinuation<UUID?, Never>?
+
+  var busy: Bool { turnTask != nil }
+  var flowcy: FlowcyAccount { providers.flowcy }
+
+  private var chatFileURL: URL {
+    FineTextSession.supportDirectory
+      .appending(path: "FineText", directoryHint: .isDirectory)
+      .appending(path: "agent-chat.json")
+  }
+
+  init(studio: StudioController, providers: ProviderStore) {
+    self.studio = studio
+    self.providers = providers
+
+    if let data = DefaultsKey.store.data(forKey: Self.preferenceKey),
+       let saved = try? JSONDecoder().decode(SavedPreference.self, from: data) {
+      source = Source(rawValue: saved.source) ?? .local
+      preferredFlowcyModel = saved.flowcyModel
+      flowcyModel = saved.flowcyModel ?? ""
+      local.restore(
+        client: saved.localClient.map { AgentClientID($0) },
+        model: saved.localModel,
+        effort: saved.effort,
+        fast: saved.fast
+      )
+    } else if providers.flowcy.isSignedIn {
+      source = .flowcy
+    }
+
+    syncFlowcyModelSelection()
+    loadPersistedChat()
+  }
+
+  // MARK: - Provider & Model Selection
+
+  var modelName: String {
+    switch source {
+    case .local:
+      return local.modelName
+    case .flowcy:
+      if flowcyModel.isEmpty { return "Flowcy" }
+      return flowcy.alias(for: flowcyModel) ?? flowcyModel
+    }
+  }
+
+  var localEffortLabel: String? {
+    guard source == .local, !local.levels.isEmpty else { return nil }
+    return local.levels.first { $0.id == local.effort }?.displayName ?? "Default"
+  }
+
+  var notice: String? {
+    switch source {
+    case .local:
+      return local.notice
+    case .flowcy:
+      if !flowcy.isConfigured {
+        return "Flowcy OAuth is not configured in this build."
+      }
+      if !flowcy.isSignedIn {
+        return "Sign in to Flowcy to use your subscription."
+      }
+      if flowcy.isLimitReached {
+        return "Flowcy allowance limit reached."
+      }
+      if let err = flowcy.modelError ?? flowcy.usageError {
+        return err
+      }
+      if flowcy.models.isEmpty && !flowcy.loadingModels {
+        return "No Flowcy models available."
+      }
+      return nil
+    }
+  }
+
+  func remember() {
+    if !flowcyModel.isEmpty { preferredFlowcyModel = flowcyModel }
+    let pref = SavedPreference(
+      source: source.rawValue,
+      flowcyModel: preferredFlowcyModel,
+      localClient: local.clientID.rawValue,
+      localModel: local.model,
+      effort: local.effort,
+      fast: local.fast
+    )
+    if let data = try? JSONEncoder().encode(pref) {
+      DefaultsKey.store.set(data, forKey: Self.preferenceKey)
+    }
+  }
+
+  func choose(_ newSource: Source) {
+    source = newSource
+    remember()
+  }
+
+  func choose(flowcy modelID: String) {
+    flowcyModel = modelID
+    source = .flowcy
+    remember()
+  }
+
+  func refreshFlowcy() async {
+    guard flowcy.isSignedIn else { return }
+    await flowcy.loadModels()
+    await flowcy.loadUsage()
+    syncFlowcyModelSelection()
+  }
+
+  func syncFlowcyModelSelection() {
+    let available = flowcy.models.map(\.modelId)
+    guard !available.isEmpty else { return }
+    if !available.contains(flowcyModel) {
+      flowcyModel = preferredFlowcyModel.flatMap { available.contains($0) ? $0 : nil } ?? available[0]
+    }
+  }
+
+  // MARK: - Interactive Host Protocol
+
+  func presentQuestion(_ prompt: AgentQuestionPrompt) async -> [[String]]? {
+    cancelQuestion()
+    return await withCheckedContinuation { continuation in
+      pendingQuestion = prompt
+      questionContinuation = continuation
+    }
+  }
+
+  func answerQuestion(_ answers: [[String]]) {
+    guard let continuation = questionContinuation else { return }
+    questionContinuation = nil
+    pendingQuestion = nil
+    continuation.resume(returning: answers)
+  }
+
+  func cancelQuestion() {
+    guard let continuation = questionContinuation else { return }
+    questionContinuation = nil
+    pendingQuestion = nil
+    continuation.resume(returning: nil)
+  }
+
+  func presentPublishConfirmation(
+    compositions: [PlatformComposition],
+    initialChoices: [UUID: UUID]
+  ) async -> [(compositionID: UUID, accountID: UUID)]? {
+    cancelPublish()
+    return await withCheckedContinuation { continuation in
+      pendingPublish = AgentPublishConfirmationPrompt(
+        compositions: compositions,
+        initialChoices: initialChoices
+      )
+      publishContinuation = continuation
+    }
+  }
+
+  func confirmPublish(_ eligible: [(composition: PlatformComposition, accountID: UUID)]) {
+    guard let continuation = publishContinuation else { return }
+    publishContinuation = nil
+    pendingPublish = nil
+    let pairs = eligible.map { (compositionID: $0.composition.id, accountID: $0.accountID) }
+    continuation.resume(returning: pairs)
+  }
+
+  func cancelPublish() {
+    guard let continuation = publishContinuation else { return }
+    publishContinuation = nil
+    pendingPublish = nil
+    continuation.resume(returning: nil)
+  }
+
+  func presentAddAccount(platform: PublishingPlatform, alias: String) async -> UUID? {
+    cancelAddAccount()
+    return await withCheckedContinuation { continuation in
+      pendingAddAccount = AgentAddAccountPrompt(initialPlatform: platform, initialAlias: alias)
+      addAccountContinuation = continuation
+    }
+  }
+
+  func completeAddAccount(result: OAuthAuthorizationResult, alias: String?) {
+    let account = PublishingAccount(
+      platform: result.platform,
+      handle: result.handle,
+      displayName: result.displayName,
+      alias: alias,
+      accountKind: result.accountKind,
+      remoteAccountID: result.remoteAccountID,
+      grantedScopes: result.grantedScopes,
+      publishingPermission: result.publishingPermission,
+      analyticsPermission: result.analyticsPermission,
+      tokenExpiresAt: result.expiresAt,
+      isSimulated: false
+    )
+    account.lastVerifiedAt = .now
+    studio.context.insert(account)
+    do {
+      try studio.context.save()
+      OAuthPKCEHelper.storeTokens(
+        for: account,
+        accessToken: result.accessToken,
+        refreshToken: result.refreshToken
+      )
+      studio.reloadAll()
+      studio.showOverlay("Connected \(account.platform.displayName) (\(account.handle))", symbol: "checkmark.circle")
+      guard let continuation = addAccountContinuation else { return }
+      addAccountContinuation = nil
+      pendingAddAccount = nil
+      continuation.resume(returning: account.id)
+    } catch {
+      studio.context.delete(account)
+      studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+      cancelAddAccount()
+    }
+  }
+
+  func cancelAddAccount() {
+    guard let continuation = addAccountContinuation else { return }
+    addAccountContinuation = nil
+    pendingAddAccount = nil
+    continuation.resume(returning: nil)
+  }
+
+  func attachUICard(_ card: AgentUICard) {
+    pendingUICards.append(card)
+    if card.presentation == .dialog {
+      presentedDialogUI = card
+    }
+  }
+
+  // MARK: - Messaging & Turns
+
+  func stop() {
+    cancelQuestion()
+    cancelPublish()
+    cancelAddAccount()
+    turnTask?.cancel()
+    if let cancel = activeTurnCancel {
+      Task { await cancel() }
+    }
+  }
+
+  func clear() {
+    stop()
+    messages = []
+    streamingMessage = nil
+    uiCardsByMessageID = [:]
+    pendingUICards = []
+    presentedDialogUI = nil
+    draft = ""
+    attachments = []
+    error = nil
+    persistChat()
+  }
+
+  func attach(_ items: [AgentAttachment]) {
+    attachments.append(contentsOf: items)
+  }
+
+  func detach(_ attachment: AgentAttachment) {
+    attachments.removeAll { $0.id == attachment.id }
+  }
+
+  func send() {
+    let text = draft.trimmed
+    let turnAttachments = attachments
+    guard !busy, !text.isEmpty else { return }
+
+    switch source {
+    case .local:
+      guard local.ready else {
+        sheet = .agents
+        return
+      }
+    case .flowcy:
+      syncFlowcyModelSelection()
+      guard flowcy.isSignedIn, !flowcyModel.isEmpty, !flowcy.isLimitReached else {
+        sheet = .flowcy
+        return
+      }
+    }
+
+    let priorHistory = messages
+    let userMessage = AgentMessage(
+      role: .user,
+      blocks: [.text(id: UUID(), text)],
+      attachments: turnAttachments
+    )
+    messages.append(userMessage)
+    draft = ""
+    attachments = []
+    pendingUICards = []
+    streamingMessage = AgentMessage(role: .assistant, isStreaming: true)
+
+    turnTask = Task {
+      defer {
+        turnTask = nil
+        activeTurnCancel = nil
+        streamingMessage = nil
+      }
+      do {
+        let reply = try await executeTurn(
+          prompt: text,
+          attachments: turnAttachments,
+          history: priorHistory
+        )
+        let cards = pendingUICards
+        pendingUICards = []
+        if !cards.isEmpty {
+          uiCardsByMessageID[reply.id] = cards
+        }
+        messages.append(reply)
+      } catch is CancellationError {
+        finalizeCancelledTurn(originalPrompt: text, originalAttachments: turnAttachments)
+      } catch {
+        finalizeFailedTurn(
+          error: error,
+          originalPrompt: text,
+          originalAttachments: turnAttachments
+        )
+      }
+      persistChat()
+      if source == .flowcy && !Task.isCancelled {
+        await refreshFlowcy()
+      }
+    }
+  }
+
+  private func executeTurn(
+    prompt: String,
+    attachments: [AgentAttachment],
+    history: [AgentMessage]
+  ) async throws -> AgentMessage {
+    let tools = StudioAgentTools.makeTools(studio: studio, host: self)
+    let toolNames = tools.map(\.name)
+    let threadID = AgentThreadID()
+    try FileManager.default.createDirectory(at: StudioLocalAgents.workingDirectory, withIntermediateDirectories: true)
+    let toolContext = AgentToolContext(threadID: threadID, workingDirectory: StudioLocalAgents.workingDirectory)
+
+    let contextText = buildContextText(history: source == .local ? history : [])
+    let client: any AgentClient
+    let request: AgentSendRequest
+    var publishedLocalServer = false
+
+    switch source {
+    case .flowcy:
+      let flowcyAccount = flowcy
+      let chosenModel = flowcyModel
+      let modelOptions = flowcyAccount.models.map { AgentModelOption(id: $0.modelId, displayName: $0.alias) }
+      client = OpenAIChatClient(
+        id: AgentClientID("flowcy"),
+        displayName: "Flowcy",
+        configuration: .hosted(
+          model: chosenModel,
+          extraBody: ["stream": .bool(false)],
+          modelOptions: modelOptions
+        ) { body in
+          try await flowcyAccount.chatCompletions(body: body)
+        }
+      )
+      request = AgentSendRequest(
+        threadID: threadID,
+        prompt: prompt,
+        attachments: attachments,
+        workingDirectory: StudioLocalAgents.workingDirectory,
+        model: chosenModel,
+        contextText: contextText,
+        permissions: AllowAllPermissions(),
+        localTools: tools,
+        toolContext: toolContext,
+        history: history,
+        allowedTools: toolNames,
+        maxToolIterations: 16
+      )
+
+    case .local:
+      guard let localClient = try local.makeClient(for: local.clientID) else {
+        throw AgentError.agentReported("Selected coding agent is not ready.")
+      }
+      client = localClient
+      let supportsMCP = client.capabilities.contains(.mcpServers)
+      let activeTools = supportsMCP ? tools : []
+      let server: LocalToolServerHandle?
+      if !activeTools.isEmpty {
+        server = try await LocalToolServer.shared.publish(tools: activeTools, for: threadID, context: toolContext)
+        publishedLocalServer = true
+      } else {
+        server = nil
+      }
+      let permissions: any PermissionResolving = activeTools.isEmpty
+        ? DenyAllPermissions()
+        : FineTextAgentPermissions(threadID: threadID, allowedNames: Set(activeTools.map(\.name)))
+      request = AgentSendRequest(
+        threadID: threadID,
+        prompt: prompt,
+        attachments: attachments,
+        workingDirectory: StudioLocalAgents.workingDirectory,
+        model: local.model,
+        effort: local.effort,
+        fastMode: local.fast,
+        contextText: contextText,
+        toolServer: server,
+        permissions: permissions,
+        localTools: activeTools,
+        toolContext: toolContext,
+        allowedTools: activeTools.map(\.name),
+        disallowedTools: .claudeDefaultTools()
+      )
+    }
+
+    let turnID = request.turnID
+    activeTurnCancel = {
+      await client.cancel(turn: turnID)
+    }
+
+    defer {
+      let shouldWithdraw = publishedLocalServer
+      Task {
+        if shouldWithdraw {
+          await LocalToolServer.shared.withdraw(threadID: threadID)
+        }
+        await client.endSession(thread: threadID)
+      }
+    }
+
+    var reducer = TranscriptReducer()
+
+    for await event in client.send(request) {
+      try Task.checkCancellation()
+      _ = reducer.apply(event)
+      if let assistant = reducer.messages.last(where: { $0.role == .assistant }) {
+        streamingMessage = assistant
+      }
+      switch event {
+      case .failed(let err):
+        if err == .cancelled { throw CancellationError() }
+        throw err
+      case .turnEnded(let result) where !result.isBackgroundFollowUp:
+        if result.isError {
+          throw AgentError.agentReported("The agent ended with an error.")
+        }
+        return mergedAssistantMessage(from: reducer.messages)
+      default:
+        break
+      }
+    }
+
+    try Task.checkCancellation()
+    return mergedAssistantMessage(from: reducer.messages)
+  }
+
+  /// Combines any multi-part assistant messages emitted during tool rounds into one cohesive reply message.
+  private func mergedAssistantMessage(from threadMessages: [AgentMessage]) -> AgentMessage {
+    let assistantMessages = threadMessages.filter { $0.role == .assistant }
+    let blocks = assistantMessages.flatMap(\.blocks)
+    if blocks.isEmpty {
+      return AgentMessage(
+        role: .assistant,
+        blocks: [.text(id: UUID(), pendingUICards.isEmpty ? "Done." : "")]
+      )
+    }
+    return AgentMessage(role: .assistant, blocks: blocks, isStreaming: false)
+  }
+
+  private func buildContextText(history: [AgentMessage]) -> String {
+    var parts: [String] = [StudioAgentTools.instructions]
+
+    // Snapshot of current active workspace focus so the agent knows what the user is looking at.
+    var focus: [String] = []
+    if let draft = studio.activeDraft {
+      focus.append("Active draft: \"\(draft.displayTitle)\" (id: \(draft.id.uuidString)).")
+    }
+    if let flow = studio.selectedWorkflow {
+      focus.append("Selected flow: \"\(flow.name)\" v\(flow.currentVersionNumber) (id: \(flow.id.uuidString)).")
+    }
+    focus.append("Connected accounts: \(studio.accounts.count). Saved flows: \(studio.activeWorkflows.count). Drafts: \(studio.drafts.count).")
+    parts.append("Current Workspace Context:\n" + focus.joined(separator: "\n"))
+
+    if !history.isEmpty {
+      let recent = history.suffix(12).compactMap { msg -> String? in
+        let plain = msg.plainText.trimmed
+        guard !plain.isEmpty else { return nil }
+        let label = msg.role == .user ? "User" : "Assistant"
+        return "\(label): \(String(plain.prefix(600)))"
+      }
+      if !recent.isEmpty {
+        parts.append("Recent Conversation:\n" + recent.joined(separator: "\n"))
+      }
+    }
+
+    return parts.joined(separator: "\n\n")
+  }
+
+  private func finalizeCancelledTurn(originalPrompt: String, originalAttachments: [AgentAttachment]) {
+    let cards = pendingUICards
+    pendingUICards = []
+    if let partial = streamingMessage, !partial.blocks.isEmpty || !cards.isEmpty {
+      var finished = partial
+      finished.isStreaming = false
+      if !cards.isEmpty { uiCardsByMessageID[finished.id] = cards }
+      messages.append(finished)
+    } else if draft.isEmpty {
+      draft = originalPrompt
+      attachments = originalAttachments
+      if messages.last?.role == .user { messages.removeLast() }
+    }
+  }
+
+  private func finalizeFailedTurn(
+    error: any Error,
+    originalPrompt: String,
+    originalAttachments: [AgentAttachment]
+  ) {
+    pendingUICards = []
+    if draft.isEmpty {
+      draft = originalPrompt
+      attachments = originalAttachments
+      if messages.last?.role == .user { messages.removeLast() }
+    }
+    if let flowcyErr = error as? FlowcyError {
+      if flowcyErr == .signedOut || flowcyErr == .sessionExpired || flowcyErr == .limitReached {
+        sheet = .flowcy
+      }
+      self.error = flowcyErr.localizedDescription
+    } else if let agentErr = error as? AgentError {
+      self.error = agentErr.description
+    } else {
+      self.error = error.localizedDescription
+    }
+  }
+
+  // MARK: - Persistence
+
+  private func persistChat() {
+    guard FineTextSession.current == .normal else { return }
+    if messages.isEmpty {
+      try? FileManager.default.removeItem(at: chatFileURL)
+      return
+    }
+    let persistedMessages = messages.map {
+      PersistedMessage(id: $0.id, role: $0.role.rawValue, text: $0.plainText, timestamp: $0.timestamp)
+    }
+    let cards = Dictionary(uniqueKeysWithValues: uiCardsByMessageID.map { ($0.key.uuidString, $0.value) })
+    let payload = PersistedChat(messages: persistedMessages, uiCards: cards)
+    do {
+      try FileManager.default.createDirectory(at: chatFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      let data = try JSONEncoder().encode(payload)
+      try data.write(to: chatFileURL, options: .atomic)
+    } catch {
+      // Non-fatal persistence error
+    }
+  }
+
+  private func loadPersistedChat() {
+    guard FineTextSession.current == .normal,
+          let data = try? Data(contentsOf: chatFileURL),
+          let saved = try? JSONDecoder().decode(PersistedChat.self, from: data) else {
+      return
+    }
+    messages = saved.messages.map { item in
+      let role = AgentRole(rawValue: item.role) ?? .assistant
+      let blocks: [AgentBlock] = item.text.isEmpty ? [] : [.text(id: UUID(), item.text)]
+      return AgentMessage(id: item.id, role: role, blocks: blocks, timestamp: item.timestamp)
+    }
+    var restoredCards: [UUID: [AgentUICard]] = [:]
+    for (key, value) in saved.uiCards {
+      if let uuid = UUID(uuidString: key) {
+        restoredCards[uuid] = value
+      }
+    }
+    uiCardsByMessageID = restoredCards
+  }
+
+  // MARK: - Preview / Verification Transcript
+
+  #if DEBUG
+  func seedPreviewTranscript(includeQuestion: Bool = true) {
+    let spec = AgentUISpec(
+      root: "root",
+      elements: [
+        "root": AgentUIElement(type: .stack, props: ["direction": .string("vertical"), "gap": .string("medium")], children: ["stats", "chart", "steps", "callout"]),
+        "stats": AgentUIElement(type: .grid, props: ["columns": .number(3)], children: ["s1", "s2", "s3"]),
+        "s1": AgentUIElement(type: .stat, props: ["label": .string("Active Flows"), "value": .number(Double(max(3, studio.activeWorkflows.count))), "tone": .string("accent")]),
+        "s2": AgentUIElement(type: .stat, props: ["label": .string("Ready Posts"), "value": .number(3), "tone": .string("positive")]),
+        "s3": AgentUIElement(type: .stat, props: ["label": .string("Connected Accounts"), "value": .number(Double(max(2, studio.accounts.count))), "tone": .string("default")]),
+        "chart": AgentUIElement(type: .barChart, props: [
+          "title": .string("Platform Reach Score"),
+          "format": .string("percent"),
+          "items": .array([
+            .object(["label": .string("X · Launch Thread"), "value": .number(0.84), "tone": .string("accent")]),
+            .object(["label": .string("LinkedIn · Product Story"), "value": .number(0.71), "tone": .string("positive")]),
+            .object(["label": .string("YouTube · Short Script"), "value": .number(0.62), "tone": .string("warning")]),
+          ]),
+        ]),
+        "steps": AgentUIElement(type: .steps, props: [
+          "items": .array([
+            .object(["title": .string("Create “Product Launch” flow"), "detail": .string("Shared fact-check → Split to X, LinkedIn, YouTube"), "status": .string("done")]),
+            .object(["title": .string("Prepare platform compositions"), "detail": .string("3 captions tailored to platform limits"), "status": .string("done")]),
+            .object(["title": .string("Confirm & publish"), "detail": .string("Awaiting your confirmation before publishing"), "status": .string("active")]),
+          ]),
+        ]),
+        "callout": AgentUIElement(type: .callout, props: [
+          "title": .string("Publish confirmation ready"),
+          "text": .string("Review the target accounts and click Publish when you're ready to go live."),
+          "tone": .string("tip"),
+        ]),
+      ]
+    )
+    let card = AgentUICard(
+      title: "Launch Flow Overview",
+      summary: "Summary of active flows, ready posts, and next steps.",
+      presentation: .inline,
+      spec: spec
+    )
+
+    let tool1 = AgentToolCall(
+      id: "call-1",
+      name: "create_flow",
+      input: ["name": .string("Product Launch"), "platforms": .array([.string("x"), .string("linkedin"), .string("youtube")])],
+      result: "{\"created\":true,\"name\":\"Product Launch\"}",
+      isError: false,
+      hasCompleteInput: true
+    )
+    let tool2 = AgentToolCall(
+      id: "call-2",
+      name: "show_ui",
+      input: ["title": .string("Launch Flow Overview"), "presentation": .string("inline")],
+      result: "{\"rendered\":true}",
+      isError: false,
+      hasCompleteInput: true
+    )
+
+    let reply = AgentMessage(
+      role: .assistant,
+      blocks: [
+        .toolCall(tool1),
+        .toolCall(tool2),
+        .text(id: UUID(), "I created the **Product Launch** flow and prepared your workspace overview above."),
+      ]
+    )
+
+    messages = [
+      .text("Create a multi-platform launch flow for X, LinkedIn, and YouTube and show me a status overview.", role: .user),
+      reply,
+    ]
+    uiCardsByMessageID = [reply.id: [card]]
+
+    if includeQuestion {
+      pendingQuestion = AgentQuestionPrompt(questions: [
+        AgentQuestionItem(
+          header: "Next Action",
+          question: "Would you like to publish these posts now or connect another social account first?",
+          options: [
+            AgentQuestionOption(label: "Review & Publish (Recommended)", description: "Open the Publish Confirmation sheet to approve each post"),
+            AgentQuestionOption(label: "Connect an Account", description: "Authorize a new X, LinkedIn, or YouTube account via OAuth"),
+            AgentQuestionOption(label: "Keep Editing Drafts", description: "Stay in draft mode and refine captions first"),
+          ],
+          allowMultiple: false
+        ),
+      ])
+    }
+  }
+  #endif
+}

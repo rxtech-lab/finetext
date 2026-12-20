@@ -111,6 +111,21 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   var isMeteredAPI: Bool {
     self == .x
   }
+
+  var supportsBrowserShare: Bool {
+    switch self {
+    case .x, .threads, .instagram, .facebook, .linkedin: true
+    case .youtube, .tiktok, .gmail, .outlook: false
+    }
+  }
+
+  /// Whether this publishing destination natively renders Markdown syntax or requires plain text.
+  var textFormat: PlatformTextFormat {
+    switch self {
+    case .x, .threads, .instagram, .facebook, .linkedin, .youtube, .tiktok, .gmail, .outlook:
+      .plainText
+    }
+  }
 }
 
 enum StepCategory: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -148,6 +163,36 @@ enum MediaGenerationLocation: String, CaseIterable, Codable, Hashable, Sendable 
     switch self {
     case .cloud: "Cloud"
     case .local: "Local on Mac"
+    }
+  }
+}
+
+struct FilmVideoModel: Codable, Identifiable, Sendable {
+  let id: String
+  let displayName: String
+  let provider: String?
+  let creditsPerUnit: Double?
+  let unit: String?
+  let isDefault: Bool?
+
+  // Film Studio's text-to-video durations at 720p.
+  static func durations(for id: String) -> [Int] {
+    let name = id.lowercased()
+    if name.contains("/"), !name.hasPrefix("google/veo-") { return Array(3...15) }
+    if name == "gemini-omni-1.2-flash" { return Array(3...15) }
+    if name == "gemini-omni-1.1-flash" { return Array(3...10) }
+    return name.contains("veo-2") ? [5, 6, 8] : [4, 6, 8]
+  }
+}
+
+enum FilmStudioMode: String, CaseIterable, Codable, Sendable {
+  case remotion, threeD, combined
+
+  var title: String {
+    switch self {
+    case .remotion: "Remotion"
+    case .threeD: "3D"
+    case .combined: "Remotion + 3D"
     }
   }
 }
@@ -217,7 +262,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .rewrite: "Changes structure, tone, length, or style."
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
-    case .generateVideo: "Creates video clips through Film Studio."
+    case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
     case .generateAudio: "Produces supported audio assets or accepts imported audio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
@@ -268,10 +313,10 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var modelKind: ModelKind? {
     switch self {
-    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .generateVideo: .text
+    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative: .text
     case .generateImage: .image
     case .originalText, .splitByPlatform, .compose, .review, .sendEmail,
-         .generateAudio, .generateNarration, .generateMusic: nil
+         .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
 
@@ -336,10 +381,43 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var targetLanguageCode: String?
   var toneRaw: String?
   var presetID: String?
+  var outputFormatRaw: String?
   var modelRef: ModelRef?
   var preferredAccountID: UUID?
   var durationSeconds: Int?
   var aspectRatio: String?
+  // Older flow versions predate composition modes.
+  var filmStudioMode: FilmStudioMode?
+  /// Nil keeps existing editable compositions local, even for old flows with a stale modelRef.
+  var videoModelID: String?
+  static let agentVideoModel = "auto"
+  var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
+  var videoLabel: String {
+    guard let videoModelID else { return videoMode.title }
+    return videoModelID == Self.agentVideoModel ? "Agent decides" : videoModelID
+  }
+  var videoDurations: [Int] {
+    guard let id = videoModelID else { return Array(1...300) }
+    if id == Self.agentVideoModel { return Array(3...15) }
+    return FilmVideoModel.durations(for: id)
+  }
+  var videoSeconds: Int { durationSeconds ?? (usesVideoModel ? 8 : 10) }
+  var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
+  var effectiveLocation: MediaGenerationLocation {
+    kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
+  }
+
+  var outputFormat: RewriteOutputFormat {
+    get { RewriteOutputFormat(rawValue: outputFormatRaw ?? "") ?? .automatic }
+    set { outputFormatRaw = newValue == .automatic ? nil : newValue.rawValue }
+  }
+
+  var videoMode: FilmStudioMode { filmStudioMode ?? .remotion }
+  var videoAspect: String {
+    if let aspectRatio { return aspectRatio }
+    let preferred = branchPlatform?.defaultAspectRatio ?? "16:9"
+    return videoAspects.contains(preferred) ? preferred : "9:16"
+  }
   var generationLocation: MediaGenerationLocation
   var requiresReview: Bool
   var splitPlatforms: [PublishingPlatform]
@@ -360,10 +438,13 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     targetLanguageCode: String? = nil,
     toneRaw: String? = nil,
     presetID: String? = nil,
+    outputFormatRaw: String? = nil,
     modelRef: ModelRef? = nil,
     preferredAccountID: UUID? = nil,
     durationSeconds: Int? = nil,
     aspectRatio: String? = nil,
+    filmStudioMode: FilmStudioMode? = nil,
+    videoModelID: String? = nil,
     generationLocation: MediaGenerationLocation = .cloud,
     requiresReview: Bool = false,
     splitPlatforms: [PublishingPlatform] = [],
@@ -382,11 +463,14 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.targetLanguageCode = targetLanguageCode
     self.toneRaw = toneRaw
     self.presetID = presetID
+    self.outputFormatRaw = outputFormatRaw
     self.modelRef = modelRef
     self.preferredAccountID = preferredAccountID
     self.durationSeconds = durationSeconds
     self.aspectRatio = aspectRatio
-    self.generationLocation = generationLocation
+    self.filmStudioMode = filmStudioMode
+    self.videoModelID = videoModelID
+    self.generationLocation = kind == .generateVideo && videoModelID == nil ? .local : generationLocation
     self.requiresReview = requiresReview
     self.splitPlatforms = splitPlatforms
     self.emailAccountID = emailAccountID
@@ -425,10 +509,11 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       targetLanguageCode ?? "",
       toneRaw ?? "",
       presetID ?? "",
+      outputFormatRaw ?? "",
       modelRef.map { "\($0.providerID.uuidString)/\($0.modelID)" } ?? "",
       durationSeconds.map(String.init) ?? "",
       aspectRatio ?? "",
-      generationLocation.rawValue,
+      kind == .generateVideo ? (videoModelID.map { "video:\($0)" } ?? videoMode.rawValue) : generationLocation.rawValue,
       emailAccountID?.uuidString ?? "",
       emailTo ?? "",
       emailCc ?? "",

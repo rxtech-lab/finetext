@@ -70,7 +70,7 @@ struct InsightsView: View {
         HStack {
           Picker("Platform", selection: $platformFilter) {
             Text("All platforms").tag(nil as PublishingPlatform?)
-            ForEach(PublishingPlatform.allCases, id: \.self) { platform in
+            ForEach(PublishingPlatform.socialPlatforms, id: \.self) { platform in
               Text(platform.displayName).tag(Optional(platform))
             }
           }

@@ -50,7 +50,7 @@ struct NewTextView: View {
             .help("Your original text stays separate from generated versions.")
           Spacer()
           Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
-            .disabled(draft.originalText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
+            .disabled(draft.plainText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
         }
 
         TextField("Draft title", text: $draft.title)
@@ -60,21 +60,10 @@ struct NewTextView: View {
 
         Divider()
 
-        TextEditor(text: $draft.originalText)
-          .scrollContentBackground(.hidden)
-          .padding(.horizontal, -5)
-          .accessibilityLabel("Original text")
-          .overlay(alignment: .topLeading) {
-            if draft.originalText.isEmpty {
-              Text("Write or paste your text here…")
-                .foregroundStyle(.tertiary)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-          }
-          .font(.system(size: 16))
-          .lineSpacing(6)
-          .onChange(of: draft.originalText) { studio.markDraftEdited(draft) }
+        RichDraftEditorView(markdown: $draft.originalText) {
+          studio.markDraftEdited(draft)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       .padding(.horizontal, 36)
       .padding(.top, 32)
@@ -84,7 +73,7 @@ struct NewTextView: View {
       Divider()
 
       HStack(spacing: 10) {
-        Text(LocalizableKey.characterCount.format(draft.originalText.count))
+        Text(LocalizableKey.characterCount.format(draft.plainText.count))
           .font(.callout.monospacedDigit())
           .foregroundStyle(.secondary)
         Spacer()
@@ -176,16 +165,23 @@ struct NewTextView: View {
 
       Divider()
 
+      let needsPlatformSelection = !(version?.targetPlatforms.isEmpty ?? true)
       Button {
         Task { await studio.runFlowForActiveDraft() }
       } label: {
-        Label("Run Flow", systemImage: "play.fill")
+        let rerun = studio.activeRun?.draftID == draft.id && studio.activeRun?.workflowID == studio.selectedWorkflow?.id
+        Label(rerun ? "Rerun Flow" : "Run Flow", systemImage: rerun ? "arrow.clockwise" : "play.fill")
           .frame(maxWidth: .infinity)
       }
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .keyboardShortcut(.return, modifiers: .command)
-      .disabled(version?.steps.isEmpty != false || draft.originalText.trimmed.isEmpty || draft.enabledPlatforms.isEmpty || !studio.storageHealth.isPersistent)
+      .disabled(
+        studio.isExecutingFlow || version?.steps.isEmpty != false
+          || draft.plainText.trimmed.isEmpty
+          || (needsPlatformSelection && draft.enabledPlatforms.isEmpty)
+          || !studio.storageHealth.isPersistent
+      )
       .padding(.horizontal, 20)
       .frame(minHeight: 66)
     }
@@ -302,7 +298,7 @@ struct AddTemporaryBranchSheet: View {
 
       Form {
         Picker("Platform", selection: $platform) {
-          ForEach(PublishingPlatform.allCases) { p in
+          ForEach(PublishingPlatform.socialPlatforms) { p in
             Label(p.displayName, systemImage: p.symbolName).tag(p)
           }
         }

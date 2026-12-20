@@ -1,0 +1,1311 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Rich Draft Editor Controller
+
+@MainActor @Observable final class RichDraftEditorController {
+  var showToolbar = false
+  var selectionRect: CGRect = .zero
+  var blockStyle: DraftBlockStyle = .body
+  var isBold = false
+  var isItalic = false
+  var isUnderline = false
+  var isStrikethrough = false
+  var isInlineCode = false
+  var linkURL: String?
+  var isEditingLink = false
+  var linkDraftURL = ""
+  var isEditorEmpty = true
+
+  fileprivate weak var textView: RichDraftTextView?
+  fileprivate weak var scrollView: NSScrollView?
+  fileprivate var savedLinkRange: NSRange?
+
+  func applyBlockStyle(_ style: DraftBlockStyle) {
+    textView?.applyBlockStyle(style)
+    restoreEditorFocus()
+  }
+
+  func toggleBold() {
+    textView?.toggleInlineStyle(\.isBold)
+    restoreEditorFocus()
+  }
+
+  func toggleItalic() {
+    textView?.toggleInlineStyle(\.isItalic)
+    restoreEditorFocus()
+  }
+
+  func toggleUnderline() {
+    textView?.toggleInlineStyle(\.isUnderline)
+    restoreEditorFocus()
+  }
+
+  func toggleStrikethrough() {
+    textView?.toggleInlineStyle(\.isStrikethrough)
+    restoreEditorFocus()
+  }
+
+  func toggleInlineCode() {
+    textView?.toggleInlineStyle(\.isInlineCode)
+    restoreEditorFocus()
+  }
+
+  func clearFormatting() {
+    textView?.clearSelectionFormatting()
+    restoreEditorFocus()
+  }
+
+  func beginEditingLink() {
+    guard let tv = textView else { return }
+    let range = tv.selectedRange()
+    guard range.length > 0 else { return }
+    savedLinkRange = range
+    linkDraftURL = linkURL ?? ""
+    isEditingLink = true
+    showToolbar = true
+  }
+
+  func commitLink() {
+    guard let tv = textView else {
+      cancelLinkEdit()
+      return
+    }
+    let range = savedLinkRange ?? tv.selectedRange()
+    let trimmed = linkDraftURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    isEditingLink = false
+    savedLinkRange = nil
+    tv.setSelectedRange(range)
+    tv.applyLink(trimmed.isEmpty ? nil : trimmed, in: range)
+    restoreEditorFocus()
+  }
+
+  func removeLink() {
+    guard let tv = textView else {
+      cancelLinkEdit()
+      return
+    }
+    let range = savedLinkRange ?? tv.selectedRange()
+    isEditingLink = false
+    savedLinkRange = nil
+    tv.setSelectedRange(range)
+    tv.applyLink(nil, in: range)
+    restoreEditorFocus()
+  }
+
+  func cancelLinkEdit() {
+    let range = savedLinkRange
+    isEditingLink = false
+    savedLinkRange = nil
+    if let tv = textView, let range {
+      tv.setSelectedRange(range)
+    }
+    restoreEditorFocus()
+  }
+
+  func restoreEditorFocus() {
+    guard let tv = textView else { return }
+    if tv.window?.firstResponder !== tv {
+      tv.window?.makeFirstResponder(tv)
+    }
+    refreshToolbarState()
+  }
+
+  func refreshToolbarState() {
+    guard let tv = textView, let sv = scrollView else {
+      showToolbar = false
+      return
+    }
+
+    isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
+
+    if isEditingLink {
+      if let range = savedLinkRange, let rect = selectionRectInScrollView(tv: tv, sv: sv, range: range) {
+        selectionRect = rect
+        showToolbar = true
+      }
+      return
+    }
+
+    let range = tv.selectedRange()
+    guard range.length > 0, let storage = tv.textStorage, NSMaxRange(range) <= storage.length else {
+      showToolbar = false
+      return
+    }
+
+    guard let rect = selectionRectInScrollView(tv: tv, sv: sv, range: range) else {
+      showToolbar = false
+      return
+    }
+
+    // Inspect attributes at the selection start (and detect whether inline traits apply across the whole selection).
+    let startAttrs = storage.attributes(at: range.location, effectiveRange: nil)
+    blockStyle = DraftMarkdown.blockStyle(in: startAttrs)
+
+    var allBold = true
+    var allItalic = true
+    var allUnderline = true
+    var allStrike = true
+    var allCode = true
+    var foundLink: String?
+    var inspectedAny = false
+
+    storage.enumerateAttributes(in: range, options: []) { attrs, _, _ in
+      inspectedAny = true
+      let style = DraftMarkdown.inlineStyle(in: attrs)
+      if !style.isBold { allBold = false }
+      if !style.isItalic { allItalic = false }
+      if !style.isUnderline { allUnderline = false }
+      if !style.isStrikethrough { allStrike = false }
+      if !style.isInlineCode { allCode = false }
+      if foundLink == nil, let url = style.linkURL { foundLink = url }
+    }
+
+    isBold = inspectedAny && allBold
+    isItalic = inspectedAny && allItalic
+    isUnderline = inspectedAny && allUnderline
+    isStrikethrough = inspectedAny && allStrike
+    isInlineCode = inspectedAny && allCode
+    linkURL = foundLink
+    selectionRect = rect
+    showToolbar = true
+  }
+
+  private func selectionRectInScrollView(tv: RichDraftTextView, sv: NSScrollView, range: NSRange) -> CGRect? {
+    guard let lm = tv.layoutManager, let tc = tv.textContainer else { return nil }
+    lm.ensureLayout(for: tc)
+    let glyphRange = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+    guard glyphRange.length > 0 else { return nil }
+    var bounding = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+    bounding.origin.x += tv.textContainerOrigin.x
+    bounding.origin.y += tv.textContainerOrigin.y
+
+    let inScroll = sv.convert(bounding, from: tv)
+    let topY = sv.isFlipped ? inScroll.minY : (sv.bounds.height - inScroll.maxY)
+    let bottomY = sv.isFlipped ? inScroll.maxY : (sv.bounds.height - inScroll.minY)
+    let normalized = CGRect(x: inScroll.minX, y: topY, width: max(1, inScroll.width), height: max(1, bottomY - topY))
+
+    // Hide when scrolled completely outside the visible viewport.
+    let visibleBounds = CGRect(origin: .zero, size: sv.bounds.size)
+    guard normalized.intersects(visibleBounds.insetBy(dx: -20, dy: -20)) else { return nil }
+    return normalized
+  }
+}
+
+// MARK: - SwiftUI Wrapper & Floating Inline Toolbar
+
+/// Notion-style rich text editor backed by canonical Markdown storage.
+/// Automatically converts typed and pasted Markdown into styled rich text without showing raw syntax,
+/// and floats a formatting toolbar directly above any active text selection.
+struct RichDraftEditorView: View {
+  @Binding var markdown: String
+  var placeholder: String = "Write or paste your text here…"
+  var onEditingChanged: (() -> Void)? = nil
+
+  @State private var controller = RichDraftEditorController()
+
+  var body: some View {
+    GeometryReader { proxy in
+      ZStack(alignment: .topLeading) {
+        RichDraftTextViewRepresentable(
+          markdown: $markdown,
+          controller: controller,
+          onEditingChanged: onEditingChanged
+        )
+        .accessibilityLabel("Original text")
+
+        if markdown.isEmpty && controller.isEditorEmpty {
+          Text(placeholder)
+            .font(.system(size: 16))
+            .foregroundStyle(.tertiary)
+            .padding(.top, 2)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+
+        if controller.showToolbar {
+          InlineFormattingToolbar(controller: controller, containerSize: proxy.size)
+            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+            .zIndex(10)
+        }
+      }
+      .animation(.easeOut(duration: 0.14), value: controller.showToolbar)
+      .animation(.easeOut(duration: 0.12), value: controller.isEditingLink)
+    }
+  }
+}
+
+private struct InlineFormattingToolbar: View {
+  @Bindable var controller: RichDraftEditorController
+  let containerSize: CGSize
+  @State private var measuredSize: CGSize = CGSize(width: 340, height: 36)
+  @FocusState private var linkFieldFocused: Bool
+
+  private var anchorPosition: CGPoint {
+    let toolbarWidth = max(180, measuredSize.width)
+    let toolbarHeight = max(34, measuredSize.height)
+    let padding: CGFloat = 10
+    let gap: CGFloat = 10
+
+    let desiredX = controller.selectionRect.midX
+    let minX = toolbarWidth / 2 + padding
+    let maxX = max(minX, containerSize.width - toolbarWidth / 2 - padding)
+    let clampedX = min(max(desiredX, minX), maxX)
+
+    let aboveY = controller.selectionRect.minY - toolbarHeight / 2 - gap
+    let belowY = controller.selectionRect.maxY + toolbarHeight / 2 + gap
+    let resolvedY: CGFloat
+    if aboveY >= toolbarHeight / 2 + 4 {
+      resolvedY = aboveY
+    } else {
+      resolvedY = min(containerSize.height - toolbarHeight / 2 - 4, belowY)
+    }
+    return CGPoint(x: clampedX, y: max(toolbarHeight / 2 + 4, resolvedY))
+  }
+
+  var body: some View {
+    Group {
+      if controller.isEditingLink {
+        linkEditorBar
+      } else {
+        formattingBar
+      }
+    }
+    .padding(.horizontal, 6)
+    .padding(.vertical, 5)
+    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(.separator.opacity(0.7), lineWidth: 0.75)
+    )
+    .shadow(color: .black.opacity(0.16), radius: 12, x: 0, y: 4)
+    .background(
+      GeometryReader { geo in
+        Color.clear
+          .onAppear { measuredSize = geo.size }
+          .onChange(of: geo.size) { _, newSize in measuredSize = newSize }
+      }
+    )
+    .position(anchorPosition)
+  }
+
+  private var formattingBar: some View {
+    HStack(spacing: 2) {
+      Menu {
+        ForEach(DraftBlockStyle.allCases) { style in
+          Button {
+            controller.applyBlockStyle(style)
+          } label: {
+            if controller.blockStyle == style {
+              Label(style.title, systemImage: "checkmark")
+            } else {
+              Label(style.title, systemImage: style.symbolName)
+            }
+          }
+        }
+      } label: {
+        Text(controller.blockStyle.shortLabel)
+          .font(.system(size: 12, weight: .semibold))
+          .padding(.horizontal, 6)
+          .frame(height: 26)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .help("Turn into heading, list, quote, or code block")
+      .accessibilityLabel("Block style")
+
+      Divider()
+        .frame(height: 16)
+        .padding(.horizontal, 3)
+
+      toolbarToggle(active: controller.isBold, help: "Bold (⌘B)", accessibility: "Bold") {
+        controller.toggleBold()
+      } label: {
+        Text("B").font(.system(size: 13, weight: .bold))
+      }
+
+      toolbarToggle(active: controller.isItalic, help: "Italic (⌘I)", accessibility: "Italic") {
+        controller.toggleItalic()
+      } label: {
+        Text("I").font(.system(size: 13, weight: .medium).italic())
+      }
+
+      toolbarToggle(active: controller.isUnderline, help: "Underline (⌘U)", accessibility: "Underline") {
+        controller.toggleUnderline()
+      } label: {
+        Text("U").font(.system(size: 13, weight: .medium)).underline()
+      }
+
+      toolbarToggle(active: controller.isStrikethrough, help: "Strikethrough (⇧⌘X)", accessibility: "Strikethrough") {
+        controller.toggleStrikethrough()
+      } label: {
+        Text("S").font(.system(size: 13, weight: .medium)).strikethrough()
+      }
+
+      toolbarToggle(active: controller.isInlineCode, help: "Inline code (⌘E)", accessibility: "Inline code") {
+        controller.toggleInlineCode()
+      } label: {
+        Image(systemName: "chevron.left.forwardslash.chevron.right")
+          .font(.system(size: 11, weight: .semibold))
+      }
+
+      Divider()
+        .frame(height: 16)
+        .padding(.horizontal, 3)
+
+      toolbarToggle(active: controller.linkURL != nil, help: "Add or edit link (⌘K)", accessibility: "Link") {
+        controller.beginEditingLink()
+      } label: {
+        Image(systemName: "link")
+          .font(.system(size: 12, weight: .medium))
+      }
+
+      if controller.isBold || controller.isItalic || controller.isUnderline || controller.isStrikethrough
+          || controller.isInlineCode || controller.linkURL != nil || controller.blockStyle != .body {
+        toolbarToggle(active: false, help: "Clear formatting", accessibility: "Clear formatting") {
+          controller.clearFormatting()
+        } label: {
+          Image(systemName: "eraser")
+            .font(.system(size: 11, weight: .medium))
+        }
+      }
+    }
+  }
+
+  private var linkEditorBar: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "link")
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .padding(.leading, 4)
+
+      TextField("https://example.com", text: $controller.linkDraftURL)
+        .textFieldStyle(.plain)
+        .font(.system(size: 12.5))
+        .frame(width: 210)
+        .focused($linkFieldFocused)
+        .onSubmit { controller.commitLink() }
+        .onExitCommand { controller.cancelLinkEdit() }
+        .onAppear { linkFieldFocused = true }
+
+      Button("Apply") {
+        controller.commitLink()
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+
+      if controller.linkURL != nil {
+        Button(role: .destructive) {
+          controller.removeLink()
+        } label: {
+          Image(systemName: "trash")
+            .font(.system(size: 11))
+        }
+        .buttonStyle(.borderless)
+        .help("Remove link")
+      }
+
+      Button {
+        controller.cancelLinkEdit()
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.borderless)
+      .help("Cancel")
+    }
+    .padding(.horizontal, 4)
+  }
+
+  private func toolbarToggle<Label: View>(
+    active: Bool,
+    help: String,
+    accessibility: String,
+    action: @escaping () -> Void,
+    @ViewBuilder label: () -> Label
+  ) -> some View {
+    Button(action: action) {
+      label()
+        .foregroundStyle(active ? Color.accentColor : Color.primary)
+        .frame(width: 26, height: 26)
+        .background(
+          RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(active ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(help)
+    .accessibilityLabel(accessibility)
+  }
+}
+
+// MARK: - NSViewRepresentable Bridge
+
+private struct RichDraftTextViewRepresentable: NSViewRepresentable {
+  @Binding var markdown: String
+  let controller: RichDraftEditorController
+  let onEditingChanged: (() -> Void)?
+
+  func makeCoordinator() -> Coordinator {
+    Coordinator(parent: self)
+  }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scrollView = NSScrollView()
+    scrollView.hasVerticalScroller = true
+    scrollView.hasHorizontalScroller = false
+    scrollView.autohidesScrollers = true
+    scrollView.drawsBackground = false
+    scrollView.borderType = .noBorder
+    scrollView.contentView.postsBoundsChangedNotifications = true
+
+    let textStorage = NSTextStorage()
+    let layoutManager = NSLayoutManager()
+    textStorage.addLayoutManager(layoutManager)
+
+    let textContainer = NSTextContainer(containerSize: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+    textContainer.widthTracksTextView = true
+    textContainer.lineFragmentPadding = 0
+    layoutManager.addTextContainer(textContainer)
+
+    let textView = RichDraftTextView(frame: .zero, textContainer: textContainer)
+    textView.minSize = NSSize(width: 0, height: 0)
+    textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    textView.isVerticallyResizable = true
+    textView.isHorizontallyResizable = false
+    textView.autoresizingMask = [.width]
+    textView.drawsBackground = false
+    textView.isRichText = true
+    textView.importsGraphics = false
+    textView.allowsUndo = true
+    textView.isAutomaticQuoteSubstitutionEnabled = false
+    textView.isAutomaticDashSubstitutionEnabled = false
+    textView.isAutomaticTextReplacementEnabled = false
+    textView.isAutomaticLinkDetectionEnabled = false
+    textView.usesFindBar = true
+    textView.textContainerInset = NSSize(width: 0, height: 2)
+    textView.typingAttributes = DraftMarkdown.attributes(for: .body)
+    textView.linkTextAttributes = [
+      .foregroundColor: NSColor.controlAccentColor,
+      .underlineStyle: NSUnderlineStyle.single.rawValue,
+      .cursor: NSCursor.pointingHand,
+    ]
+    textView.delegate = context.coordinator
+    textView.editorController = controller
+    textView.onProgrammaticChange = { [weak coordinator = context.coordinator] in
+      coordinator?.syncMarkdownFromEditor()
+    }
+
+    scrollView.documentView = textView
+
+    controller.textView = textView
+    controller.scrollView = scrollView
+    context.coordinator.textView = textView
+    context.coordinator.scrollView = scrollView
+    context.coordinator.observeScroll(scrollView)
+    context.coordinator.loadMarkdown(markdown)
+
+    return scrollView
+  }
+
+  func updateNSView(_ scrollView: NSScrollView, context: Context) {
+    context.coordinator.parent = self
+    controller.textView = context.coordinator.textView
+    controller.scrollView = scrollView
+    context.coordinator.syncFromExternalMarkdownIfNeeded(markdown)
+  }
+
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    var parent: RichDraftTextViewRepresentable
+    weak var textView: RichDraftTextView?
+    weak var scrollView: NSScrollView?
+    private var lastSyncedMarkdown: String = ""
+    private var isApplyingInternalUpdate = false
+    private var boundsObserver: NSObjectProtocol?
+
+    init(parent: RichDraftTextViewRepresentable) {
+      self.parent = parent
+    }
+
+    isolated deinit {
+      if let boundsObserver {
+        NotificationCenter.default.removeObserver(boundsObserver)
+      }
+    }
+
+    func observeScroll(_ scrollView: NSScrollView) {
+      boundsObserver = NotificationCenter.default.addObserver(
+        forName: NSView.boundsDidChangeNotification,
+        object: scrollView.contentView,
+        queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.parent.controller.refreshToolbarState()
+        }
+      }
+    }
+
+    func loadMarkdown(_ markdown: String) {
+      guard let tv = textView, let storage = tv.textStorage else { return }
+      isApplyingInternalUpdate = true
+      defer { isApplyingInternalUpdate = false }
+
+      let attributed = DraftMarkdown.attributedString(fromMarkdown: markdown)
+      storage.setAttributedString(attributed)
+      tv.typingAttributes = DraftMarkdown.attributes(for: .body)
+      tv.needsDisplay = true
+      lastSyncedMarkdown = markdown
+      parent.controller.isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
+      parent.controller.refreshToolbarState()
+    }
+
+    func syncFromExternalMarkdownIfNeeded(_ incoming: String) {
+      guard !isApplyingInternalUpdate, incoming != lastSyncedMarkdown else { return }
+      loadMarkdown(incoming)
+    }
+
+    func syncMarkdownFromEditor() {
+      guard !isApplyingInternalUpdate, let tv = textView, let storage = tv.textStorage else { return }
+      let serialized = DraftMarkdown.markdown(from: storage)
+      lastSyncedMarkdown = serialized
+      parent.controller.isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
+      if parent.markdown != serialized {
+        isApplyingInternalUpdate = true
+        parent.markdown = serialized
+        isApplyingInternalUpdate = false
+        parent.onEditingChanged?()
+      }
+      parent.controller.refreshToolbarState()
+    }
+
+    func textDidChange(_ notification: Notification) {
+      guard !isApplyingInternalUpdate, let tv = textView else { return }
+      if !tv.hasMarkedText() {
+        tv.applyLiveMarkdownAutoFormat()
+      }
+      syncMarkdownFromEditor()
+      tv.needsDisplay = true
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+      guard let tv = textView else { return }
+      if tv.selectedRange().length == 0 && !parent.controller.isEditingLink {
+        tv.syncTypingAttributesForCaret()
+      }
+      parent.controller.refreshToolbarState()
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+      guard let tv = textView as? RichDraftTextView else { return false }
+      if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+        if tv.handleSmartNewline() {
+          syncMarkdownFromEditor()
+          return true
+        }
+      } else if commandSelector == #selector(NSResponder.deleteBackward(_:)) {
+        if tv.handleSmartBackspace() {
+          syncMarkdownFromEditor()
+          return true
+        }
+      } else if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+        if parent.controller.isEditingLink {
+          parent.controller.cancelLinkEdit()
+          return true
+        }
+        if parent.controller.showToolbar {
+          parent.controller.showToolbar = false
+          return true
+        }
+      }
+      return false
+    }
+  }
+}
+
+// MARK: - Custom NSTextView (Notion-style Auto-Format, Shortcuts, & Custom Block Decorations)
+
+final class RichDraftTextView: NSTextView {
+  weak var editorController: RichDraftEditorController?
+  var onProgrammaticChange: (() -> Void)?
+  private var isAutoFormatting = false
+
+  override func resignFirstResponder() -> Bool {
+    let result = super.resignFirstResponder()
+    if result, let controller = editorController, !controller.isEditingLink {
+      controller.showToolbar = false
+    }
+    return result
+  }
+
+  // MARK: - Keyboard Shortcuts
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    guard event.type == .keyDown, window?.firstResponder === self else {
+      return super.performKeyEquivalent(with: event)
+    }
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+    if flags == .command {
+      switch key {
+      case "b":
+        toggleInlineStyle(\.isBold)
+        return true
+      case "i":
+        toggleInlineStyle(\.isItalic)
+        return true
+      case "u":
+        toggleInlineStyle(\.isUnderline)
+        return true
+      case "e":
+        toggleInlineStyle(\.isInlineCode)
+        return true
+      case "k":
+        if selectedRange().length > 0 {
+          editorController?.beginEditingLink()
+          return true
+        }
+      default:
+        break
+      }
+    } else if flags == [.command, .shift] && key == "x" {
+      toggleInlineStyle(\.isStrikethrough)
+      return true
+    } else if flags == [.command, .option] {
+      switch key {
+      case "0": applyBlockStyle(.body); return true
+      case "1": applyBlockStyle(.heading1); return true
+      case "2": applyBlockStyle(.heading2); return true
+      case "3": applyBlockStyle(.heading3); return true
+      default: break
+      }
+    }
+
+    return super.performKeyEquivalent(with: event)
+  }
+
+  // MARK: - Smart Paste (Auto-convert pasted Markdown into rich text)
+
+  override func paste(_ sender: Any?) {
+    let pb = NSPasteboard.general
+    if let raw = pb.string(forType: .string) {
+      let range = selectedRange()
+      if DraftMarkdown.containsMarkdownSyntax(raw) {
+        let converted = DraftMarkdown.attributedString(fromMarkdown: raw)
+        if shouldChangeText(in: range, replacementString: converted.string) {
+          textStorage?.replaceCharacters(in: range, with: converted)
+          setSelectedRange(NSRange(location: range.location + converted.length, length: 0))
+          didChangeText()
+          syncTypingAttributesForCaret()
+          needsDisplay = true
+          onProgrammaticChange?()
+        }
+        return
+      } else {
+        // Paste plain text using the current block's base attributes to keep typography clean.
+        let currentBlock = currentCaretBlockStyle()
+        let styled = NSAttributedString(string: raw, attributes: DraftMarkdown.attributes(for: currentBlock))
+        if shouldChangeText(in: range, replacementString: raw) {
+          textStorage?.replaceCharacters(in: range, with: styled)
+          setSelectedRange(NSRange(location: range.location + styled.length, length: 0))
+          didChangeText()
+          syncTypingAttributesForCaret()
+          needsDisplay = true
+          onProgrammaticChange?()
+        }
+        return
+      }
+    }
+    super.paste(sender)
+  }
+
+  // MARK: - Copy as Markdown + Rich Text
+
+  override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+    let range = selectedRange()
+    guard range.length > 0, let storage = textStorage, NSMaxRange(range) <= storage.length else {
+      return super.writeSelection(to: pboard, types: types)
+    }
+    let slice = storage.attributedSubstring(from: range)
+    let md = DraftMarkdown.markdown(from: slice)
+    pboard.clearContents()
+    pboard.setString(md, forType: .string)
+    if let rtf = try? slice.data(from: NSRange(location: 0, length: slice.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) {
+      pboard.setData(rtf, forType: .rtf)
+    }
+    return true
+  }
+
+  // MARK: - Formatting Actions (Toolbar & Shortcuts)
+
+  func applyBlockStyle(_ newBlock: DraftBlockStyle) {
+    guard let storage = textStorage else { return }
+    let sel = selectedRange()
+    let nsString = storage.string as NSString
+
+    if storage.length == 0 {
+      typingAttributes = DraftMarkdown.attributes(for: newBlock)
+      editorController?.blockStyle = newBlock
+      needsDisplay = true
+      return
+    }
+
+    let safeRange = NSRange(
+      location: min(sel.location, nsString.length),
+      length: min(sel.length, max(0, nsString.length - min(sel.location, nsString.length)))
+    )
+    let paragraphRange = nsString.paragraphRange(for: safeRange)
+
+    guard shouldChangeText(in: paragraphRange, replacementString: nil) else { return }
+
+    storage.beginEditing()
+    if paragraphRange.length > 0 {
+      storage.enumerateAttributes(in: paragraphRange, options: []) { attrs, subRange, _ in
+        var inline = DraftMarkdown.inlineStyle(in: attrs)
+        if newBlock == .codeBlock {
+          inline = DraftMarkdown.InlineStyle()
+        }
+        let updated = DraftMarkdown.attributes(for: newBlock, style: inline)
+        storage.setAttributes(updated, range: subRange)
+      }
+    }
+    storage.endEditing()
+    typingAttributes = DraftMarkdown.attributes(for: newBlock)
+    didChangeText()
+    setSelectedRange(sel)
+    needsDisplay = true
+    onProgrammaticChange?()
+  }
+
+  func toggleInlineStyle(_ keyPath: WritableKeyPath<DraftMarkdown.InlineStyle, Bool>) {
+    guard let storage = textStorage else { return }
+    let range = selectedRange()
+
+    if range.length == 0 {
+      var style = DraftMarkdown.inlineStyle(in: typingAttributes)
+      style[keyPath: keyPath].toggle()
+      let block = currentCaretBlockStyle()
+      typingAttributes = DraftMarkdown.attributes(for: block, style: style)
+      return
+    }
+
+    guard NSMaxRange(range) <= storage.length else { return }
+
+    // Turn off only if the entire selection already has the trait enabled.
+    var allEnabled = true
+    storage.enumerateAttributes(in: range, options: []) { attrs, _, _ in
+      if !DraftMarkdown.inlineStyle(in: attrs)[keyPath: keyPath] {
+        allEnabled = false
+      }
+    }
+    let targetValue = !allEnabled
+
+    guard shouldChangeText(in: range, replacementString: nil) else { return }
+    storage.beginEditing()
+    storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+      let block = DraftMarkdown.blockStyle(in: attrs)
+      var inline = DraftMarkdown.inlineStyle(in: attrs)
+      inline[keyPath: keyPath] = targetValue
+      storage.setAttributes(DraftMarkdown.attributes(for: block, style: inline), range: subRange)
+    }
+    storage.endEditing()
+    didChangeText()
+    setSelectedRange(range)
+    needsDisplay = true
+    onProgrammaticChange?()
+  }
+
+  func applyLink(_ url: String?, in range: NSRange) {
+    guard let storage = textStorage, range.length > 0, NSMaxRange(range) <= storage.length else { return }
+    guard shouldChangeText(in: range, replacementString: nil) else { return }
+
+    storage.beginEditing()
+    storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+      let block = DraftMarkdown.blockStyle(in: attrs)
+      var inline = DraftMarkdown.inlineStyle(in: attrs)
+      inline.linkURL = url
+      storage.setAttributes(DraftMarkdown.attributes(for: block, style: inline), range: subRange)
+    }
+    storage.endEditing()
+    didChangeText()
+    setSelectedRange(range)
+    needsDisplay = true
+    onProgrammaticChange?()
+  }
+
+  func clearSelectionFormatting() {
+    guard let storage = textStorage else { return }
+    let range = selectedRange()
+    guard range.length > 0, NSMaxRange(range) <= storage.length else { return }
+    guard shouldChangeText(in: range, replacementString: nil) else { return }
+
+    storage.beginEditing()
+    let nsString = storage.string as NSString
+    let paragraphRange = nsString.paragraphRange(for: range)
+    // Reset inline attributes in selection; if whole paragraph is selected, reset block to body too.
+    let resetBlock = (range.location == paragraphRange.location && NSMaxRange(range) >= NSMaxRange(paragraphRange) - 1)
+    storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+      let block = resetBlock ? .body : DraftMarkdown.blockStyle(in: attrs)
+      storage.setAttributes(DraftMarkdown.attributes(for: block), range: subRange)
+    }
+    storage.endEditing()
+    didChangeText()
+    setSelectedRange(range)
+    needsDisplay = true
+    onProgrammaticChange?()
+  }
+
+  func syncTypingAttributesForCaret() {
+    guard let storage = textStorage else { return }
+    let loc = selectedRange().location
+    let block = currentCaretBlockStyle()
+    if storage.length == 0 {
+      typingAttributes = DraftMarkdown.attributes(for: block)
+      return
+    }
+    let nsString = storage.string as NSString
+    let lineRange = nsString.lineRange(for: NSRange(location: min(loc, nsString.length), length: 0))
+    if loc == lineRange.location {
+      typingAttributes = DraftMarkdown.attributes(for: block)
+      return
+    }
+    let probe = max(0, min(loc - 1, storage.length - 1))
+    let attrs = storage.attributes(at: probe, effectiveRange: nil)
+    var inline = DraftMarkdown.inlineStyle(in: attrs)
+    // Don't extend links or inline code automatically when moving/typing after them.
+    if inline.linkURL != nil || inline.isInlineCode {
+      inline.linkURL = nil
+      inline.isInlineCode = false
+    }
+    typingAttributes = DraftMarkdown.attributes(for: block, style: inline)
+  }
+
+  private func currentCaretBlockStyle() -> DraftBlockStyle {
+    guard let storage = textStorage, storage.length > 0 else {
+      return DraftMarkdown.blockStyle(in: typingAttributes)
+    }
+    let nsString = storage.string as NSString
+    let loc = min(selectedRange().location, nsString.length)
+    let lineRange = nsString.lineRange(for: NSRange(location: loc, length: 0))
+    if lineRange.length > 0 && lineRange.location < storage.length {
+      return DraftMarkdown.blockStyle(in: storage.attributes(at: lineRange.location, effectiveRange: nil))
+    }
+    if loc == nsString.length && nsString.length > 0 && nsString.character(at: nsString.length - 1) == 0x0A {
+      return DraftMarkdown.blockStyle(in: typingAttributes)
+    }
+    let idx = min(loc, storage.length - 1)
+    return DraftMarkdown.blockStyle(in: storage.attributes(at: idx, effectiveRange: nil))
+  }
+
+  // MARK: - Smart Return & Backspace
+
+  func handleSmartNewline() -> Bool {
+    guard let storage = textStorage else { return false }
+    let sel = selectedRange()
+    guard sel.length == 0 else { return false }
+    let nsString = storage.string as NSString
+    let lineRange = nsString.lineRange(for: NSRange(location: min(sel.location, nsString.length), length: 0))
+    let lineText = nsString.substring(with: lineRange).trimmingCharacters(in: .newlines)
+    let currentBlock = currentCaretBlockStyle()
+
+    // Typing ``` + Return turns the line into a code block without keeping ```.
+    if currentBlock == .body && lineText.trimmingCharacters(in: .whitespaces) == "```" {
+      let replaceRange = NSRange(location: lineRange.location, length: sel.location - lineRange.location)
+      if shouldChangeText(in: replaceRange, replacementString: "") {
+        storage.replaceCharacters(in: replaceRange, with: "")
+        setSelectedRange(NSRange(location: lineRange.location, length: 0))
+        typingAttributes = DraftMarkdown.attributes(for: .codeBlock)
+        didChangeText()
+        needsDisplay = true
+      }
+      return true
+    }
+
+    // Pressing Return on an empty list item, blockquote, or code block exits back to body text.
+    if (currentBlock.isList || currentBlock == .blockquote || currentBlock == .codeBlock)
+        && lineText.isEmpty {
+      if lineRange.length > 0 && lineRange.location < storage.length {
+        storage.setAttributes(DraftMarkdown.attributes(for: .body), range: NSRange(location: lineRange.location, length: lineRange.length))
+      }
+      typingAttributes = DraftMarkdown.attributes(for: .body)
+      needsDisplay = true
+      return true
+    }
+
+    // Pressing Return at the end of a heading starts the next paragraph in normal body style.
+    if currentBlock.isHeading {
+      let nextBlock: DraftBlockStyle = .body
+      let newlineAttrs = DraftMarkdown.attributes(for: nextBlock)
+      if shouldChangeText(in: sel, replacementString: "\n") {
+        storage.replaceCharacters(in: sel, with: NSAttributedString(string: "\n", attributes: DraftMarkdown.attributes(for: currentBlock)))
+        setSelectedRange(NSRange(location: sel.location + 1, length: 0))
+        typingAttributes = newlineAttrs
+        didChangeText()
+        needsDisplay = true
+      }
+      return true
+    }
+
+    // Continuing a list, quote, or code block preserves the block style on the new line.
+    if currentBlock.isList || currentBlock == .blockquote || currentBlock == .codeBlock {
+      let attrs = DraftMarkdown.attributes(for: currentBlock)
+      if shouldChangeText(in: sel, replacementString: "\n") {
+        storage.replaceCharacters(in: sel, with: NSAttributedString(string: "\n", attributes: attrs))
+        setSelectedRange(NSRange(location: sel.location + 1, length: 0))
+        typingAttributes = attrs
+        didChangeText()
+        needsDisplay = true
+      }
+      return true
+    }
+
+    return false
+  }
+
+  func handleSmartBackspace() -> Bool {
+    guard let storage = textStorage else { return false }
+    let sel = selectedRange()
+    guard sel.length == 0 else { return false }
+
+    let currentBlock = currentCaretBlockStyle()
+    guard currentBlock != .body else { return false }
+
+    let nsString = storage.string as NSString
+    let lineRange = nsString.lineRange(for: NSRange(location: min(sel.location, nsString.length), length: 0))
+
+    // Backspace at the very start of a formatted block resets it to plain Body text (Notion behavior).
+    if sel.location == lineRange.location {
+      applyBlockStyle(.body)
+      return true
+    }
+    return false
+  }
+
+  // MARK: - Live Notion-Style Markdown Auto-Formatting
+
+  func applyLiveMarkdownAutoFormat() {
+    guard !isAutoFormatting, let storage = textStorage else { return }
+    let sel = selectedRange()
+    guard sel.length == 0, sel.location <= storage.length else { return }
+
+    isAutoFormatting = true
+    defer { isAutoFormatting = false }
+
+    if tryAutoFormatBlockTrigger(in: storage, caret: sel.location) {
+      return
+    }
+    _ = tryAutoFormatInlineTrigger(in: storage, caret: sel.location)
+  }
+
+  private func tryAutoFormatBlockTrigger(in storage: NSTextStorage, caret: Int) -> Bool {
+    let nsString = storage.string as NSString
+    let lineRange = nsString.lineRange(for: NSRange(location: min(caret, nsString.length), length: 0))
+    let currentBlock = currentCaretBlockStyle()
+    guard currentBlock == .body else { return false }
+
+    let prefixLength = caret - lineRange.location
+    guard prefixLength >= 2 && prefixLength <= 8 else { return false }
+    let prefix = nsString.substring(with: NSRange(location: lineRange.location, length: prefixLength))
+    guard prefix.hasSuffix(" ") else { return false }
+
+    let detected: DraftBlockStyle? = {
+      switch prefix {
+      case "# ": return .heading1
+      case "## ": return .heading2
+      case "### ": return .heading3
+      case "- ", "* ", "+ ": return .bulletList
+      case "> ": return .blockquote
+      case "``` ": return .codeBlock
+      default:
+        // Numbered list trigger: "1. ", "2. ", etc.
+        let trimmed = prefix.dropLast() // drop space
+        if trimmed.hasSuffix(".") {
+          let digits = trimmed.dropLast()
+          if !digits.isEmpty && digits.count <= 4 && digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return .numberedList
+          }
+        }
+        return nil
+      }
+    }()
+
+    guard let newBlock = detected else { return false }
+
+    let triggerRange = NSRange(location: lineRange.location, length: prefixLength)
+    guard shouldChangeText(in: triggerRange, replacementString: "") else { return false }
+
+    storage.beginEditing()
+    storage.deleteCharacters(in: triggerRange)
+    let updatedString = storage.string as NSString
+    let newLineRange = updatedString.lineRange(for: NSRange(location: min(lineRange.location, updatedString.length), length: 0))
+    if newLineRange.length > 0 {
+      storage.enumerateAttributes(in: newLineRange, options: []) { attrs, subRange, _ in
+        let inline = newBlock == .codeBlock ? DraftMarkdown.InlineStyle() : DraftMarkdown.inlineStyle(in: attrs)
+        storage.setAttributes(DraftMarkdown.attributes(for: newBlock, style: inline), range: subRange)
+      }
+    }
+    storage.endEditing()
+
+    setSelectedRange(NSRange(location: lineRange.location, length: 0))
+    typingAttributes = DraftMarkdown.attributes(for: newBlock)
+    didChangeText()
+    needsDisplay = true
+    return true
+  }
+
+  private func tryAutoFormatInlineTrigger(in storage: NSTextStorage, caret: Int) -> Bool {
+    let currentBlock = currentCaretBlockStyle()
+    guard currentBlock != .codeBlock else { return false }
+
+    let nsString = storage.string as NSString
+    let lineRange = nsString.lineRange(for: NSRange(location: min(caret, nsString.length), length: 0))
+    let prefixLength = caret - lineRange.location
+    guard prefixLength >= 3 else { return false }
+
+    let prefix = nsString.substring(with: NSRange(location: lineRange.location, length: prefixLength))
+    guard let lastChar = prefix.last else { return false }
+
+    struct InlineMatch {
+      let matchUTF16Length: Int
+      let replacementText: String
+      let applyStyle: (inout DraftMarkdown.InlineStyle) -> Void
+    }
+
+    var match: InlineMatch?
+
+    if lastChar == ")" {
+      // [label](url)
+      if let m = Self.matchTrailingRegex(#"\[([^\[\]\n]+)\]\(([^\s()\n]+)\)$"#, in: prefix),
+         m.count == 3 {
+        let full = m[0]
+        let label = m[1]
+        let url = m[2]
+        match = InlineMatch(matchUTF16Length: (full as NSString).length, replacementText: label) { style in
+          style.linkURL = url
+        }
+      }
+    } else if lastChar == "`" {
+      // `code`
+      if let m = Self.matchTrailingRegex(#"`([^`\n]+)`$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isInlineCode = true
+        }
+      }
+    } else if prefix.hasSuffix("***") {
+      if let m = Self.matchTrailingRegex(#"\*\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*\*$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isBold = true
+          style.isItalic = true
+        }
+      }
+    } else if prefix.hasSuffix("**") {
+      if let m = Self.matchTrailingRegex(#"(?<!\*)\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isBold = true
+        }
+      }
+    } else if prefix.hasSuffix("__") {
+      if let m = Self.matchTrailingRegex(#"(?<![\p{L}\p{N}_])__([^\s_\n](?:[^_\n]*[^\s_\n])?)__$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isBold = true
+        }
+      }
+    } else if prefix.hasSuffix("~~") {
+      if let m = Self.matchTrailingRegex(#"~~([^\s~\n](?:[^~\n]*[^\s~\n])?)~~$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isStrikethrough = true
+        }
+      }
+    } else if lastChar == "*" && !prefix.hasSuffix("**") {
+      // Single *italic* — ensure opening * is not preceded by * so **bold* doesn't trigger prematurely!
+      if let m = Self.matchTrailingRegex(#"(?<!\*)\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isItalic = true
+        }
+      }
+    } else if lastChar == "_" && !prefix.hasSuffix("__") {
+      // Single _italic_ — ensure word boundary before opening _ so snake_case_ stays untouched.
+      if let m = Self.matchTrailingRegex(#"(?<![\p{L}\p{N}_])_([^\s_\n](?:[^_\n]*[^\s_\n])?)_$"#, in: prefix), m.count == 2 {
+        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
+          style.isItalic = true
+        }
+      }
+    }
+
+    guard let match else { return false }
+
+    let replaceRange = NSRange(location: caret - match.matchUTF16Length, length: match.matchUTF16Length)
+    guard replaceRange.location >= lineRange.location, NSMaxRange(replaceRange) <= storage.length else { return false }
+
+    var styledInline = DraftMarkdown.InlineStyle()
+    match.applyStyle(&styledInline)
+    let replacement = NSAttributedString(
+      string: match.replacementText,
+      attributes: DraftMarkdown.attributes(for: currentBlock, style: styledInline)
+    )
+
+    guard shouldChangeText(in: replaceRange, replacementString: match.replacementText) else { return false }
+    storage.replaceCharacters(in: replaceRange, with: replacement)
+    let newCaret = replaceRange.location + replacement.length
+    setSelectedRange(NSRange(location: newCaret, length: 0))
+    // Reset typing attributes so subsequent typing returns to normal text immediately.
+    typingAttributes = DraftMarkdown.attributes(for: currentBlock)
+    didChangeText()
+    needsDisplay = true
+    return true
+  }
+
+  private static func matchTrailingRegex(_ pattern: String, in text: String) -> [String]? {
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+    let ns = text as NSString
+    let range = NSRange(location: 0, length: ns.length)
+    guard let hit = regex.firstMatch(in: text, options: [], range: range) else { return nil }
+    var groups: [String] = []
+    for i in 0..<hit.numberOfRanges {
+      let r = hit.range(at: i)
+      groups.append(r.location != NSNotFound ? ns.substring(with: r) : "")
+    }
+    return groups
+  }
+
+  // MARK: - Custom Block Decorations (Bullets, Auto-Numbers, Quote Bar, Code Block Box)
+
+  override func drawBackground(in rect: NSRect) {
+    super.drawBackground(in: rect)
+    guard let storage = textStorage, let lm = layoutManager, let tc = textContainer else { return }
+
+    let origin = textContainerOrigin
+    let nsString = storage.string as NSString
+
+    if nsString.length == 0 {
+      // Draw block indicator even on an empty first line (e.g., right after typing "- " or "> ").
+      let block = DraftMarkdown.blockStyle(in: typingAttributes)
+      if block != .body {
+        let extraRect = lm.extraLineFragmentRect
+        let lineRect = extraRect.height > 0
+          ? extraRect.offsetBy(dx: origin.x, dy: origin.y)
+          : NSRect(x: origin.x, y: origin.y, width: max(100, bounds.width - origin.x * 2), height: 22)
+        drawBlockDecoration(block: block, lineRect: lineRect, blockRect: lineRect, listIndex: 1)
+      }
+      return
+    }
+
+    var cursor = 0
+    var numberedCounter = 0
+    var codeGroupStartRect: NSRect?
+    var codeGroupUnionRect: NSRect?
+
+    func flushCodeBlockBox() {
+      if let box = codeGroupUnionRect {
+        let padded = NSRect(
+          x: origin.x,
+          y: box.minY - 3,
+          width: max(40, tc.containerSize.width),
+          height: box.height + 6
+        )
+        let path = NSBezierPath(roundedRect: padded, xRadius: 7, yRadius: 7)
+        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        path.fill()
+        NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+      }
+      codeGroupStartRect = nil
+      codeGroupUnionRect = nil
+    }
+
+    while cursor < nsString.length {
+      let lineRange = nsString.lineRange(for: NSRange(location: cursor, length: 0))
+      let block = DraftMarkdown.blockStyle(in: storage.attributes(at: lineRange.location, effectiveRange: nil))
+
+      if block == .numberedList {
+        numberedCounter += 1
+      } else {
+        numberedCounter = 0
+      }
+
+      let glyphRange = lm.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+      if glyphRange.length > 0 {
+        let firstLineRect = lm.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+          .offsetBy(dx: origin.x, dy: origin.y)
+        let fullParaRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+          .offsetBy(dx: origin.x, dy: origin.y)
+
+        if block == .codeBlock {
+          if codeGroupStartRect == nil {
+            codeGroupStartRect = firstLineRect
+            codeGroupUnionRect = fullParaRect
+          } else {
+            codeGroupUnionRect = codeGroupUnionRect?.union(fullParaRect)
+          }
+        } else {
+          flushCodeBlockBox()
+          if fullParaRect.intersects(rect.insetBy(dx: -40, dy: -40)) {
+            drawBlockDecoration(block: block, lineRect: firstLineRect, blockRect: fullParaRect, listIndex: numberedCounter)
+          }
+        }
+      }
+
+      let next = NSMaxRange(lineRange)
+      if next <= cursor { break }
+      cursor = next
+    }
+
+    // Handle trailing empty line after final newline (e.g., pressing Return inside a bullet list).
+    if nsString.length > 0 && nsString.character(at: nsString.length - 1) == 0x0A {
+      let trailingBlock = DraftMarkdown.blockStyle(in: typingAttributes)
+      let extraRect = lm.extraLineFragmentRect
+      if extraRect.height > 0 {
+        let lineRect = extraRect.offsetBy(dx: origin.x, dy: origin.y)
+        if trailingBlock == .codeBlock {
+          codeGroupUnionRect = codeGroupUnionRect?.union(lineRect) ?? lineRect
+        } else {
+          flushCodeBlockBox()
+          let idx = trailingBlock == .numberedList ? numberedCounter + 1 : 1
+          drawBlockDecoration(block: trailingBlock, lineRect: lineRect, blockRect: lineRect, listIndex: idx)
+        }
+      }
+    }
+
+    flushCodeBlockBox()
+  }
+
+  private func drawBlockDecoration(block: DraftBlockStyle, lineRect: NSRect, blockRect: NSRect, listIndex: Int) {
+    let originX = textContainerOrigin.x
+    switch block {
+    case .bulletList:
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ]
+      let bullet = "•" as NSString
+      bullet.draw(at: NSPoint(x: originX + 7, y: lineRect.minY - 0.5), withAttributes: attrs)
+
+    case .numberedList:
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 14.5, weight: .medium),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ]
+      let label = "\(listIndex)." as NSString
+      let size = label.size(withAttributes: attrs)
+      label.draw(at: NSPoint(x: originX + max(2, 22 - size.width), y: lineRect.minY + 1), withAttributes: attrs)
+
+    case .blockquote:
+      let barRect = NSRect(x: originX + 5, y: blockRect.minY + 1, width: 3, height: max(18, blockRect.height - 6))
+      let barPath = NSBezierPath(roundedRect: barRect, xRadius: 1.5, yRadius: 1.5)
+      NSColor.controlAccentColor.withAlphaComponent(0.55).setFill()
+      barPath.fill()
+
+    case .codeBlock:
+      let padded = NSRect(x: originX, y: blockRect.minY - 3, width: max(40, textContainer?.containerSize.width ?? bounds.width), height: blockRect.height + 6)
+      let path = NSBezierPath(roundedRect: padded, xRadius: 7, yRadius: 7)
+      NSColor.labelColor.withAlphaComponent(0.055).setFill()
+      path.fill()
+
+    case .body, .heading1, .heading2, .heading3:
+      break
+    }
+  }
+}

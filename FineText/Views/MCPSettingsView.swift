@@ -287,7 +287,7 @@ private struct MCPRequestDetailView: View {
   }
 }
 
-private struct FilmConnectionSheet: View {
+struct FilmConnectionSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var port = String(LiveFilmStudioTransport.configuredPort)
   @State private var token = Keychain.get(account: LiveFilmStudioTransport.tokenAccount)
@@ -303,7 +303,7 @@ private struct FilmConnectionSheet: View {
         } header: {
           Text("Film Studio on this Mac")
         } footer: {
-          Text("Enable MCP in Film Studio, then enter its port and token. Leave the token blank if authentication is off. The token is stored in Keychain.")
+          Text("Use the port and token from Film Studio’s MCP settings. You can start a flow with all projects closed. Leave the token blank if authentication is off. The token is stored in Keychain.")
         }
       }
       .formStyle(.grouped)

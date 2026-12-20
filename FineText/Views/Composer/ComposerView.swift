@@ -14,6 +14,8 @@ struct ComposerView: View {
   @State private var showAttachLiveURLSheet = false
   // A saved account or batch checkbox must never opt a draft into metered X publishing.
   @State private var directXAccounts: [UUID: UUID] = [:]
+  // Tracks compositions explicitly switched to Web browser mode when a connected account also exists.
+  @State private var browserModeCompositions: Set<UUID> = []
 
   private var activeCompositions: [PlatformComposition] {
     studio.compositions(for: studio.activeRun?.id)
@@ -31,7 +33,7 @@ struct ComposerView: View {
   }
 
   private func usesBrowser(_ comp: PlatformComposition) -> Bool {
-    comp.platform == .x && accountFor(comp) == nil
+    comp.platform.supportsBrowserShare && accountFor(comp) == nil
   }
 
   var body: some View {
@@ -265,11 +267,23 @@ struct ComposerView: View {
                 if comp.platform == .x {
                   directXAccounts[comp.id] = newID
                   guard newID != nil else { return }
+                } else if comp.platform.supportsBrowserShare {
+                  if newID == nil {
+                    browserModeCompositions.insert(comp.id)
+                    if comp.accountID != nil {
+                      comp.prepareForEdit()
+                      comp.accountID = nil
+                      try? studio.context.save()
+                    }
+                    return
+                  } else {
+                    browserModeCompositions.remove(comp.id)
+                  }
                 }
                 if let newID { selectAccount(newID, for: comp) }
               }
             )) {
-              if comp.platform == .x {
+              if comp.platform.supportsBrowserShare {
                 Text("Web browser").tag(nil as UUID?)
               } else if account == nil {
                 Text(platformAccounts.isEmpty ? "No connected account" : "Choose account…").tag(nil as UUID?)
@@ -279,19 +293,19 @@ struct ComposerView: View {
               }
             }
             .disabled(platformAccounts.isEmpty)
-            .help(account?.accountLabel ?? "Choose a publishing account")
+            .help(account?.accountLabel ?? (comp.platform.supportsBrowserShare ? "Share in your browser without connecting an API account" : "Choose a publishing account"))
             if platformAccounts.isEmpty {
               Button("Connect…") { studio.selectedDestination = .accounts }
             }
           }
 
           if usesBrowser(comp) {
-            if let id = comp.accountID, let preferred = platformAccounts.first(where: { $0.id == id }) {
+            if comp.platform == .x, let id = comp.accountID, let preferred = platformAccounts.first(where: { $0.id == id }) {
               Button("Use \(preferred.accountLabel) · Metered API") {
                 directXAccounts[comp.id] = preferred.id
               }
             }
-            Text("Share to X opens your caption in the browser. Add media, choose your audience and post on X.")
+            Text(browserShareHelperNote(for: comp))
               .font(.callout)
               .foregroundStyle(.secondary)
           } else if let account {
@@ -383,6 +397,18 @@ struct ComposerView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
               Spacer()
+              if !composedPreviewText(for: comp).isEmpty {
+                Button {
+                  let text = composedPreviewText(for: comp)
+                  NSPasteboard.general.clearContents()
+                  NSPasteboard.general.setString(text, forType: .string)
+                  studio.showOverlay("Caption copied", symbol: "doc.on.doc")
+                } label: {
+                  Label("Copy", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+              }
               if let limit = comp.platform.characterLimit {
                 Text("\(comp.caption.count) / \(limit)")
                   .font(.caption2.monospacedDigit())
@@ -431,7 +457,9 @@ struct ComposerView: View {
               FlowWrapMediaTray(
                 assets: studio.mediaAssets,
                 attachedIDs: comp.mediaAssetIDs,
-                allCompositions: activeCompositions
+                allCompositions: activeCompositions,
+                onCopyMedia: { studio.copyMediaAsset($0) },
+                onCopyFile: { studio.copyMediaFile($0) }
               ) { asset in
                 comp.prepareForEdit()
                 var ids = comp.mediaAssetIDs
@@ -579,7 +607,7 @@ struct ComposerView: View {
           .frame(width: 28, height: 28)
           .overlay(Image(systemName: composition.platform.symbolName).font(.caption).foregroundStyle(Color.accentColor))
         VStack(alignment: .leading, spacing: 1) {
-          Text(usesBrowser(composition) ? "X" : account?.displayName ?? "Choose account")
+          Text(usesBrowser(composition) ? composition.platform.displayName : account?.displayName ?? "Choose account")
             .font(.caption.weight(.semibold))
           Text(usesBrowser(composition) ? "Browser account" : "\(account?.handle ?? composition.platform.displayName) · \(composition.visibility.displayName)")
             .font(.caption2)
@@ -593,36 +621,27 @@ struct ComposerView: View {
           .font(.subheadline.weight(.semibold))
       }
 
-      let caption = composition.platform == .x ? XPublishingConnector.composedText(for: PlatformCompositionSnapshot(composition)) : composition.caption
+      let caption = composedPreviewText(for: composition)
       Text(caption.trimmed.isEmpty ? "Your platform preview updates live as you type." : caption)
         .font(.callout)
         .lineLimit(8)
 
-      if usesBrowser(composition) && !media.isEmpty {
-        Label("Attach media manually on X", systemImage: "paperclip")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-      } else if let first = media.first {
-        ZStack {
-          RoundedRectangle(cornerRadius: 8)
-            .fill(Color.secondary.opacity(0.14))
-            .frame(height: 130)
-          if first.kind == .image, let nsImg = NSImage(contentsOf: first.localURL()) {
-            Image(nsImage: nsImg)
-              .resizable()
-              .scaledToFill()
-              .frame(height: 130)
-              .clipped()
-              .clipShape(RoundedRectangle(cornerRadius: 8))
-          } else {
-            VStack(spacing: 4) {
-              Image(systemName: first.kind.symbolName).font(.title2).foregroundStyle(Color.accentColor)
-              Text(first.title).font(.caption).foregroundStyle(.secondary)
+      if let first = media.first {
+        previewMediaTile(first, height: 130)
+        if media.count > 1 {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+              ForEach(media.dropFirst()) { asset in
+                previewMediaTile(asset, height: 52, width: 68)
+              }
             }
           }
-        }
-        if media.count > 1 {
           Text("+\(media.count - 1) more item\(media.count - 1 == 1 ? "" : "s") in carousel")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        if usesBrowser(composition) {
+          Label("Right-click media to copy & paste on \(composition.platform.displayName)", systemImage: "doc.on.doc")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
@@ -631,6 +650,53 @@ struct ComposerView: View {
     .padding(14)
     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
+  }
+
+  private func previewMediaTile(_ asset: MediaAsset, height: CGFloat, width: CGFloat? = nil) -> some View {
+    ZStack {
+      RoundedRectangle(cornerRadius: 8)
+        .fill(Color.secondary.opacity(0.14))
+        .frame(width: width, height: height)
+      if asset.kind == .image, let nsImg = NSImage(contentsOf: asset.localURL()) {
+        Image(nsImage: nsImg)
+          .resizable()
+          .scaledToFill()
+          .frame(width: width, height: height)
+          .clipped()
+          .clipShape(RoundedRectangle(cornerRadius: 8))
+      } else {
+        VStack(spacing: 4) {
+          Image(systemName: asset.kind.symbolName)
+            .font(width == nil ? .title2 : .callout)
+            .foregroundStyle(Color.accentColor)
+          if width == nil {
+            Text(asset.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+          }
+        }
+        .padding(.horizontal, 6)
+      }
+    }
+    .contentShape(RoundedRectangle(cornerRadius: 8))
+    .contextMenu {
+      Button {
+        studio.copyMediaAsset(asset)
+      } label: {
+        Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+      }
+      if asset.kind == .image {
+        Button {
+          studio.copyMediaFile(asset)
+        } label: {
+          Label("Copy File", systemImage: "doc.on.clipboard")
+        }
+      }
+      Divider()
+      Button {
+        NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+      } label: {
+        Label("Reveal in Finder", systemImage: "folder")
+      }
+    }
   }
 
   // MARK: - Footer
@@ -654,19 +720,25 @@ struct ComposerView: View {
       Spacer()
 
       if let comp = selectedComposition, usesBrowser(comp) {
-        let url = XPublishingConnector.shareURL(for: PlatformCompositionSnapshot(comp))
+        let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+        let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(comp), hasMedia: !attached.isEmpty)
         Button {
-          guard let url, NSWorkspace.shared.open(url) else {
-            studio.showOverlay("Couldn’t open X in your browser", symbol: "exclamationmark.triangle", isError: true)
+          guard let plan else { return }
+          if plan.copiesTextToClipboard && !plan.composedText.isEmpty {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(plan.composedText, forType: .string)
+          }
+          guard NSWorkspace.shared.open(plan.url) else {
+            studio.showOverlay("Couldn’t open \(comp.platform.displayName) in your browser", symbol: "exclamationmark.triangle", isError: true)
             return
           }
-          studio.showOverlay("Finish posting in your browser", symbol: "safari")
+          studio.showOverlay(plan.openedMessage, symbol: "safari")
         } label: {
-          Label("Share to X", systemImage: "arrow.up.right.square")
+          Label("Share to \(comp.platform.displayName)", systemImage: "arrow.up.right.square")
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
-        .disabled(url == nil)
+        .disabled(plan == nil)
       }
 
       if !selected.isEmpty || selectedComposition.map(usesBrowser) != true {
@@ -713,6 +785,9 @@ struct ComposerView: View {
       guard let id = directXAccounts[comp.id] else { return nil }
       return studio.accounts.first { $0.platform == .x && $0.id == id }
     }
+    if comp.platform.supportsBrowserShare && browserModeCompositions.contains(comp.id) {
+      return nil
+    }
     return studio.accounts.publishingAccount(for: comp.platform, id: comp.accountID)
   }
 
@@ -723,9 +798,47 @@ struct ComposerView: View {
     try? studio.context.save()
   }
 
+  private func composedPreviewText(for comp: PlatformComposition) -> String {
+    let snap = PlatformCompositionSnapshot(comp)
+    switch comp.platform {
+    case .x: return XPublishingConnector.composedText(for: snap)
+    case .threads: return ThreadsPublishingConnector.composedText(for: snap)
+    case .linkedin: return LinkedInPublishingConnector.composedText(for: snap)
+    case .facebook: return FacebookPublishingConnector.composedText(for: snap)
+    case .instagram: return InstagramPublishingConnector.composedText(for: snap)
+    default: return comp.caption
+    }
+  }
+
+  private func browserShareHelperNote(for comp: PlatformComposition) -> String {
+    let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+    if let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(comp), hasMedia: !attached.isEmpty) {
+      return plan.helperNote
+    }
+    switch comp.platform {
+    case .x:
+      return "Share to X opens your caption in the browser. Right-click any media to copy and paste it into X."
+    case .threads:
+      return "Share to Threads opens your caption in the browser via Threads Web Intents. Right-click any media to copy and paste it into Threads."
+    case .linkedin:
+      return "Share to LinkedIn opens the post composer in your browser with your caption (and copies it to your clipboard as backup). Right-click any media to copy and paste it into LinkedIn."
+    case .facebook:
+      return "Facebook doesn’t support prefilling post text via URL. Share to Facebook copies your caption and opens Facebook in your browser so you can paste and post. Right-click any media to copy and paste it."
+    case .instagram:
+      return "Instagram doesn’t support prefilling captions via URL. Share to Instagram copies your caption and opens Instagram in your browser — click Create, add your media, and paste."
+    default:
+      return "Share in your browser without connecting an API account."
+    }
+  }
+
   private func issuesFor(_ comp: PlatformComposition) -> [CompositionValidationIssue] {
-    let attached = usesBrowser(comp) ? [] : studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
-    return studio.publishingService.validate(composition: comp, mediaAssets: attached, account: accountFor(comp))
+    let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+    return studio.publishingService.validate(
+      composition: comp,
+      mediaAssets: attached,
+      account: accountFor(comp),
+      forBrowserShare: usesBrowser(comp)
+    )
   }
 
   private var batchStatusSummary: (ready: Int, needAction: Int) {
@@ -755,11 +868,14 @@ struct ComposerView: View {
     guard let draft = studio.activeDraft, studio.activeRun == nil else { return }
     let platforms: [PublishingPlatform] = [.x, .youtube, .tiktok]
     for platform in platforms {
+      let baseCaption = draft.originalText.trimmed.isEmpty
+        ? "Today we're launching FineText flows across platforms."
+        : PlatformFormattingPolicy.normalizeOutput(draft.originalText, for: platform.textFormat)
       let comp = PlatformComposition(
         draftID: draft.id,
         platform: platform,
         title: platform == .youtube ? draft.displayTitle : "",
-        caption: draft.originalText.trimmed.isEmpty ? "Today we're launching FineText flows across platforms." : draft.originalText
+        caption: baseCaption
       )
       comp.selectedForPublish = (platform == .x)
       comp.accountID = studio.accounts.publishingAccount(for: platform, id: nil)?.id
@@ -775,6 +891,8 @@ struct FlowWrapMediaTray: View {
   let assets: [MediaAsset]
   let attachedIDs: [UUID]
   let allCompositions: [PlatformComposition]
+  let onCopyMedia: (MediaAsset) -> Void
+  let onCopyFile: (MediaAsset) -> Void
   let onToggle: (MediaAsset) -> Void
 
   var body: some View {
@@ -804,6 +922,31 @@ struct FlowWrapMediaTray: View {
           .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(attached ? Color.accentColor : Color.secondary.opacity(0.25)))
         }
         .buttonStyle(.plain)
+        .contextMenu {
+          Button {
+            onCopyMedia(asset)
+          } label: {
+            Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+          }
+          if asset.kind == .image {
+            Button {
+              onCopyFile(asset)
+            } label: {
+              Label("Copy File", systemImage: "doc.on.clipboard")
+            }
+          }
+          Button {
+            NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+          } label: {
+            Label("Reveal in Finder", systemImage: "folder")
+          }
+          Divider()
+          Button {
+            onToggle(asset)
+          } label: {
+            Label(attached ? "Remove from Post" : "Attach to Post", systemImage: attached ? "minus.circle" : "plus.circle")
+          }
+        }
       }
     }
   }
@@ -817,7 +960,23 @@ struct PublishConfirmationSheet: View {
   let mediaAssets: [MediaAsset]
   let publishingService: PublishingService
   let onConfirm: ([(composition: PlatformComposition, accountID: UUID)]) -> Void
-  @State private var choices: [UUID: UUID] = [:]
+  @State private var choices: [UUID: UUID]
+
+  init(
+    compositions: [PlatformComposition],
+    accounts: [PublishingAccount],
+    mediaAssets: [MediaAsset],
+    publishingService: PublishingService,
+    initialChoices: [UUID: UUID] = [:],
+    onConfirm: @escaping ([(composition: PlatformComposition, accountID: UUID)]) -> Void
+  ) {
+    self.compositions = compositions
+    self.accounts = accounts
+    self.mediaAssets = mediaAssets
+    self.publishingService = publishingService
+    _choices = State(initialValue: initialChoices)
+    self.onConfirm = onConfirm
+  }
 
   private struct Destination: Identifiable {
     let composition: PlatformComposition

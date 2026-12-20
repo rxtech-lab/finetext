@@ -140,15 +140,20 @@ struct AccountsView: View {
       .disabled(renewingAccountID == account.id)
 
       permission(publishing.displayName, active: publishing.canDirectPublish, warning: !publishing.canDirectPublish)
-      permission(analytics.displayName, active: analytics.canCollectAnalytics, warning: analytics == .expired || analytics == .revoked)
+      if account.platform.isEmail {
+        Text("—").font(.callout).foregroundStyle(.secondary)
+        Text("—").font(.callout).foregroundStyle(.secondary)
+      } else {
+        permission(analytics.displayName, active: analytics.canCollectAnalytics, warning: analytics == .expired || analytics == .revoked)
 
-      VStack(alignment: .leading, spacing: 4) {
-        Text(account.refreshPolicy.displayName)
-          .foregroundStyle(account.refreshPolicy == .off ? .secondary : .primary)
-        if account.isMetered {
-          Text("\(account.monthlyRequestsUsed) / \(account.monthlyRequestBudget) used")
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(account.isBudgetExhausted ? Color.orange : .secondary)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(account.refreshPolicy.displayName)
+            .foregroundStyle(account.refreshPolicy == .off ? .secondary : .primary)
+          if account.isMetered {
+            Text("\(account.monthlyRequestsUsed) / \(account.monthlyRequestBudget) used")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(account.isBudgetExhausted ? Color.orange : .secondary)
+          }
         }
       }
 
@@ -194,7 +199,7 @@ struct AccountsView: View {
       let result = try await SocialOAuthService.authorize(
         platform: account.platform,
         grantPublishing: true,
-        grantAnalytics: true
+        grantAnalytics: !account.platform.isEmail
       )
       try result.validateIdentity(in: studio.accounts, renewing: account)
       account.handle = result.handle
@@ -233,6 +238,8 @@ private struct PlatformIcon: View {
     case .linkedin: .indigo
     case .youtube: .red
     case .tiktok: .teal
+    case .gmail: .red
+    case .outlook: .blue
     }
   }
 
@@ -302,29 +309,33 @@ private struct AccountSettingsSheet: View {
       Form {
         TextField("Alias", text: $alias, prompt: Text("Optional, only visible in FineText"))
         Section("Permissions") {
-          LabeledContent("Publishing", value: account.publishingPermission.displayName)
-          LabeledContent("Analytics", value: account.analyticsPermission.displayName)
-        }
-        Section("Analytics refresh") {
-          Picker("Schedule", selection: $policy) {
-            ForEach(AnalyticsRefreshPolicy.allCases) { policy in
-              Text(policy.displayName).tag(policy)
-            }
+          LabeledContent(account.platform.isEmail ? "Send Email" : "Publishing", value: account.publishingPermission.displayName)
+          if !account.platform.isEmail {
+            LabeledContent("Analytics", value: account.analyticsPermission.displayName)
           }
-          if account.isMetered {
-            Picker("Monthly request limit", selection: $budget) {
-              ForEach([100, 250, 500, 1000], id: \.self) { limit in
-                Text("\(limit) requests").tag(limit)
+        }
+        if !account.platform.isEmail {
+          Section("Analytics refresh") {
+            Picker("Schedule", selection: $policy) {
+              ForEach(AnalyticsRefreshPolicy.allCases) { policy in
+                Text(policy.displayName).tag(policy)
               }
             }
-            ProgressView(value: Double(min(account.monthlyRequestsUsed, budget)), total: Double(budget)) {
-              Text("\(account.monthlyRequestsUsed) of \(budget) requests used")
-            }
-            .font(.callout)
-            .tint(account.monthlyRequestsUsed >= budget ? .orange : .accentColor)
-            Text("Automatic refresh pauses at the limit. You can still refresh manually.")
+            if account.isMetered {
+              Picker("Monthly request limit", selection: $budget) {
+                ForEach([100, 250, 500, 1000], id: \.self) { limit in
+                  Text("\(limit) requests").tag(limit)
+                }
+              }
+              ProgressView(value: Double(min(account.monthlyRequestsUsed, budget)), total: Double(budget)) {
+                Text("\(account.monthlyRequestsUsed) of \(budget) requests used")
+              }
               .font(.callout)
-              .foregroundStyle(.secondary)
+              .tint(account.monthlyRequestsUsed >= budget ? .orange : .accentColor)
+              Text("Automatic refresh pauses at the limit. You can still refresh manually.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
           }
         }
       }
@@ -390,8 +401,8 @@ private struct AccountSettingsSheet: View {
 struct ConnectAccountSheet: View {
   @Environment(StudioController.self) private var studio
   @Environment(\.dismiss) private var dismiss
-  @State private var platform: PublishingPlatform = .x
-  @State private var alias = ""
+  @State private var platform: PublishingPlatform
+  @State private var alias: String
   @State private var grantPublishing = true
   @State private var grantAnalytics = true
   @State private var isAuthorizing = false
@@ -400,10 +411,22 @@ struct ConnectAccountSheet: View {
   @State private var showSetupSheet = false
   let onConnect: (OAuthAuthorizationResult, String?) -> Void
 
+  init(
+    initialPlatform: PublishingPlatform = .x,
+    initialAlias: String = "",
+    onConnect: @escaping (OAuthAuthorizationResult, String?) -> Void
+  ) {
+    _platform = State(initialValue: initialPlatform)
+    _alias = State(initialValue: initialAlias)
+    self.onConnect = onConnect
+  }
+
   private var isMissingDirectClientID: Bool {
     switch platform {
     case .x: OAuthAppConfig.xClientID.isEmpty
     case .youtube: OAuthAppConfig.youtubeClientID.isEmpty
+    case .gmail: OAuthAppConfig.gmailClientID.isEmpty
+    case .outlook: OAuthAppConfig.outlookClientID.isEmpty
     default: false
     }
   }
@@ -411,7 +434,7 @@ struct ConnectAccountSheet: View {
   var body: some View {
     VStack(spacing: 0) {
       HStack {
-        Text("Connect Publishing Account")
+        Text("Connect Account")
           .font(.headline)
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -428,14 +451,18 @@ struct ConnectAccountSheet: View {
         }
 
         Section {
-          TextField("Alias", text: $alias, prompt: Text("e.g. Studio or Personal"))
+          TextField("Alias", text: $alias, prompt: Text(platform.isEmail ? "e.g. Work or Personal" : "e.g. Studio or Personal"))
         } footer: {
           Text("Optional. Only visible in FineText. You can connect multiple accounts on the same platform.")
         }
 
         Section("Requested Permissions") {
-          Toggle("Direct Publishing", isOn: $grantPublishing)
-          Toggle("Analytics & Insights", isOn: $grantAnalytics)
+          if platform.isEmail {
+            Toggle("Send Email", isOn: $grantPublishing)
+          } else {
+            Toggle("Direct Publishing", isOn: $grantPublishing)
+            Toggle("Analytics & Insights", isOn: $grantAnalytics)
+          }
         }
 
         if isMissingDirectClientID {
@@ -484,6 +511,7 @@ struct ConnectAccountSheet: View {
       .padding(16)
     }
     .frame(width: 500, height: 550)
+    .onChange(of: platform) { errorMessage = nil }
     .sheet(isPresented: $showSetupSheet) {
       APISetupSheet()
     }
@@ -502,7 +530,7 @@ struct ConnectAccountSheet: View {
       let result = try await SocialOAuthService.authorize(
         platform: platform,
         grantPublishing: grantPublishing,
-        grantAnalytics: grantAnalytics
+        grantAnalytics: platform.isEmail ? false : grantAnalytics
       )
       try result.validateIdentity(in: studio.accounts)
       onConnect(result, alias.trimmed.isEmpty ? nil : alias.trimmed)
@@ -524,6 +552,10 @@ private struct APISetupSheet: View {
   @State private var xClientID = OAuthAppConfig.xClientID
   @State private var youtubeClientID = OAuthAppConfig.youtubeClientID
   @State private var youtubeClientSecret = OAuthAppConfig.youtubeClientSecret
+  @State private var gmailClientID = OAuthAppConfig.gmailClientID
+  @State private var gmailClientSecret = OAuthAppConfig.gmailClientSecret
+  @State private var outlookClientID = OAuthAppConfig.outlookClientID
+  @State private var outlookTenantID = OAuthAppConfig.outlookTenantID
   @State private var brokerBaseURL = OAuthAppConfig.brokerBaseURL
 
   var body: some View {
@@ -554,6 +586,16 @@ private struct APISetupSheet: View {
             TextField("Google client ID", text: $youtubeClientID)
             SecureField("Desktop client secret (optional)", text: $youtubeClientSecret)
           }
+          Section("Gmail") {
+            TextField("Google client ID", text: $gmailClientID)
+            SecureField("Desktop client secret (optional)", text: $gmailClientSecret)
+          }
+          Section("Outlook") {
+            TextField("Microsoft client ID", text: $outlookClientID)
+            TextField("Tenant ID (optional)", text: $outlookTenantID, prompt: Text("common"))
+            LabeledContent("Callback URI", value: OAuthAppConfig.callbackURI)
+              .textSelection(.enabled)
+          }
           Section("Threads, Instagram, Facebook, LinkedIn and TikTok") {
             TextField("OAuth broker URL", text: $brokerBaseURL)
           }
@@ -561,10 +603,12 @@ private struct APISetupSheet: View {
           Section("Desktop apps") {
             documentation(for: .x, detail: "Register a native public client with the callback URI \(OAuthAppConfig.callbackURI).")
             documentation(for: .youtube, detail: "Create a Google desktop client. Enable YouTube Data API v3 and YouTube Analytics API.")
+            documentation(for: .gmail, detail: "Create a Google desktop client (or reuse your YouTube client) and enable the Gmail API.")
+            documentation(for: .outlook, detail: "Register a Microsoft Entra mobile/desktop public client with callback URI \(OAuthAppConfig.callbackURI) and delegated Mail.Send permission.")
           }
           Section {
             VStack(spacing: 8) {
-              ForEach(PublishingPlatform.allCases.filter { $0 != .x && $0 != .youtube }) { platform in
+              ForEach(PublishingPlatform.allCases.filter { !$0.isEmail && $0 != .x && $0 != .youtube }) { platform in
                 documentation(for: platform)
               }
             }
@@ -591,6 +635,10 @@ private struct APISetupSheet: View {
             OAuthAppConfig.xClientID = xClientID
             OAuthAppConfig.youtubeClientID = youtubeClientID
             OAuthAppConfig.youtubeClientSecret = youtubeClientSecret
+            OAuthAppConfig.gmailClientID = gmailClientID
+            OAuthAppConfig.gmailClientSecret = gmailClientSecret
+            OAuthAppConfig.outlookClientID = outlookClientID
+            OAuthAppConfig.outlookTenantID = outlookTenantID
             OAuthAppConfig.brokerBaseURL = brokerBaseURL
             dismiss()
             studio.showOverlay("Saved OAuth credentials to macOS Keychain", symbol: "key.fill")
@@ -600,7 +648,7 @@ private struct APISetupSheet: View {
       }
       .padding(16)
     }
-    .frame(width: 600, height: 610)
+    .frame(width: 600, height: 650)
   }
 
   private func documentation(for platform: PublishingPlatform, detail: String? = nil) -> some View {

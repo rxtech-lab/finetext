@@ -159,6 +159,32 @@ struct MediaLibraryView: View {
     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: selected ? 1.5 : 0.75))
     .contentShape(Rectangle())
     .onTapGesture { selectedAssetID = asset.id }
+    .contextMenu {
+      Button {
+        studio.copyMediaAsset(asset)
+      } label: {
+        Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+      }
+      if asset.kind == .image {
+        Button {
+          studio.copyMediaFile(asset)
+        } label: {
+          Label("Copy File", systemImage: "doc.on.clipboard")
+        }
+      }
+      Divider()
+      Button {
+        NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+      } label: {
+        Label("Reveal in Finder", systemImage: "folder")
+      }
+      Divider()
+      Button(role: .destructive) {
+        pendingDeleteAsset = asset
+      } label: {
+        Label("Delete", systemImage: "trash")
+      }
+    }
   }
 
   private var inspectorPane: some View {
@@ -169,6 +195,52 @@ struct MediaLibraryView: View {
           .foregroundStyle(.secondary)
 
         if let asset = selectedAsset {
+          ZStack {
+            RoundedRectangle(cornerRadius: 10)
+              .fill(Color.secondary.opacity(0.12))
+              .frame(height: 150)
+            if asset.kind == .image, let img = NSImage(contentsOf: asset.localURL()) {
+              Image(nsImage: img)
+                .resizable()
+                .scaledToFit()
+                .frame(maxHeight: 150)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+              VStack(spacing: 6) {
+                Image(systemName: asset.kind.symbolName)
+                  .font(.largeTitle)
+                  .foregroundStyle(Color.accentColor)
+                if let dur = asset.durationSeconds {
+                  Text(String(format: "%.1fs", dur))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+              }
+            }
+          }
+          .frame(maxWidth: .infinity)
+          .contentShape(RoundedRectangle(cornerRadius: 10))
+          .contextMenu {
+            Button {
+              studio.copyMediaAsset(asset)
+            } label: {
+              Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+            }
+            if asset.kind == .image {
+              Button {
+                studio.copyMediaFile(asset)
+              } label: {
+                Label("Copy File", systemImage: "doc.on.clipboard")
+              }
+            }
+            Divider()
+            Button {
+              NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+            } label: {
+              Label("Reveal in Finder", systemImage: "folder")
+            }
+          }
+
           Text(asset.title).font(.headline)
 
           LabeledContent("Kind", value: asset.kind.displayName)
@@ -182,6 +254,12 @@ struct MediaLibraryView: View {
           Divider()
 
           HStack {
+            Button {
+              studio.copyMediaAsset(asset)
+            } label: {
+              Label("Copy", systemImage: "doc.on.doc")
+            }
+            .buttonStyle(.borderedProminent)
             Button("Reveal in Finder") {
               NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
             }
@@ -242,6 +320,7 @@ struct ComposeVideoSheet: View {
 
       VStack(alignment: .leading, spacing: 18) {
         // Preview box
+        let selectedVideo = videos.first(where: { $0.id == selectedVideoID })
         ZStack {
           RoundedRectangle(cornerRadius: 12)
             .fill(Color.black.opacity(0.88))
@@ -250,9 +329,24 @@ struct ComposeVideoSheet: View {
             Image(systemName: "play.rectangle.fill")
               .font(.system(size: 36))
               .foregroundStyle(.white.opacity(0.85))
-            Text(videos.first(where: { $0.id == selectedVideoID })?.title ?? "Select a video clip below")
+            Text(selectedVideo?.title ?? "Select a video clip below")
               .font(.callout)
               .foregroundStyle(.white.opacity(0.85))
+          }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .contextMenu {
+          if let selectedVideo {
+            Button {
+              _ = MediaClipboard.copyAsset(selectedVideo)
+            } label: {
+              Label(selectedVideo.kind.copyActionTitle, systemImage: "doc.on.doc")
+            }
+            Button {
+              NSWorkspace.shared.activateFileViewerSelecting([selectedVideo.localURL()])
+            } label: {
+              Label("Reveal in Finder", systemImage: "folder")
+            }
           }
         }
 

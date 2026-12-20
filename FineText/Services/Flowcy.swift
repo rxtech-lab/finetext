@@ -76,6 +76,7 @@ import RxAuthSwift
   var isConfigured: Bool { Self.clientID != nil }
   var isSignedIn: Bool { manager.authState == .authenticated }
   var user: User? { manager.currentUser }
+  var isLimitReached: Bool { usage.contains { ($0.fraction ?? 0) >= 1 } }
 
   init() {
     storage = KeychainTokenStorage(serviceName: Self.keychainService)
@@ -195,9 +196,16 @@ import RxAuthSwift
     throw FlowcyError.interrupted
   }
 
+  /// Sends a non-streaming OpenAI-compatible `/api/v1/chat/completions` request billed to the Flowcy plan.
+  /// Used by the dedicated Agent Chat window so Flowcy models support full multi-round tool calling.
+  func chatCompletions(body: Data) async throws -> Data {
+    let (bytes, _) = try await send("chat/completions", body: body, accept: "application/json")
+    return try await Self.collect(bytes, limit: 8_000_000)
+  }
+
   // MARK: - HTTP
 
-  private func send(_ path: String, body: Data? = nil) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+  private func send(_ path: String, body: Data? = nil, accept: String? = nil) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
     for forceRefresh in [false, true] {
       let token = try await accessToken(forceRefresh: forceRefresh)
       var request = URLRequest(url: Self.baseURL.appending(path: "api/v1").appending(path: path), timeoutInterval: 120)
@@ -205,6 +213,9 @@ import RxAuthSwift
       request.httpBody = body
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      if let accept {
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+      }
       let (bytes, response) = try await URLSession.shared.bytes(for: request)
       guard let http = response as? HTTPURLResponse else { throw FlowcyError.stream }
       if http.statusCode == 401, !forceRefresh { continue }

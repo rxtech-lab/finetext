@@ -481,6 +481,26 @@ struct ImageCard: View {
     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     .contentShape(Rectangle())
     .onTapGesture { workspace.route = .image(item.id) }
+    .contextMenu {
+      if item.imageData != nil {
+        Button {
+          workspace.copyImage(item)
+        } label: {
+          Label(LocalizableKey.copyImage.string, systemImage: "doc.on.doc")
+        }
+        Divider()
+        Button {
+          workspace.saveImageToPictures(item)
+        } label: {
+          Label(LocalizableKey.saveToPicturesFinetext.string, systemImage: "square.and.arrow.down")
+        }
+        Button {
+          workspace.saveImageAs(item)
+        } label: {
+          Label(LocalizableKey.saveAs.string, systemImage: "square.and.arrow.down.on.square")
+        }
+      }
+    }
   }
 }
 

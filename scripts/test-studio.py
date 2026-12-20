@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/PresetTemplate.swift',
         'FineText/Services/Presets.swift',
         'FineText/Services/GrammarMarkup.swift',
+        'FineText/Services/DraftMarkdown.swift',
         'FineText/Models/ContentDraft.swift',
         'FineText/Models/Workflow.swift',
         'FineText/Models/WorkflowVersion.swift',
@@ -36,6 +37,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Workflow/WorkflowExecutionEngine.swift',
         'FineText/Services/Research/ResearchService.swift',
         'FineText/Services/Research/EvidenceClient.swift',
+        'FineText/Services/FilmStudio/FilmStudioComposition.swift',
         'FineText/Services/FilmStudio/FilmStudioClient.swift',
         'FineText/Services/Publishing/PublishingConnector.swift',
         'FineText/Services/Publishing/SocialOAuthService.swift',
@@ -46,8 +48,12 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Publishing/LinkedIn/LinkedInPublishingConnector.swift',
         'FineText/Services/Publishing/YouTube/YouTubePublishingConnector.swift',
         'FineText/Services/Publishing/TikTok/TikTokPublishingConnector.swift',
+        'FineText/Services/Publishing/Email/EmailDeliveryService.swift',
+        'FineText/Services/Publishing/Gmail/GmailPublishingConnector.swift',
+        'FineText/Services/Publishing/Outlook/OutlookPublishingConnector.swift',
         'FineText/Services/PerformanceTracking/PerformanceTrackingService.swift',
         'FineText/Services/Insights/InsightsAgentService.swift',
+        'FineText/Services/Agent/AgentUISpec.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
     subprocess.run([

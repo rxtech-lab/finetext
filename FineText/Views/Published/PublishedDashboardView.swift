@@ -65,7 +65,7 @@ struct PublishedDashboardView: View {
     HStack(spacing: 8) {
       Picker("Platform", selection: $platformFilter) {
         Text("All Platforms").tag(Optional<PublishingPlatform>.none)
-        ForEach(PublishingPlatform.allCases) { p in Text(p.displayName).tag(Optional(p)) }
+        ForEach(PublishingPlatform.socialPlatforms) { p in Text(p.displayName).tag(Optional(p)) }
       }
       .labelsHidden()
       .frame(width: 128)

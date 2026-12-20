@@ -11,7 +11,7 @@ struct InstagramPublishingConnector: PublishingConnector {
       requiresCompanionBackend: true,
       requiresHostedMedia: true,
       isMetered: false,
-      availabilityNote: "Requires an eligible Instagram Professional account (via companion broker) and presigned hosted media URLs.",
+      availabilityNote: "Share in your browser without connecting Instagram (caption copied automatically). Direct publishing requires an eligible Instagram Professional account and hosted media URLs.",
       oauthAuthorizeURL: "https://www.facebook.com/v21.0/dialog/oauth",
       officialDocsURL: "https://www.postman.com/meta/instagram/collection/6yqw8pt/instagram-api",
       nativeMetrics: MetricKey.nativeKeys(for: .instagram)
@@ -33,13 +33,32 @@ struct InstagramPublishingConnector: PublishingConnector {
       }
     }
     let visual = mediaAssets.filter { $0.kind == .image || $0.kind.isVideoCompatible }
-    if visual.isEmpty {
-      issues.append(.init(severity: .blocker, code: "media_required", message: "Instagram posts require at least one image or video.", suggestedAction: "Attach Media"))
+    if account != nil {
+      if visual.isEmpty {
+        issues.append(.init(severity: .blocker, code: "media_required", message: "Instagram posts require at least one image or video.", suggestedAction: "Attach Media"))
+      }
+    } else {
+      if Self.composedText(for: composition).isEmpty && visual.isEmpty {
+        issues.append(.init(severity: .blocker, code: "empty", message: "Add a caption or attach media to share on Instagram in your browser.", suggestedAction: "Add Caption"))
+      } else if visual.isEmpty {
+        issues.append(.init(severity: .info, code: "media_required", message: "Instagram requires an image or video when creating your post in the browser.", suggestedAction: "Attach Media"))
+      }
     }
     if composition.caption.count > 2200 {
-      issues.append(.init(severity: .blocker, code: "length", message: "Instagram caption exceeds 2,200 characters.", suggestedAction: "Shorten Caption"))
+      issues.append(.init(severity: account == nil ? .warning : .blocker, code: "length", message: "Instagram caption exceeds 2,200 characters.", suggestedAction: "Shorten Caption"))
     }
     return issues
+  }
+
+  /// Instagram web does not accept URL parameters for post creation; copy caption and open Instagram.
+  static func shareURL(for composition: PlatformCompositionSnapshot, hasMedia: Bool = false) -> URL? {
+    guard composition.platform == .instagram else { return nil }
+    guard !composedText(for: composition).isEmpty || hasMedia else { return nil }
+    return URL(string: "https://www.instagram.com/")
+  }
+
+  static func composedText(for composition: PlatformCompositionSnapshot) -> String {
+    BrowserSharePlan.composedText(for: composition, characterLimit: 2200)
   }
 
   func publish(

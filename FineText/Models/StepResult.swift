@@ -94,7 +94,28 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
     self.stepKindRaw = step.kind.rawValue
     self.branchPlatformRaw = step.branchPlatform?.rawValue
     self.configFingerprint = step.configurationFingerprint
-    self.generationLocationRaw = step.generationLocation.rawValue
+    self.generationLocationRaw = step.effectiveLocation.rawValue
+  }
+
+  /// Keep the result identity (including links to past charges), but start a new attempt.
+  func resetForRerun() {
+    state = .waiting
+    inputVersionHash = ""
+    outputText = ""
+    outputMediaAssetIDs = []
+    correctionMarkup = nil
+    errorMessage = nil
+    progressFraction = nil
+    progressLabel = nil
+    startedAt = nil
+    completedAt = nil
+    externalFilmID = nil
+    externalItemID = nil
+    externalJobID = nil
+    modelID = nil
+    costUSD = nil
+    inputTokens = nil
+    outputTokens = nil
   }
 
   var state: StepExecutionState {

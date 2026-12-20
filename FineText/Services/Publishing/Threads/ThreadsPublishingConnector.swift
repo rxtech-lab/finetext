@@ -11,7 +11,7 @@ struct ThreadsPublishingConnector: PublishingConnector {
       requiresCompanionBackend: true,
       requiresHostedMedia: true,
       isMetered: false,
-      availabilityNote: "Requires Meta Threads OAuth authorization (via companion broker) and hosted media URLs for attachments.",
+      availabilityNote: "Share in your browser via Threads Web Intents without connecting Threads. Direct publishing and insights use the Meta Threads API (via companion broker).",
       oauthAuthorizeURL: "https://threads.net/oauth/authorize",
       officialDocsURL: "https://www.postman.com/meta/threads/documentation/dht3nzz/threads-api",
       nativeMetrics: MetricKey.nativeKeys(for: .threads)
@@ -28,12 +28,30 @@ struct ThreadsPublishingConnector: PublishingConnector {
       issues.append(.init(severity: .blocker, code: "auth", message: "Threads account requires authorization.", suggestedAction: "Reconnect Threads"))
     }
     if composition.caption.count > 500 {
-      issues.append(.init(severity: .blocker, code: "length", message: "Threads post exceeds 500 characters (\(composition.caption.count)/500).", suggestedAction: "Shorten Caption"))
+      issues.append(.init(severity: account == nil ? .warning : .blocker, code: "length", message: "Threads post exceeds 500 characters (\(composition.caption.count)/500).", suggestedAction: "Shorten Caption"))
     }
-    if composition.caption.trimmed.isEmpty && mediaAssets.isEmpty {
-      issues.append(.init(severity: .blocker, code: "empty", message: "Add text or at least one image/video for Threads.", suggestedAction: "Add Caption"))
+    if Self.composedText(for: composition).isEmpty && (account == nil || mediaAssets.isEmpty) {
+      let message = account == nil ? "Add a caption to share on Threads in your browser." : "Add text or at least one image/video for Threads."
+      issues.append(.init(severity: .blocker, code: "empty", message: message, suggestedAction: "Add Caption"))
     }
     return issues
+  }
+
+  /// Official Meta Threads Web Intent prefills text in the browser composer.
+  static func shareURL(for composition: PlatformCompositionSnapshot) -> URL? {
+    let text = composedText(for: composition)
+    guard composition.platform == .threads, !text.isEmpty else { return nil }
+    var components = URLComponents()
+    components.scheme = "https"
+    components.host = "www.threads.net"
+    components.path = "/intent/post"
+    components.queryItems = [URLQueryItem(name: "text", value: text)]
+    components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    return components.url
+  }
+
+  static func composedText(for composition: PlatformCompositionSnapshot) -> String {
+    BrowserSharePlan.composedText(for: composition, characterLimit: 500)
   }
 
   func publish(

@@ -42,14 +42,16 @@ struct DraftsView: View {
     let q = searchText.trimmed
     guard !q.isEmpty else { return studio.drafts }
     return studio.drafts.filter {
-      $0.displayTitle.localizedStandardContains(q) || $0.originalText.localizedStandardContains(q)
+      $0.displayTitle.localizedStandardContains(q)
+        || $0.plainText.localizedStandardContains(q)
+        || $0.originalText.localizedStandardContains(q)
     }
   }
 
   private func open(_ draft: ContentDraft, in destination: StudioDestination) {
     studio.activeDraft = draft
-    studio.selectedWorkflowID = draft.selectedWorkflowID
     studio.activeRun = studio.runs.first { $0.id == draft.latestRunID }
+    studio.selectedWorkflowID = destination == .flows ? studio.activeRun?.workflowID ?? draft.selectedWorkflowID : draft.selectedWorkflowID
     studio.selectedDestination = destination
   }
 
@@ -62,7 +64,7 @@ struct DraftsView: View {
             Text(draft.displayTitle)
               .font(.headline)
               .lineLimit(1)
-            Text(draft.originalText.trimmed.isEmpty ? "Empty draft" : draft.originalText)
+            Text(draft.plainText.trimmed.isEmpty ? "Empty draft" : draft.plainText)
               .foregroundStyle(.secondary)
               .lineLimit(2)
             HStack {
@@ -172,7 +174,7 @@ struct DraftsView: View {
             ProgressView(value: Double(run.completedStepCount), total: Double(max(1, run.totalActiveStepCount)))
 
             HStack(spacing: 10) {
-              if run.status == .interrupted || run.status == .paused || run.status == .failed {
+              if [.interrupted, .paused, .stopped, .failed].contains(run.status) {
                 Button {
                   open(draft, in: .drafts)
                   Task { await studio.resumeRun(run) }
@@ -180,6 +182,7 @@ struct DraftsView: View {
                   Label("Resume Flow", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(studio.isExecutingFlow)
               }
               Button("Review Results") {
                 open(draft, in: .composer)
@@ -203,11 +206,16 @@ struct DraftsView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
         }
-        Text(draft.originalText.trimmed.isEmpty ? "No content yet." : draft.originalText)
-          .font(.system(size: 16))
-          .lineSpacing(6)
-          .textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        if draft.plainText.trimmed.isEmpty {
+          Text("No content yet.")
+            .font(.system(size: 16))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+          Text(DraftMarkdown.swiftUIAttributedString(fromMarkdown: draft.originalText))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
       .padding(28)
     }
@@ -217,7 +225,7 @@ struct DraftsView: View {
     switch status {
     case .completed: .green
     case .running: .blue
-    case .interrupted, .needsReview, .paused: .orange
+    case .interrupted, .needsReview, .paused, .stopped: .orange
     case .failed: .red
     case .idle: .secondary
     }
@@ -339,7 +347,16 @@ private struct MenuBarHistoryResults: View {
         ForEach(session.sortedImages) { item in
           output(LocalizableKey.image.string, symbol: "photo", text: item.instruction)
           if let data = item.imageData {
-            AnimatedImagePreview(data: data).frame(height: 260)
+            AnimatedImagePreview(data: data)
+              .frame(height: 260)
+              .contentShape(Rectangle())
+              .contextMenu {
+                Button {
+                  studio.copyImageData(data)
+                } label: {
+                  Label(LocalizableKey.copyImage.string, systemImage: "doc.on.doc")
+                }
+              }
           }
         }
       }

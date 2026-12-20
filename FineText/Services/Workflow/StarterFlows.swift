@@ -11,7 +11,17 @@ enum StarterFlows {
     let starter = workflows.first { $0.name == "Multilingual Launch" }
     let initial = ContentDraft(
       title: "Product announcement",
-      originalText: "Today we're introducing a new way to create and publish content across platforms with reusable FineText flows.",
+      originalText: """
+      ## FineText Flows are here
+
+      Today we're introducing a new way to **create and publish content** across platforms with *reusable* FineText flows.
+
+      - Write once with rich formatting and inline Markdown shortcuts
+      - Automatically adapt to plain text or Markdown per platform
+      - Review every post before publishing at [finetext.app](https://finetext.app)
+
+      > One draft, tailored for every channel.
+      """,
       workflowID: starter?.id,
       enabledPlatforms: starter?.targetPlatforms ?? [.x, .linkedin, .youtube]
     )
@@ -193,7 +203,7 @@ enum StarterFlows {
         instructions: "Smooth macOS studio product walkthrough clip.",
         durationSeconds: 10,
         aspectRatio: "16:9",
-        generationLocation: .cloud
+        filmStudioMode: .combined
       ),
       WorkflowStepDefinition(
         kind: .generateNarration,
@@ -309,7 +319,7 @@ enum StarterFlows {
         instructions: "Dynamic product highlight motion clip.",
         durationSeconds: 10,
         aspectRatio: "9:16",
-        generationLocation: .cloud
+        filmStudioMode: .combined
       ),
       WorkflowStepDefinition(
         kind: .generateNarration,

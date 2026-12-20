@@ -263,6 +263,25 @@ struct ImageDetailView: View {
                 .background { if item.transparentBackground, BackgroundRemover.hasAlphaChannel(data) { Checkerboard() } }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .padding(6)
+                .contentShape(Rectangle())
+                .contextMenu {
+                  Button {
+                    workspace.copyImage(item)
+                  } label: {
+                    Label(LocalizableKey.copyImage.string, systemImage: "doc.on.doc")
+                  }
+                  Divider()
+                  Button {
+                    workspace.saveImageToPictures(item)
+                  } label: {
+                    Label(LocalizableKey.saveToPicturesFinetext.string, systemImage: "square.and.arrow.down")
+                  }
+                  Button {
+                    workspace.saveImageAs(item)
+                  } label: {
+                    Label(LocalizableKey.saveAs.string, systemImage: "square.and.arrow.down.on.square")
+                  }
+                }
               }
               .overlay {
                 if status.isRunning {
@@ -343,6 +362,13 @@ struct RefineImageSheet: View {
             .background { if item.transparentBackground, BackgroundRemover.hasAlphaChannel(data) { Checkerboard() } }
             .frame(width: 96, height: 96)
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contextMenu {
+              Button {
+                _ = MediaClipboard.copyImageData(data)
+              } label: {
+                Label(LocalizableKey.copyImage.string, systemImage: "doc.on.doc")
+              }
+            }
         }
         Text(LocalizableKey.refineHint.string).font(.callout).foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -592,6 +618,7 @@ struct AnimatedImagePreview: NSViewRepresentable {
     override var intrinsicContentSize: NSSize {
       NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
 
   func makeNSView(context: Context) -> FittingImageView {

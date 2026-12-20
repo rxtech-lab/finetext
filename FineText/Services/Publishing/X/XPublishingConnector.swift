@@ -27,7 +27,7 @@ struct XPublishingConnector: PublishingConnector {
     if let account, !account.publishingPermission.canDirectPublish {
       issues.append(.init(severity: .blocker, code: "auth", message: "X account '\(account.handle)' is not authorized for direct publishing (\(account.publishingPermission.displayName)).", suggestedAction: "Reconnect X"))
     }
-    if Self.composedText(for: composition).isEmpty && mediaAssets.isEmpty {
+    if Self.composedText(for: composition).isEmpty && (account == nil || mediaAssets.isEmpty) {
       let message = account == nil ? "Add a caption to share in your browser." : "X post needs text or media."
       issues.append(.init(severity: .blocker, code: "empty", message: message, suggestedAction: "Add Caption"))
     }

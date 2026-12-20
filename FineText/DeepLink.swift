@@ -7,6 +7,7 @@ enum SettingsTab: String, CaseIterable {
 /// Navigation only: links never start generation, downloads, or account actions.
 enum DeepLink: Equatable {
   case rewrite
+  case agent
   case settings(SettingsTab)
   case huggingFace
   case studio(String)
@@ -18,6 +19,7 @@ enum DeepLink: Equatable {
           parts.query == nil, parts.fragment == nil else { return nil }
     switch (parts.host?.lowercased(), parts.path) {
     case ("rewrite", ""), ("rewrite", "/"): self = .rewrite
+    case ("agent", ""), ("agent", "/"): self = .agent
     case ("drafts", ""), ("drafts", "/"): self = .studio("drafts")
     case ("flows", ""), ("flows", "/"): self = .studio("flows")
     case ("media", ""), ("media", "/"): self = .studio("mediaLibrary")
