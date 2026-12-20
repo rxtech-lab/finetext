@@ -1,0 +1,338 @@
+import Foundation
+import SwiftData
+
+/// Manages local timestamped performance snapshots, age-based refresh schedules, metered budgets, and gap preservation.
+@MainActor final class PerformanceTrackingService {
+  private let context: ModelContext
+  let registry: PublishingConnectorRegistry
+
+  init(context: ModelContext, registry: PublishingConnectorRegistry = .live) {
+    self.context = context
+    self.registry = registry
+  }
+
+  /// Section 6 refresh schedule based on post age.
+  static func defaultRefreshInterval(forPostAge ageSeconds: TimeInterval) -> TimeInterval {
+    let hours = ageSeconds / 3600
+    if hours <= 24 { return 3600 }           // First 24 hours: every hour
+    if hours <= 7 * 24 { return 6 * 3600 }   // Days 2-7: every 6 hours
+    if hours <= 30 * 24 { return 24 * 3600 } // Days 8-30: daily
+    return 7 * 24 * 3600                     // Older posts: weekly or manually
+  }
+
+  /// Refreshes metrics for a single published post, creating a new timestamped `MetricSnapshot` locally.
+  /// Stores `lastRefreshAttemptedAt` separately from `lastRefreshSucceededAt` and respects metered budgets.
+  @discardableResult
+  func refresh(
+    post: PublishedPost,
+    account: PublishingAccount?,
+    manual: Bool = false
+  ) async -> MetricSnapshot? {
+    let now = Date.now
+    post.lastRefreshAttemptedAt = now
+
+    guard let account else {
+      post.analyticsState = .unavailable
+      try? context.save()
+      return nil
+    }
+
+    if account.analyticsPermission == .revoked {
+      post.analyticsState = .revoked
+      try? context.save()
+      return nil
+    }
+
+    if account.analyticsPermission == .expired {
+      post.analyticsState = .reconnectRequired
+      try? context.save()
+      return nil
+    }
+
+    guard account.analyticsPermission.canCollectAnalytics else {
+      post.analyticsState = .unavailable
+      try? context.save()
+      return nil
+    }
+
+    // Metered budget guard: stops automatic requests when configured limit is reached.
+    if !manual && !account.canAutoRefreshAnalytics {
+      try? context.save()
+      return nil
+    }
+    if account.isMetered && account.isBudgetExhausted && !manual {
+      try? context.save()
+      return nil
+    }
+
+    let hoursSincePublish = max(0.1, now.timeIntervalSince(post.publishedAt) / 3600)
+    let connector = registry.connector(for: post.platform)
+
+    do {
+      let outcome = try await connector.fetchAnalytics(
+        remotePostID: post.remotePostID,
+        hoursSincePublish: hoursSincePublish,
+        account: PublishingAccountSnapshot(account)
+      )
+
+      if account.isMetered {
+        account.monthlyRequestsUsed += 1
+      }
+
+      post.remoteStatus = outcome.remoteStatus
+      post.analyticsState = outcome.analyticsState
+
+      let snapshot = MetricSnapshot(
+        postID: post.id,
+        capturedAt: now,
+        hoursSincePublish: hoursSincePublish,
+        periodKind: outcome.periodKind,
+        metrics: outcome.metrics,
+        isGap: false,
+        isProcessing: outcome.isProcessing
+      )
+      post.snapshots.append(snapshot)
+      post.lastRefreshSucceededAt = now
+      let interval = Self.defaultRefreshInterval(forPostAge: now.timeIntervalSince(post.publishedAt))
+      post.nextRefreshAt = account.canAutoRefreshAnalytics ? now.addingTimeInterval(interval) : nil
+      try? context.save()
+      return snapshot
+    } catch {
+      // Preserve a gap record if an observation window was missed while attempted timestamp still advances.
+      let gap = MetricSnapshot(
+        postID: post.id,
+        capturedAt: now,
+        hoursSincePublish: hoursSincePublish,
+        isGap: true
+      )
+      post.snapshots.append(gap)
+      try? context.save()
+      return gap
+    }
+  }
+
+  /// Refreshes all due posts for eligible accounts while respecting request budgets and schedule intervals.
+  func refreshDuePosts(posts: [PublishedPost], accounts: [PublishingAccount], manual: Bool = false) async -> Int {
+    let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+    var refreshedCount = 0
+    for post in posts {
+      let account = post.accountID.flatMap { accountByID[$0] } ?? accounts.first { $0.platform == post.platform }
+      if !manual {
+        guard let account, account.canAutoRefreshAnalytics else { continue }
+        if let next = post.nextRefreshAt, next > .now { continue }
+      }
+      if await refresh(post: post, account: account, manual: manual) != nil {
+        refreshedCount += 1
+      }
+    }
+    return refreshedCount
+  }
+
+  /// Seeds illustrative accounts and multi-day performance history on first run so Published, Accounts, and Insights are ready to explore.
+  static func seedDemoDataIfNeeded(in context: ModelContext) {
+    let existingAccounts = (try? context.fetch(FetchDescriptor<PublishingAccount>())) ?? []
+    guard existingAccounts.isEmpty else { return }
+
+    let xAccount = PublishingAccount(
+      platform: .x, handle: "@finetext", displayName: "FineText", accountKind: "Brand",
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .interval6h
+    )
+    xAccount.monthlyRequestBudget = 500
+    xAccount.monthlyRequestsUsed = 84
+
+    let threadsAccount = PublishingAccount(
+      platform: .threads, handle: "@finetext", displayName: "FineText", accountKind: "Creator",
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto
+    )
+    let instagramAccount = PublishingAccount(
+      platform: .instagram, handle: "@finetext Pro", displayName: "FineText Studio", accountKind: "Professional",
+      publishingPermission: .direct, analyticsPermission: .expired, refreshPolicy: .off
+    )
+    let facebookAccount = PublishingAccount(
+      platform: .facebook, handle: "FineText Page", displayName: "FineText Page", accountKind: "Managed Page",
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto
+    )
+    let linkedinAccount = PublishingAccount(
+      platform: .linkedin, handle: "Alex Chen", displayName: "Alex Chen", accountKind: "Member",
+      publishingPermission: .direct, analyticsPermission: .noAccess, refreshPolicy: .off
+    )
+    let youtubeAccount = PublishingAccount(
+      platform: .youtube, handle: "FineText TV", displayName: "FineText TV", accountKind: "Channel",
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto
+    )
+    let tiktokAccount = PublishingAccount(
+      platform: .tiktok, handle: "@finetext", displayName: "FineText", accountKind: "Creator",
+      publishingPermission: .exportOnly, analyticsPermission: .pending, refreshPolicy: .off
+    )
+
+    let allAccounts = [xAccount, threadsAccount, instagramAccount, facebookAccount, linkedinAccount, youtubeAccount, tiktokAccount]
+    allAccounts.forEach { context.insert($0) }
+
+    // Seed illustrative PublishedPosts across X (short vs long openings for Insights), LinkedIn, Instagram, YouTube
+    let now = Date.now
+    let xSamples: [(title: String, caption: String, daysAgo: Double, imp: Int, likes: Int, replies: Int, reposts: Int, quotes: Int, lang: String, timing: TranslationTiming, hasGap: Bool)] = [
+      ("FineText launch", "FineText flows are live today. Turn one draft into localized posts across platforms.", 4, 8420, 398, 51, 46, 0, "ja", .translateFirst, true),
+      ("Reusable multilingual flows", "Write once, translate early. Keep terminology consistent across every platform branch.", 6, 7150, 312, 68, 39, 4, "ja", .translateFirst, false),
+      ("Film Studio recovery", "Cloud video timed out? Check status and resume without generating twice.", 8, 6340, 274, 59, 31, 2, "en", .none, false),
+      ("Local privacy insights", "Analyze your posts on Mac. Cloud models always ask before seeing your captions.", 10, 5890, 251, 56, 28, 3, "en", .none, false),
+      ("Platform-native previews", "Preview X, LinkedIn, and YouTube side by side before anything publishes.", 12, 6120, 260, 58, 25, 1, "ja", .translateFirst, false),
+      ("Fact-check warnings", "Unsupported numbers get flagged early and stay visible after every rewrite.", 15, 5400, 210, 48, 22, 0, "en", .none, false),
+      ("One draft, three channels", "Ship faster without repeating work. Saved flows remember your exact steps.", 18, 6900, 295, 64, 34, 5, "en", .none, false),
+      // Longer opening sentences (> 12 words) with lower reply rates for realistic comparative insights
+      ("Quarterly product roadmap notes", "In this comprehensive update we wanted to take a moment to walk everyone through our upcoming quarterly product roadmap and engineering milestones across every component.", 5, 6200, 185, 24, 18, 1, "en", .none, false),
+      ("Workflow architecture deep dive", "Today we are excited to share an in-depth technical overview explaining how our directed acyclic workflow graph schedules independent content branches on macOS.", 9, 5700, 162, 23, 15, 0, "ja", .rewriteFirst, false),
+      ("Localization pipeline update", "After testing several different approaches to multilingual publishing over the past month, we have updated how FineText handles terminology during post localization.", 13, 5100, 148, 21, 14, 0, "ja", .rewriteFirst, false),
+      ("Media asset library release", "Whenever you generate or import images, narration, and background music during a campaign, FineText now copies every file into a managed local library.", 16, 4850, 139, 19, 12, 0, "en", .none, false),
+      ("Publishing reliability overview", "Because social platform APIs can time out during uploads or expire OAuth tokens mid-batch, we built durable pre-submission receipts to prevent accidental duplicates.", 20, 5300, 154, 22, 16, 1, "en", .none, false),
+    ]
+
+    for (idx, sample) in xSamples.enumerated() {
+      let publishedAt = now.addingTimeInterval(-sample.daysAgo * 86400)
+      let post = PublishedPost(
+        platform: .x,
+        accountID: xAccount.id,
+        accountHandle: xAccount.handle,
+        workflowName: "Multilingual Launch",
+        workflowVersionNumber: 2,
+        translationTiming: sample.timing,
+        languageCode: sample.lang,
+        mediaKindRaw: "image",
+        title: sample.title,
+        caption: sample.caption,
+        publishedURL: "https://x.com/finetext/status/demo_\(idx + 1)",
+        remotePostID: "demo_x_\(idx + 1)",
+        publishedAt: publishedAt,
+        analyticsState: .active
+      )
+      post.lastRefreshAttemptedAt = now.addingTimeInterval(-720)
+      post.lastRefreshSucceededAt = now.addingTimeInterval(-720)
+      post.nextRefreshAt = now.addingTimeInterval(6 * 3600)
+      context.insert(post)
+
+      // Multi-point local snapshots (1h, 6h, 24h, optional missed gap on Day 2, Day 3, Day 4)
+      let points: [(hours: Double, frac: Double, gap: Bool)] = [
+        (1, 0.08, false),
+        (6, 0.24, false),
+        (24, 0.57, false),
+        (48, 0.0, sample.hasGap),
+        (72, 0.86, false),
+        (96, 1.0, false),
+      ]
+      for pt in points {
+        if pt.gap {
+          let gapSnap = MetricSnapshot(postID: post.id, capturedAt: publishedAt.addingTimeInterval(pt.hours * 3600), hoursSincePublish: pt.hours, isGap: true)
+          post.snapshots.append(gapSnap)
+        } else {
+          let snap = MetricSnapshot(
+            postID: post.id,
+            capturedAt: publishedAt.addingTimeInterval(pt.hours * 3600),
+            hoursSincePublish: pt.hours,
+            periodKind: .cumulative,
+            metrics: [
+              .impressions: Int(Double(sample.imp) * pt.frac),
+              .likes: Int(Double(sample.likes) * pt.frac),
+              .replies: Int(Double(sample.replies) * pt.frac),
+              .reposts: Int(Double(sample.reposts) * pt.frac),
+              .quotes: idx == 0 ? 0 : Int(Double(sample.quotes) * pt.frac),
+              .saves: nil, // Unavailable -> "—"
+            ]
+          )
+          post.snapshots.append(snap)
+        }
+      }
+    }
+
+    // Two X posts with missing 24h observations (demonstrates transparent exclusions in Insights)
+    for idx in 1...2 {
+      let post = PublishedPost(
+        platform: .x,
+        accountID: xAccount.id,
+        accountHandle: xAccount.handle,
+        workflowName: "Quick Social Post",
+        workflowVersionNumber: 4,
+        translationTiming: .none,
+        languageCode: "en",
+        mediaKindRaw: "text",
+        title: "Quick release tip #\(idx)",
+        caption: "Short tip for faster editing. Try keyboard shortcuts in the menu bar.",
+        publishedURL: "https://x.com/finetext/status/gap_\(idx)",
+        remotePostID: "demo_x_gap_\(idx)",
+        publishedAt: now.addingTimeInterval(-Double(idx + 2) * 86400),
+        analyticsState: .active
+      )
+      context.insert(post)
+      post.snapshots.append(MetricSnapshot(postID: post.id, capturedAt: post.publishedAt.addingTimeInterval(24 * 3600), hoursSincePublish: 24, isGap: true))
+    }
+
+    // LinkedIn post without analytics access
+    let liPost = PublishedPost(
+      platform: .linkedin,
+      accountID: linkedinAccount.id,
+      accountHandle: linkedinAccount.handle,
+      workflowName: "Multilingual Launch",
+      workflowVersionNumber: 2,
+      translationTiming: .translateFirst,
+      languageCode: "ja",
+      mediaKindRaw: "image",
+      title: "Product update",
+      caption: "Introducing reusable FineText workflows for distributed product teams.",
+      publishedURL: "https://www.linkedin.com/feed/update/demo_li_1/",
+      remotePostID: "demo_li_1",
+      publishedAt: now.addingTimeInterval(-3 * 86400),
+      analyticsState: .unavailable
+    )
+    context.insert(liPost)
+
+    // Instagram post with expired analytics access
+    let igPost = PublishedPost(
+      platform: .instagram,
+      accountID: instagramAccount.id,
+      accountHandle: instagramAccount.handle,
+      workflowName: "Visual Announcement",
+      workflowVersionNumber: 1,
+      translationTiming: .none,
+      languageCode: "en",
+      mediaKindRaw: "image",
+      title: "Studio carousel launch",
+      caption: "A closer look at FineText's three-column desktop workspace.",
+      publishedURL: "https://www.instagram.com/p/demo_ig_1/",
+      remotePostID: "demo_ig_1",
+      publishedAt: now.addingTimeInterval(-5 * 86400),
+      analyticsState: .reconnectRequired
+    )
+    context.insert(igPost)
+
+    // YouTube video post with active analytics
+    let ytPost = PublishedPost(
+      platform: .youtube,
+      accountID: youtubeAccount.id,
+      accountHandle: youtubeAccount.handle,
+      workflowName: "Short Video",
+      workflowVersionNumber: 3,
+      translationTiming: .translateFirst,
+      languageCode: "ja",
+      mediaKindRaw: "video",
+      title: "FineText Flows Walkthrough (60s)",
+      caption: "See how FineText turns one draft into localized X, LinkedIn, and YouTube posts.",
+      publishedURL: "https://www.youtube.com/watch?v=demo_yt_1",
+      remotePostID: "demo_yt_1",
+      publishedAt: now.addingTimeInterval(-7 * 86400),
+      analyticsState: .active
+    )
+    ytPost.lastRefreshSucceededAt = now.addingTimeInterval(-1800)
+    context.insert(ytPost)
+    for (hrs, views) in [(1.0, 410), (6.0, 1480), (24.0, 4920), (72.0, 8950), (144.0, 12400)] {
+      ytPost.snapshots.append(
+        MetricSnapshot(
+          postID: ytPost.id,
+          capturedAt: ytPost.publishedAt.addingTimeInterval(hrs * 3600),
+          hoursSincePublish: hrs,
+          periodKind: .cumulative,
+          metrics: [.views: views, .likes: views / 14, .comments: views / 110, .watchTimeSeconds: views * 46]
+        )
+      )
+    }
+
+    try? context.save()
+  }
+}

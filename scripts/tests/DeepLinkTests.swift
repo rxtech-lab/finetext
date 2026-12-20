@@ -5,6 +5,13 @@ import Foundation
     let routes: [(String, DeepLink)] = [
       ("finetext://rewrite", .rewrite),
       ("finetext://rewrite/", .rewrite),
+      ("finetext://drafts", .studio("drafts")),
+      ("finetext://flows", .studio("flows")),
+      ("finetext://media", .studio("mediaLibrary")),
+      ("finetext://composer", .studio("composer")),
+      ("finetext://published", .studio("published")),
+      ("finetext://insights", .studio("insights")),
+      ("finetext://accounts", .studio("accounts")),
       ("finetext://settings", .settings(.general)),
       ("finetext://settings/local/hugging-face", .huggingFace),
     ] + SettingsTab.allCases.map { ("finetext://settings/\($0.rawValue)", .settings($0)) }

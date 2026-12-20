@@ -1,0 +1,511 @@
+import CryptoKit
+import Foundation
+import SwiftData
+
+struct ConnectorCapabilities: Sendable {
+  let platform: PublishingPlatform
+  let supportedMediaKinds: Set<MediaAssetKind>
+  let requiresCompanionBackend: Bool
+  let requiresHostedMedia: Bool
+  let isMetered: Bool
+  let availabilityNote: String
+  let oauthAuthorizeURL: String
+  let officialDocsURL: String
+  let nativeMetrics: [MetricKey]
+}
+
+struct PublishOutcome: Sendable {
+  let state: PublicationState
+  let remotePostID: String?
+  let remotePostURL: String?
+  let errorMessage: String?
+}
+
+struct AnalyticsFetchOutcome: Sendable {
+  let metrics: [MetricKey: Int?]
+  let periodKind: MetricPeriodKind
+  let remoteStatus: RemotePostStatus
+  let analyticsState: PostAnalyticsState
+  let isProcessing: Bool
+  let errorMessage: String?
+}
+
+enum PublishingError: LocalizedError, Sendable {
+  case temporaryStorageBlocksPublishing
+  case missingAccount
+  case validationBlocked([CompositionValidationIssue])
+  case permissionRequired(String)
+  case ambiguousAttemptRequiresVerification
+  case retryBlockedUntilReauthorized
+
+  var errorDescription: String? {
+    switch self {
+    case .temporaryStorageBlocksPublishing:
+      return "Direct publishing is paused during a temporary session because FineText cannot reliably persist publication receipts."
+    case .missingAccount:
+      return "Select a connected account before publishing."
+    case .validationBlocked(let issues):
+      return issues.map(\.message).joined(separator: " ")
+    case .permissionRequired(let message):
+      return message
+    case .ambiguousAttemptRequiresVerification:
+      return "Previous submission acceptance is uncertain. Check remote status or verify manually before submitting again to prevent duplicates."
+    case .retryBlockedUntilReauthorized:
+      return "Reconnect the expired account and confirm the previous attempt failed before retrying."
+    }
+  }
+}
+
+/// Official publishing and analytics connector contract implemented independently per platform.
+protocol PublishingConnector: Sendable {
+  var platform: PublishingPlatform { get }
+  var capabilities: ConnectorCapabilities { get }
+
+  func validate(
+    composition: PlatformCompositionSnapshot,
+    mediaAssets: [MediaAssetSnapshot],
+    account: PublishingAccountSnapshot?
+  ) -> [CompositionValidationIssue]
+
+  func publish(
+    composition: PlatformCompositionSnapshot,
+    mediaAssets: [MediaAssetSnapshot],
+    account: PublishingAccountSnapshot,
+    idempotencyKey: String
+  ) async throws -> PublishOutcome
+
+  func checkStatus(
+    attemptID: UUID,
+    idempotencyKey: String,
+    remotePostID: String?,
+    account: PublishingAccountSnapshot
+  ) async throws -> PublishOutcome
+
+  func fetchAnalytics(
+    remotePostID: String,
+    hoursSincePublish: Double,
+    account: PublishingAccountSnapshot
+  ) async throws -> AnalyticsFetchOutcome
+}
+
+/// Sendable snapshots so connectors stay strictly Swift 6 concurrency safe off the main actor.
+struct PlatformCompositionSnapshot: Sendable {
+  let id: UUID
+  let platform: PublishingPlatform
+  let title: String
+  let caption: String
+  let descriptionText: String
+  let hashtags: [String]
+  let visibility: PostVisibility
+  let contentHash: String
+  let unresolvedClaimCount: Int
+
+  @MainActor init(_ model: PlatformComposition) {
+    self.id = model.id
+    self.platform = model.platform
+    self.title = model.title
+    self.caption = model.caption
+    self.descriptionText = model.descriptionText
+    self.hashtags = model.hashtags
+    self.visibility = model.visibility
+    self.contentHash = model.contentHash
+    self.unresolvedClaimCount = model.unresolvedClaimCount
+  }
+}
+
+struct MediaAssetSnapshot: Sendable {
+  let id: UUID
+  let kind: MediaAssetKind
+  let title: String
+  let relativeFilePath: String
+  let durationSeconds: Double?
+
+  @MainActor init(_ model: MediaAsset) {
+    self.id = model.id
+    self.kind = model.kind
+    self.title = model.title
+    self.relativeFilePath = model.relativeFilePath
+    self.durationSeconds = model.durationSeconds
+  }
+}
+
+struct PublishingAccountSnapshot: Sendable {
+  let id: UUID
+  let platform: PublishingPlatform
+  let handle: String
+  let displayName: String
+  let accountKind: String
+  let publishingPermission: AccountPublishingPermission
+  let analyticsPermission: AccountAnalyticsPermission
+  let isSimulated: Bool
+  let accessTokenKey: String
+
+  @MainActor init(_ model: PublishingAccount) {
+    self.id = model.id
+    self.platform = model.platform
+    self.handle = model.handle
+    self.displayName = model.displayName
+    self.accountKind = model.accountKind
+    self.publishingPermission = model.publishingPermission
+    self.analyticsPermission = model.analyticsPermission
+    self.isSimulated = model.isSimulated
+    self.accessTokenKey = model.keychainAccessTokenKey
+  }
+}
+
+/// Generates PKCE verifier/challenge pairs and persists OAuth credentials in macOS Keychain.
+enum OAuthPKCEHelper {
+  struct PKCEPair: Sendable {
+    let verifier: String
+    let challenge: String
+    let state: String
+  }
+
+  static func generatePKCE() -> PKCEPair {
+    let bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
+    let verifier = Data(bytes).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+    let digest = SHA256.hash(data: Data(verifier.utf8))
+    let challenge = Data(digest).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+    return PKCEPair(verifier: verifier, challenge: challenge, state: UUID().uuidString)
+  }
+
+  static func storeTokens(for account: PublishingAccount, accessToken: String, refreshToken: String? = nil) {
+    Keychain.set(accessToken, account: account.keychainAccessTokenKey)
+    if let refreshToken {
+      Keychain.set(refreshToken, account: account.keychainRefreshTokenKey)
+    }
+  }
+
+  static func clearTokens(for account: PublishingAccount) {
+    Keychain.delete(account: account.keychainAccessTokenKey)
+    Keychain.delete(account: account.keychainRefreshTokenKey)
+  }
+}
+
+/// Registry holding all seven independent platform connectors.
+struct PublishingConnectorRegistry: Sendable {
+  let connectors: [PublishingPlatform: any PublishingConnector]
+
+  static let live = PublishingConnectorRegistry(connectors: [
+    .x: XPublishingConnector(),
+    .threads: ThreadsPublishingConnector(),
+    .instagram: InstagramPublishingConnector(),
+    .facebook: FacebookPublishingConnector(),
+    .linkedin: LinkedInPublishingConnector(),
+    .youtube: YouTubePublishingConnector(),
+    .tiktok: TikTokPublishingConnector(),
+  ])
+
+  func connector(for platform: PublishingPlatform) -> any PublishingConnector {
+    connectors[platform] ?? XPublishingConnector()
+  }
+}
+
+/// Coordinates durable pre-submission persistence, batch publishing, retry safety, status checks, and export fallback.
+@MainActor final class PublishingService {
+  private let context: ModelContext
+  let registry: PublishingConnectorRegistry
+  private let mediaDirectory: URL
+
+  init(
+    context: ModelContext,
+    registry: PublishingConnectorRegistry = .live,
+    mediaDirectory: URL = ManagedMediaStore.defaultDirectory
+  ) {
+    self.context = context
+    self.registry = registry
+    self.mediaDirectory = mediaDirectory
+  }
+
+  func validate(
+    composition: PlatformComposition,
+    mediaAssets: [MediaAsset],
+    account: PublishingAccount?
+  ) -> [CompositionValidationIssue] {
+    let connector = registry.connector(for: composition.platform)
+    return connector.validate(
+      composition: PlatformCompositionSnapshot(composition),
+      mediaAssets: mediaAssets.map(MediaAssetSnapshot.init),
+      account: account.map(PublishingAccountSnapshot.init)
+    )
+  }
+
+  /// Publishes a single composition with durable pre-submission persistence and duplicate-submission protection.
+  func publish(
+    composition: PlatformComposition,
+    mediaAssets: [MediaAsset],
+    account: PublishingAccount,
+    workflowName: String,
+    workflowVersionNumber: Int,
+    storageHealth: StorageHealth,
+    confirmedManualResubmissionAfterAmbiguity: Bool = false
+  ) async throws -> (attempt: PublicationAttempt, post: PublishedPost?) {
+    guard storageHealth.isPersistent else {
+      throw PublishingError.temporaryStorageBlocksPublishing
+    }
+
+    let issues = validate(composition: composition, mediaAssets: mediaAssets, account: account)
+    let blockers = issues.filter { $0.severity == .blocker }
+    guard blockers.isEmpty else {
+      throw PublishingError.validationBlocked(blockers)
+    }
+
+    // Check existing attempts for this composition to enforce duplicate prevention & re-auth guard.
+    let existingAttempts = fetchAttempts(for: composition.id)
+    if let latest = existingAttempts.first {
+      if latest.state == .needsVerification && !confirmedManualResubmissionAfterAmbiguity {
+        throw PublishingError.ambiguousAttemptRequiresVerification
+      }
+      if latest.state == .authorizationExpired {
+        guard account.publishingPermission.canDirectPublish else {
+          throw PublishingError.retryBlockedUntilReauthorized
+        }
+        // Only allow retry once previous attempt is explicitly confirmed unsuccessful.
+        throw PublishingError.retryBlockedUntilReauthorized
+      }
+      if latest.state == .published && latest.approvedContentHash == composition.contentHash {
+        let existingPost = fetchPosts().first { $0.attemptID == latest.id }
+        return (latest, existingPost)
+      }
+    }
+
+    let contentHash = composition.contentHash
+    composition.approvedContentHash = contentHash
+
+    // 1. Persist attempt BEFORE calling any remote API.
+    let attempt = PublicationAttempt(
+      compositionID: composition.id,
+      draftID: composition.draftID,
+      platform: composition.platform,
+      accountID: account.id,
+      approvedContentHash: contentHash,
+      selectedMediaIDs: composition.mediaAssetIDs
+    )
+    attempt.state = .uploading
+    attempt.uploadProgress = 0.25
+    context.insert(attempt)
+    try? context.save()
+
+    let connector = registry.connector(for: composition.platform)
+    let compSnap = PlatformCompositionSnapshot(composition)
+    let mediaSnaps = mediaAssets.map(MediaAssetSnapshot.init)
+    let accountSnap = PublishingAccountSnapshot(account)
+
+    do {
+      let outcome = try await connector.publish(
+        composition: compSnap,
+        mediaAssets: mediaSnaps,
+        account: accountSnap,
+        idempotencyKey: attempt.idempotencyKey
+      )
+      return finalize(
+        attempt: attempt,
+        outcome: outcome,
+        composition: composition,
+        mediaAssets: mediaAssets,
+        account: account,
+        workflowName: workflowName,
+        workflowVersionNumber: workflowVersionNumber
+      )
+    } catch {
+      // Unexpected network drop -> uncertain acceptance; NEVER auto-retry.
+      attempt.state = .needsVerification
+      attempt.errorMessage = "Connection interrupted before confirmation: \(error.localizedDescription). Check remote status before resubmitting."
+      try? context.save()
+      return (attempt, nil)
+    }
+  }
+
+  /// Checks remote status of a `.processing`, `.needsVerification`, or `.authorizationExpired` attempt.
+  func verifyAttempt(
+    _ attempt: PublicationAttempt,
+    composition: PlatformComposition,
+    mediaAssets: [MediaAsset],
+    account: PublishingAccount,
+    workflowName: String,
+    workflowVersionNumber: Int
+  ) async throws -> PublishedPost? {
+    let connector = registry.connector(for: attempt.platform)
+    let outcome = try await connector.checkStatus(
+      attemptID: attempt.id,
+      idempotencyKey: attempt.idempotencyKey,
+      remotePostID: attempt.remotePostID,
+      account: PublishingAccountSnapshot(account)
+    )
+    let (_, post) = finalize(
+      attempt: attempt,
+      outcome: outcome,
+      composition: composition,
+      mediaAssets: mediaAssets,
+      account: account,
+      workflowName: workflowName,
+      workflowVersionNumber: workflowVersionNumber
+    )
+    return post
+  }
+
+  /// Retries ONLY a confirmed `.rejected` attempt.
+  func retryRejectedAttempt(
+    _ attempt: PublicationAttempt,
+    composition: PlatformComposition,
+    mediaAssets: [MediaAsset],
+    account: PublishingAccount,
+    workflowName: String,
+    workflowVersionNumber: Int,
+    storageHealth: StorageHealth
+  ) async throws -> (attempt: PublicationAttempt, post: PublishedPost?) {
+    guard attempt.state == .rejected else {
+      if attempt.state == .authorizationExpired {
+        throw PublishingError.retryBlockedUntilReauthorized
+      }
+      throw PublishingError.ambiguousAttemptRequiresVerification
+    }
+    return try await publish(
+      composition: composition,
+      mediaAssets: mediaAssets,
+      account: account,
+      workflowName: workflowName,
+      workflowVersionNumber: workflowVersionNumber,
+      storageHealth: storageHealth
+    )
+  }
+
+  /// Exports text + attached media files for manual publication WITHOUT marking the post as published.
+  func exportForManualPublication(
+    composition: PlatformComposition,
+    mediaAssets: [MediaAsset],
+    destinationFolder: URL
+  ) throws -> URL {
+    let exportDir = destinationFolder.appending(
+      path: "FineText-\(composition.platform.displayName)-\(Date.now.formatted(.iso8601.year().month().day()))",
+      directoryHint: .isDirectory
+    )
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+    let textContent = """
+    Platform: \(composition.platform.displayName)
+    Visibility: \(composition.visibility.displayName)
+    \(composition.title.isEmpty ? "" : "Title: \(composition.title)\n")
+    Caption:
+    \(composition.caption)
+    \(composition.descriptionText.isEmpty ? "" : "\nDescription:\n\(composition.descriptionText)\n")
+    \(composition.hashtags.isEmpty ? "" : "\nHashtags: \(composition.hashtags.joined(separator: " "))")
+    """
+    try textContent.write(to: exportDir.appending(path: "post.txt"), atomically: true, encoding: .utf8)
+
+    for asset in mediaAssets {
+      let source = asset.localURL(in: mediaDirectory)
+      if FileManager.default.fileExists(atPath: source.path) {
+        let dest = exportDir.appending(path: source.lastPathComponent)
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.copyItem(at: source, to: dest)
+      }
+    }
+    return exportDir
+  }
+
+  /// Attaches a manually published live URL so the user can track analytics if authorized.
+  @discardableResult
+  func attachLivePostURL(
+    url: String,
+    remotePostID: String,
+    for composition: PlatformComposition,
+    account: PublishingAccount?,
+    workflowName: String,
+    workflowVersionNumber: Int
+  ) -> PublishedPost {
+    let post = PublishedPost(
+      draftID: composition.draftID,
+      runID: composition.runID,
+      compositionID: composition.id,
+      platform: composition.platform,
+      accountID: account?.id,
+      accountHandle: account?.handle ?? "@manual",
+      workflowName: workflowName,
+      workflowVersionNumber: workflowVersionNumber,
+      translationTiming: TranslationTiming(rawValue: composition.translationTimingRaw) ?? .none,
+      languageCode: composition.languageCode,
+      mediaKindRaw: composition.mediaAssetIDs.isEmpty ? "text" : "media",
+      title: composition.title.isEmpty ? String(composition.caption.prefix(48)) : composition.title,
+      caption: composition.caption,
+      approvedContentHash: composition.contentHash,
+      publishedURL: url,
+      remotePostID: remotePostID,
+      publishedAt: .now,
+      analyticsState: account?.analyticsPermission.canCollectAnalytics == true ? .active : .unavailable
+    )
+    context.insert(post)
+    try? context.save()
+    return post
+  }
+
+  private func finalize(
+    attempt: PublicationAttempt,
+    outcome: PublishOutcome,
+    composition: PlatformComposition,
+    mediaAssets: [MediaAsset],
+    account: PublishingAccount,
+    workflowName: String,
+    workflowVersionNumber: Int
+  ) -> (PublicationAttempt, PublishedPost?) {
+    attempt.state = outcome.state
+    attempt.remotePostID = outcome.remotePostID ?? attempt.remotePostID
+    attempt.remotePostURL = outcome.remotePostURL ?? attempt.remotePostURL
+    attempt.errorMessage = outcome.errorMessage
+    attempt.uploadProgress = outcome.state == .published ? 1.0 : attempt.uploadProgress
+
+    if outcome.state == .authorizationExpired {
+      account.publishingPermission = .expired
+    }
+
+    var createdPost: PublishedPost?
+    if outcome.state == .published, let remoteID = attempt.remotePostID {
+      // Lock approved composition revision
+      composition.isLockedAfterPublish = true
+      composition.approvedContentHash = attempt.approvedContentHash
+
+      let mediaKind = mediaAssets.first?.kind.rawValue ?? "text"
+      let post = PublishedPost(
+        draftID: composition.draftID,
+        runID: composition.runID,
+        compositionID: composition.id,
+        attemptID: attempt.id,
+        platform: composition.platform,
+        accountID: account.id,
+        accountHandle: account.handle,
+        workflowName: workflowName,
+        workflowVersionNumber: workflowVersionNumber,
+        translationTiming: TranslationTiming(rawValue: composition.translationTimingRaw) ?? .none,
+        languageCode: composition.languageCode,
+        mediaKindRaw: mediaKind,
+        title: composition.title.isEmpty ? String(composition.caption.prefix(52)) : composition.title,
+        caption: composition.caption,
+        approvedContentHash: attempt.approvedContentHash,
+        publishedURL: attempt.remotePostURL ?? "",
+        remotePostID: remoteID,
+        publishedAt: .now,
+        analyticsState: account.analyticsPermission.canCollectAnalytics ? .active : .unavailable
+      )
+      context.insert(post)
+      createdPost = post
+    }
+
+    try? context.save()
+    return (attempt, createdPost)
+  }
+
+  func fetchAttempts(for compositionID: UUID) -> [PublicationAttempt] {
+    let all = (try? context.fetch(FetchDescriptor<PublicationAttempt>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
+    return all.filter { $0.compositionID == compositionID }
+  }
+
+  private func fetchPosts() -> [PublishedPost] {
+    (try? context.fetch(FetchDescriptor<PublishedPost>())) ?? []
+  }
+}

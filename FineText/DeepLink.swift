@@ -9,6 +9,7 @@ enum DeepLink: Equatable {
   case rewrite
   case settings(SettingsTab)
   case huggingFace
+  case studio(String)
 
   init?(url: URL) {
     guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -17,6 +18,13 @@ enum DeepLink: Equatable {
           parts.query == nil, parts.fragment == nil else { return nil }
     switch (parts.host?.lowercased(), parts.path) {
     case ("rewrite", ""), ("rewrite", "/"): self = .rewrite
+    case ("drafts", ""), ("drafts", "/"): self = .studio("drafts")
+    case ("flows", ""), ("flows", "/"): self = .studio("flows")
+    case ("media", ""), ("media", "/"): self = .studio("mediaLibrary")
+    case ("composer", ""), ("composer", "/"): self = .studio("composer")
+    case ("published", ""), ("published", "/"): self = .studio("published")
+    case ("insights", ""), ("insights", "/"): self = .studio("insights")
+    case ("accounts", ""), ("accounts", "/"): self = .studio("accounts")
     case ("settings", ""), ("settings", "/"): self = .settings(.general)
     case ("settings", "/local/hugging-face"): self = .huggingFace
     case ("settings", let path):

@@ -45,6 +45,7 @@ struct HomeView: View {
   @Environment(Workspace.self) private var workspace
   @Environment(AppUpdater.self) private var updater
   @Environment(\.openSettings) private var openSettings
+  @Environment(\.openWindow) private var openWindow
   @State private var confirmClear = false
   @State private var showCosts = false
 
@@ -55,6 +56,10 @@ struct HomeView: View {
         Label("FineText", systemImage: "wand.and.sparkles")
           .font(.headline)
         Spacer()
+        IconButton("macwindow", help: "Open FineText Workspace") {
+          openWindow(id: "main")
+          NSApp.activate()
+        }
         Button { showCosts = true } label: {
           if workspace.providers.flowcy.isSignedIn {
             FlowcyUsageLabel()

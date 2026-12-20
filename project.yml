@@ -6,8 +6,10 @@ options:
     macOS: '26.0'
 packages:
   ONNXRuntime:
-    url: https://github.com/microsoft/onnxruntime-swift-package-manager
-    exactVersion: 1.24.2
+    # Microsoft's SwiftPM repo is unavailable. This 1.24.2 mirror changes only
+    # the two archive URLs and preserves Microsoft's SHA-256 checksums.
+    url: https://github.com/tryAGI/onnxruntime-swift-package-manager
+    revision: 50aa7115831d0beff2053b52e6fb1da36e9bbccb
   RxAgentSDK:
     url: https://github.com/rxtech-lab/RxAgentSDK
     revision: 5f2eba0a2f55d1a4181f4a82a6046f3a8445310a
@@ -96,7 +98,7 @@ targets:
     info:
       path: Generated/Info.plist
       properties:
-        LSUIElement: true
+        LSUIElement: false
         SUFeedURL: https://update.finetext.rxlab.app/appcast.xml
         PresetsURL: $(PRESETS_URL)
         FlowcyBaseURL: $(FLOWCY_BASE_URL)

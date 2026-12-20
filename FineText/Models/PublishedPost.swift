@@ -1,0 +1,159 @@
+import Foundation
+import SwiftData
+
+enum TranslationTiming: String, CaseIterable, Codable, Sendable {
+  case translateFirst
+  case rewriteFirst
+  case mixed
+  case none
+
+  var displayName: String {
+    switch self {
+    case .translateFirst: "Translated first"
+    case .rewriteFirst: "Rewritten first"
+    case .mixed: "Mixed order"
+    case .none: "Original language"
+    }
+  }
+}
+
+enum RemotePostStatus: String, CaseIterable, Codable, Sendable {
+  case live
+  case processing
+  case deletedRemotely
+  case unknown
+
+  var displayName: String {
+    switch self {
+    case .live: "Live"
+    case .processing: "Processing"
+    case .deletedRemotely: "Deleted remotely"
+    case .unknown: "Unknown"
+    }
+  }
+}
+
+enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
+  case active
+  case unavailable
+  case processing
+  case reconnectRequired
+  case revoked
+
+  var displayName: String {
+    switch self {
+    case .active: "Active"
+    case .unavailable: "Unavailable"
+    case .processing: "Processing"
+    case .reconnectRequired: "Reconnect"
+    case .revoked: "Revoked"
+    }
+  }
+}
+
+/// Receipt and local analytics container for a successfully published post (or a manually attached live URL).
+@Model final class PublishedPost {
+  var id = UUID()
+  var draftID: UUID?
+  var runID: UUID?
+  var compositionID: UUID?
+  var attemptID: UUID?
+  var platformRaw = PublishingPlatform.x.rawValue
+  var accountID: UUID?
+  var accountHandle = ""
+  var workflowName = ""
+  var workflowVersionNumber = 1
+  var translationTimingRaw = TranslationTiming.none.rawValue
+  var languageCode = "en"
+  var mediaKindRaw = "text"
+  var title = ""
+  var caption = ""
+  var approvedContentHash = ""
+  var publishedURL = ""
+  var remotePostID = ""
+  var publishedAt = Date.now
+  var remoteStatusRaw = RemotePostStatus.live.rawValue
+  var analyticsStateRaw = PostAnalyticsState.active.rawValue
+  var lastRefreshAttemptedAt: Date?
+  var lastRefreshSucceededAt: Date?
+  var nextRefreshAt: Date?
+  @Relationship(deleteRule: .cascade, inverse: \MetricSnapshot.post) var snapshots: [MetricSnapshot] = []
+
+  init(
+    draftID: UUID? = nil,
+    runID: UUID? = nil,
+    compositionID: UUID? = nil,
+    attemptID: UUID? = nil,
+    platform: PublishingPlatform,
+    accountID: UUID? = nil,
+    accountHandle: String,
+    workflowName: String = "",
+    workflowVersionNumber: Int = 1,
+    translationTiming: TranslationTiming = .none,
+    languageCode: String = "en",
+    mediaKindRaw: String = "text",
+    title: String,
+    caption: String,
+    approvedContentHash: String = "",
+    publishedURL: String,
+    remotePostID: String,
+    publishedAt: Date = .now,
+    analyticsState: PostAnalyticsState = .active
+  ) {
+    self.draftID = draftID
+    self.runID = runID
+    self.compositionID = compositionID
+    self.attemptID = attemptID
+    self.platformRaw = platform.rawValue
+    self.accountID = accountID
+    self.accountHandle = accountHandle
+    self.workflowName = workflowName
+    self.workflowVersionNumber = workflowVersionNumber
+    self.translationTimingRaw = translationTiming.rawValue
+    self.languageCode = languageCode
+    self.mediaKindRaw = mediaKindRaw
+    self.title = title
+    self.caption = caption
+    self.approvedContentHash = approvedContentHash
+    self.publishedURL = publishedURL
+    self.remotePostID = remotePostID
+    self.publishedAt = publishedAt
+    self.analyticsStateRaw = analyticsState.rawValue
+  }
+
+  var platform: PublishingPlatform {
+    PublishingPlatform(rawValue: platformRaw) ?? .x
+  }
+
+  var translationTiming: TranslationTiming {
+    TranslationTiming(rawValue: translationTimingRaw) ?? .none
+  }
+
+  var remoteStatus: RemotePostStatus {
+    get { RemotePostStatus(rawValue: remoteStatusRaw) ?? .live }
+    set { remoteStatusRaw = newValue.rawValue }
+  }
+
+  var analyticsState: PostAnalyticsState {
+    get { PostAnalyticsState(rawValue: analyticsStateRaw) ?? .unavailable }
+    set { analyticsStateRaw = newValue.rawValue }
+  }
+
+  var sortedSnapshots: [MetricSnapshot] {
+    snapshots.sorted { $0.capturedAt < $1.capturedAt }
+  }
+
+  var latestSnapshot: MetricSnapshot? {
+    sortedSnapshots.last(where: { !$0.isGap })
+  }
+
+  /// Opening sentence word count for hook-length analysis.
+  var openingSentenceWordCount: Int {
+    let firstSentence = caption
+      .components(separatedBy: CharacterSet(charactersIn: ".!?\n。！？"))
+      .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? caption
+    return firstSentence
+      .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+      .count
+  }
+}

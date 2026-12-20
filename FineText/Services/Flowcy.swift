@@ -88,6 +88,9 @@ import RxAuthSwift
       models = cached
     }
     guard isConfigured else { return }
+    #if DEBUG
+    if ProcessInfo.processInfo.arguments.contains("-FineTextCaptureDir") { return }
+    #endif
     Task {
       await manager.checkExistingAuth()
       if isSignedIn {

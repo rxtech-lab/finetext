@@ -81,6 +81,9 @@ enum Keychain {
     if let data = defaults.data(forKey: DefaultsKey.modelCache), let cache = try? JSONDecoder().decode([UUID: [RemoteModel]].self, from: data) {
       models = cache
     }
+    #if DEBUG
+    if ProcessInfo.processInfo.arguments.contains("-FineTextCaptureDir") { return }
+    #endif
     Task { await refreshAll() }
     Task { await detectCodex() }
     Task { await detectClaudeCode() }
