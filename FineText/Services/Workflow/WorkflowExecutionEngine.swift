@@ -80,6 +80,7 @@ struct GeneratedMediaPayload: Sendable {
   let filmStudioAssetID: String?
   var width: Int?
   var height: Int?
+  var captions: String?
 }
 
 /// Strategy interface for executing individual workflow steps (live providers or test doubles).
@@ -90,8 +91,16 @@ protocol WorkflowStepExecutor: Sendable {
 
 enum WorkflowExecutionScope: Equatable {
   case resume
+  case incomplete
   case failedOnly
   case step(UUID)
+
+  var isTargetedRetry: Bool {
+    switch self {
+    case .resume, .incomplete: false
+    case .failedOnly, .step: true
+    }
+  }
 }
 
 enum WorkflowEngineError: LocalizedError, Sendable {
@@ -187,16 +196,19 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     return result
   }
 
-  /// Creates a new `WorkflowRun` with a frozen snapshot of steps & edges, or returns an existing resumable run.
+  /// Creates a fresh run. Continuing an edited flow is an explicit, separate action.
   func createRun(
     for draft: ContentDraft,
     workflow: Workflow?,
     baseSteps: [WorkflowStepDefinition]
   ) throws -> WorkflowRun {
+    // The editor can run a different flow without changing this draft's saved platform selection.
+    let switchingFlow = workflow != nil && draft.selectedWorkflowID != workflow?.id
+    let enabled = switchingFlow ? (workflow?.targetPlatforms ?? []) : draft.enabledPlatforms
     let mergedSteps = Self.effectiveSteps(
       from: baseSteps,
-      enabledPlatforms: draft.enabledPlatforms,
-      temporaryBranches: draft.temporaryBranches
+      enabledPlatforms: enabled,
+      temporaryBranches: switchingFlow ? [] : draft.temporaryBranches
     )
     let edges = WorkflowGraphBuilder.deriveEdges(from: mergedSteps)
     _ = try WorkflowGraphValidator.topologicalOrder(steps: mergedSteps, edges: edges)
@@ -208,7 +220,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
       workflowVersionNumber: workflow?.currentVersionNumber ?? 1,
       steps: mergedSteps,
       edges: edges,
-      enabledPlatforms: draft.enabledPlatforms
+      enabledPlatforms: enabled
     )
     context.insert(run)
 
@@ -225,6 +237,100 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     }
     try? context.save()
     return run
+  }
+
+  struct FlowExtension {
+    let steps: [WorkflowStepDefinition]
+    let edges: [WorkflowEdge]
+    let enabled: [PublishingPlatform]
+    let added: Set<UUID>
+    let outdated: Set<UUID>
+  }
+
+  /// Preview additions without modifying the run when the editor saves or discards changes.
+  static func flowExtension(
+    for run: WorkflowRun, draft: ContentDraft, workflow: Workflow, steps: [WorkflowStepDefinition]
+  ) -> FlowExtension? {
+    guard run.draftID == draft.id, run.workflowID == workflow.id, run.status != .running,
+          let previous = workflow.versions.first(where: { $0.versionNumber == run.workflowVersionNumber })
+    else { return nil }
+    let old = run.frozenSteps
+    let oldIDs = Set(old.map(\.id))
+    let baseIDs = Set(previous.steps.map(\.id))
+    let newIDs = Set(steps.map(\.id))
+    guard baseIDs.isSubset(of: newIDs), !newIDs.isSubset(of: oldIDs) else { return nil }
+    if let source = old.first(where: { $0.kind == .originalText }),
+       let result = run.result(for: source.id), result.state == .completed,
+       result.outputText != draft.originalText { return nil }
+
+    // Temporary branches have generated IDs. Keep the original definitions and platform selection.
+    let temporary = old.filter { !baseIDs.contains($0.id) }
+    let platforms = Set(steps.compactMap(\.branchPlatform))
+    guard platforms.isDisjoint(with: temporary.compactMap(\.branchPlatform)) else { return nil }
+    let merged = steps + temporary
+    var enabled = run.enabledPlatforms
+    if !enabled.isEmpty {
+      let existing = Set(previous.targetPlatforms).union(enabled)
+      enabled += PublishingPlatform.allCases.filter { platforms.contains($0) && !existing.contains($0) }
+    }
+    let added = Set(steps.filter { step in
+      !oldIDs.contains(step.id) && (enabled.isEmpty || step.branchPlatform.map(enabled.contains) ?? true)
+    }.map(\.id))
+    guard !added.isEmpty else { return nil }
+
+    let edges = WorkflowGraphBuilder.deriveEdges(from: merged)
+    let oldParents = Dictionary(grouping: run.frozenEdges, by: \.toStepID)
+    let parents = Dictionary(grouping: edges, by: \.toStepID)
+    let byID = Dictionary(uniqueKeysWithValues: old.map { ($0.id, $0) })
+    var outdated = Set<UUID>()
+    for step in steps {
+      guard let prior = byID[step.id] else { continue }
+      if prior.configurationFingerprint != step.configurationFingerprint || prior.requiresReview != step.requiresReview
+          || oldParents[step.id]?.map(\.fromStepID) != parents[step.id]?.map(\.fromStepID) {
+        outdated.insert(step.id)
+        outdated.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: step.id, edges: edges))
+      }
+    }
+    // Never detach a pending job, review, or delivery receipt from its original inputs.
+    for result in run.stepResults where outdated.contains(result.stepID) {
+      if result.stepKind == .sendEmail || [.needsReview, .needsVerification, .interrupted].contains(result.state) {
+        return nil
+      }
+    }
+    return FlowExtension(steps: merged, edges: edges, enabled: enabled, added: added, outdated: outdated)
+  }
+
+  /// Extend the same run so saved media, job checkpoints, reviews and charges retain their identities.
+  func extendRun(_ run: WorkflowRun, draft: ContentDraft, workflow: Workflow) throws {
+    guard let steps = workflow.currentVersion?.steps,
+          let plan = Self.flowExtension(for: run, draft: draft, workflow: workflow, steps: steps)
+    else { throw WorkflowEngineError.unavailableStep }
+    _ = try WorkflowGraphValidator.topologicalOrder(steps: plan.steps, edges: plan.edges)
+    let old = run.frozenSteps
+    let posts = try context.fetch(FetchDescriptor<PlatformComposition>()).filter { $0.runID == run.id }
+    try context.save()
+    try context.transaction {
+      // Adding the first alias gives the previously unnamed post its own rewrite ID.
+      for post in posts where post.rewriteStepID == nil {
+        if let rewrite = WorkflowGraphBuilder.destinations(for: post.platform, in: old).first?.rewrite,
+           WorkflowGraphBuilder.destinations(for: post.platform, in: plan.steps).contains(where: { $0.rewriteID == rewrite.id }) {
+          post.rewriteStepID = rewrite.id
+        }
+      }
+      run.frozenSteps = plan.steps
+      run.frozenEdges = plan.edges
+      run.enabledPlatformsRaw = plan.enabled.map(\.rawValue).joined(separator: ",")
+      run.workflowVersionNumber = workflow.currentVersionNumber
+      for result in run.stepResults where plan.outdated.contains(result.stepID) && result.state == .completed {
+        result.state = .outdated
+      }
+      for step in plan.steps where plan.added.contains(step.id) {
+        run.stepResults.append(StepResult(runID: run.id, step: step))
+      }
+      run.status = .paused
+      run.completedAt = nil
+      run.updatedAt = .now
+    }
   }
 
   /// Marks dependent downstream step results as `.outdated` when a specific step is edited or regenerated,
@@ -267,7 +373,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
 
     let targets: Set<UUID>
     switch scope {
-    case .resume:
+    case .resume, .incomplete:
       targets = activeIDs
     case .failedOnly:
       targets = Set(run.retryableFailures.map(\.stepID))
@@ -283,8 +389,11 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     isPaused = false
     try? context.save()
 
-    var blockedBranches = Set<PublishingPlatform>()
-    var sharedBlocked = false
+    var blocked = Set<UUID>()
+    var executed = Set<UUID>()
+    func blockDependents(of id: UUID) {
+      blocked.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: id, edges: activeEdges))
+    }
 
     for stepID in orderedIDs where targets.contains(stepID) {
       if Task.isCancelled { break }
@@ -299,13 +408,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         break
       }
 
-      // Skip downstream steps of a blocked branch while allowing independent branches to proceed!
-      if sharedBlocked {
-        continue
-      }
-      if let branch = step.branchPlatform, blockedBranches.contains(branch) {
-        continue
-      }
+      if blocked.contains(stepID) { continue }
 
       // Compute upstream inputs
       let parentIDs = activeEdges.filter { $0.toStepID == stepID }.map(\.fromStepID)
@@ -316,8 +419,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
 
       let resend = step.kind == .sendEmail && result.state == .completed
       let recoveringJob = result.externalJobID != nil && [.interrupted, .needsVerification].contains(result.state)
-      if (scope != .resume && !recoveringJob) || result.state == .outdated || result.state == .failed {
-        if scope != .resume {
+      if (scope.isTargetedRetry && !recoveringJob) || result.state == .outdated || result.state == .failed {
+        if scope.isTargetedRetry {
           markDownstreamOutdated(in: run, afterChangedStepID: stepID)
         }
         replacedMedia.formUnion(Set(result.outputMediaAssetIDs).subtracting(upstreamMediaIDs))
@@ -331,25 +434,26 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         continue
       }
       if result.state == .needsReview && result.inputVersionHash == inputHash {
-        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        blockDependents(of: stepID)
         continue
       }
       if result.state == .needsVerification && step.kind == .sendEmail {
-        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        blockDependents(of: stepID)
         continue
       }
       if result.state == .skipped {
         continue
       }
 
+      executed.insert(stepID)
       // Storage health enforcement: pause paid/external operations during temporary sessions.
-      let clips = step.kind == .compose || step.kind == .generateNarration || step.kind == .generateMusic
-        ? try filmClips(for: upstreamMediaIDs, runID: run.id) : []
+      let clips = step.kind == .compose || step.kind.isAudioStep || step.kind == .generateVideo
+        ? try filmClips(for: upstreamMediaIDs, run: run) : []
       let rendersVideo = step.kind == .compose && clips.contains { $0.kind == .video }
       if !storageHealth.isPersistent && (step.kind.isPaidOrExternal || rendersVideo) {
         result.state = .failed
         result.errorMessage = WorkflowEngineError.temporaryStorageBlocksExternalOperation.localizedDescription
-        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        blockDependents(of: stepID)
         try? context.save()
         continue
       }
@@ -363,7 +467,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         result.state = .needsReview
         result.progressLabel = "Review before sending email"
         result.errorMessage = nil
-        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        blockDependents(of: stepID)
         try? context.save()
         continue
       }
@@ -507,10 +611,10 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         if output.state == .interrupted || output.state == .needsVerification || output.state == .failed {
           result.state = output.state
           if step.kind == .sendEmail { result.externalFilmID = nil }
-          if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+          blockDependents(of: stepID)
         } else if output.state == .needsReview || (step.requiresReview && step.kind != .sendEmail) || step.kind == .review {
           result.state = .needsReview
-          if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+          blockDependents(of: stepID)
         } else {
           if step.kind == .sendEmail { result.externalFilmID = nil }
           result.state = .completed
@@ -551,7 +655,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
           result.errorMessage = fsError.localizedDescription
           onFilmStudioFailure(step, fsError)
         }
-        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        blockDependents(of: stepID)
         try? context.save()
       } catch {
         result.progressLabel = nil
@@ -567,7 +671,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         }
         result.state = step.usesVideoModel && result.externalJobID != nil ? .needsVerification : .failed
         result.errorMessage = error.localizedDescription
-        if let branch = step.branchPlatform { blockedBranches.insert(branch) } else { sharedBlocked = true }
+        blockDependents(of: stepID)
         try? context.save()
       }
     }
@@ -597,11 +701,11 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     run.updatedAt = .now
 
     // Materialize/update PlatformComposition records for ready branches (never auto-publishing).
-    let affectedSteps = activeSteps.filter { targets.contains($0.id) }
+    let affectedSteps = activeSteps.filter { scope == .incomplete ? executed.contains($0.id) : targets.contains($0.id) }
     let affectedPlatforms = affectedSteps.contains { $0.branchPlatform == nil }
       ? nil : Set(affectedSteps.compactMap(\.branchPlatform))
     let compositions = materializeCompositions(
-      for: run, originalText: originalText, affectedPlatforms: affectedPlatforms, replacedMedia: replacedMedia
+      for: run, originalText: originalText, affectedPlatforms: affectedPlatforms, executed: executed, replacedMedia: replacedMedia
     )
     try? context.save()
     return compositions
@@ -640,7 +744,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
 
   private func materializeCompositions(
     for run: WorkflowRun, originalText: String,
-    affectedPlatforms: Set<PublishingPlatform>?, replacedMedia: Set<UUID>
+    affectedPlatforms: Set<PublishingPlatform>?, executed: Set<UUID>, replacedMedia: Set<UUID>
   ) -> [PlatformComposition] {
     let platforms = run.enabledPlatforms.isEmpty
       ? Array(Set(run.frozenSteps.compactMap(\.branchPlatform)))
@@ -650,24 +754,44 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     let existingComps = ((try? context.fetch(FetchDescriptor<PlatformComposition>())) ?? [])
       .filter { $0.runID == run.id }
 
+    let steps = run.frozenSteps
+    let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
+    let sharedResults = shared.compactMap { run.result(for: $0.id) }
+    let destinations = platforms.filter { affectedPlatforms?.contains($0) ?? true }.flatMap { platform in
+      WorkflowGraphBuilder.destinations(for: platform, in: steps).map { (platform, $0) }
+    }
     var output: [PlatformComposition] = []
-    for platform in platforms where affectedPlatforms?.contains(platform) ?? true {
-      let unresolvedCount = run.warningCount(for: platform, references: refs)
-      let branchSteps = run.frozenSteps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+    for (platform, destination) in destinations {
+      let branchSteps = destination.steps
       let branchResults = branchSteps.compactMap { run.result(for: $0.id) }
-      let sharedResults = run.frozenSteps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }.compactMap { run.result(for: $0.id) }
+      let path = shared + branchSteps
+      let pathIDs = Set(path.map(\.id))
+      let unresolvedCount = refs.filter { pathIDs.contains($0.stepID) && $0.requiresAttention }.count
+      let existing = existingComps.first { $0.platform == platform && $0.rewriteStepID == destination.rewriteID }
+      // Never label upstream text as a requested language when its rewrite failed.
+      if branchSteps.contains(where: {
+        $0.kind == .rewrite && $0.targetLanguageCode != nil && run.result(for: $0.id)?.state != .completed
+      }) { continue }
+      if let rewriteID = destination.rewriteID {
+        guard branchResults.allSatisfy({ $0.state == .completed || $0.state == .skipped }),
+              run.result(for: rewriteID)?.state == .completed else { continue }
+        if let existing, executed.isDisjoint(with: pathIDs) {
+          output.append(existing)
+          continue
+        }
+      }
 
       // Leave the last composition intact until its replacement is ready.
       if (sharedResults + branchResults).contains(where: { $0.state == .outdated }) { continue }
       let rawLatestText = branchResults.last(where: { !$0.outputText.isEmpty })?.outputText
         ?? sharedResults.last(where: { !$0.outputText.isEmpty })?.outputText
         ?? originalText
-      let rewriteOverride = branchSteps.last(where: { $0.kind == .rewrite })?.outputFormat ?? .automatic
+      let rewrite = destination.rewrite
       let resolvedFormat = PlatformFormattingPolicy.preferredFormat(
         for: platform,
-        presetID: branchSteps.last(where: { $0.kind == .rewrite })?.presetID ?? platform.defaultPresetID,
-        instructions: branchSteps.last(where: { $0.kind == .rewrite })?.instructions,
-        override: rewriteOverride
+        presetID: rewrite?.presetID ?? platform.defaultPresetID,
+        instructions: rewrite?.instructions,
+        override: rewrite?.outputFormat ?? .automatic
       )
       let latestText = PlatformFormattingPolicy.normalizeOutput(rawLatestText, for: resolvedFormat)
       let results = sharedResults + branchResults
@@ -678,16 +802,20 @@ enum WorkflowEngineError: LocalizedError, Sendable {
          results.contains(where: { $0.stepKind == .compose && ![.completed, .skipped].contains($0.state) }) {
         continue
       }
-      let mediaIDs = final?.outputMediaAssetIDs ?? Array(allIDs)
+      let motionResult = results.last { $0.stepKind == .generateVideo && $0.state == .completed }
+      let isAgentMovie = run.frozenSteps.contains { $0.id == motionResult?.stepID && $0.usesMotionAgent }
+      let movie = isAgentMovie ? motionResult?.outputMediaAssetIDs.last : nil
+      let mediaIDs = final?.outputMediaAssetIDs ?? movie.map { [$0] } ?? Array(allIDs)
 
       let lang = branchSteps.last(where: { $0.targetLanguageCode != nil })?.targetLanguageCode
         ?? run.frozenSteps.last(where: { $0.branchPlatform == nil && $0.targetLanguageCode != nil })?.targetLanguageCode
         ?? "en"
-      let timing = WorkflowGraphValidator.translationTiming(for: platform, in: run.frozenSteps)
+      let timing = WorkflowGraphValidator.translationTiming(for: platform, in: path)
 
-      if let existing = existingComps.first(where: { $0.platform == platform }) {
+      if let existing {
         if !existing.isLockedAfterPublish {
           existing.caption = latestText
+          existing.lastPresetID = rewrite?.presetID
           if existing.mediaAssetIDs.isEmpty || (final != nil && Set(existing.mediaAssetIDs).isSubset(of: allIDs)) {
             existing.mediaAssetIDs = mediaIDs
           } else if !replacedMedia.isDisjoint(with: existing.mediaAssetIDs) {
@@ -710,8 +838,11 @@ enum WorkflowEngineError: LocalizedError, Sendable {
           languageCode: lang,
           translationTimingRaw: timing.rawValue
         )
-        // One output per branch. Preserve any Composer override on subsequent runs.
-        comp.accountID = branchSteps.last(where: { $0.preferredAccountID != nil })?.preferredAccountID
+        comp.rewriteStepID = destination.rewriteID
+        comp.destinationAlias = destination.alias
+        comp.publishURL = rewrite?.publishURL
+        comp.lastPresetID = rewrite?.presetID
+        comp.accountID = destination.preferredAccountID
         comp.mediaAssetIDs = mediaIDs
         comp.unresolvedClaimCount = unresolvedCount
         context.insert(comp)
@@ -721,16 +852,24 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     return output
   }
 
-  private func filmClips(for ids: [UUID], runID: UUID) throws -> [FilmStudioClip] {
+  private func filmClips(for ids: [UUID], run: WorkflowRun) throws -> [FilmStudioClip] {
+    let runID = run.id
     guard !ids.isEmpty else { return [] }
     let assets = try context.fetch(FetchDescriptor<MediaAsset>(predicate: #Predicate { $0.runID == runID }))
     let byID = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
     return ids.compactMap { id in
       guard let asset = byID[id], let film = asset.filmStudioDocumentID, let source = asset.filmStudioAssetID,
             (asset.kind == .video && (source.hasPrefix("remotion:") || source.hasPrefix("video:"))) || asset.kind == .narration || asset.kind == .music
+              || (asset.kind == .image && source.hasPrefix("image:"))
       else { return nil }
+      let origin = run.stepResults.first {
+        ($0.stepKind.isAudioStep || $0.stepKind == .generateVideo || $0.stepKind == .generateImage)
+          && $0.outputMediaAssetIDs.last == id
+      }
+      let definition = run.frozenSteps.first { $0.id == origin?.stepID }
       return FilmStudioClip(kind: asset.kind, filmID: film, sourceID: source, duration: asset.durationSeconds,
-                            width: asset.width, height: asset.height)
+                            width: asset.width, height: asset.height, script: origin?.outputText,
+                            settings: definition?.renderSettings, brief: definition?.instructions)
     }
   }
 
@@ -756,6 +895,14 @@ enum WorkflowEngineError: LocalizedError, Sendable {
       filmStudioDocumentID: payload.filmStudioDocumentID,
       filmStudioAssetID: payload.filmStudioAssetID
     )
+    if let captions = payload.captions {
+      do {
+        try captions.write(to: asset.captionURL(in: mediaDirectory), atomically: true, encoding: .utf8)
+      } catch {
+        try? FileManager.default.removeItem(at: asset.localURL(in: mediaDirectory))
+        throw error
+      }
+    }
     context.insert(asset)
     return asset
   }
@@ -776,6 +923,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
 final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
   let filmStudio: FilmStudioClient
   let evidence: EvidenceClient
+  let rewritePresets: @MainActor @Sendable (WorkflowStepDefinition) -> RewritePresets
   let textGenerator: @Sendable (_ prompt: String, _ modelRef: ModelRef?) async throws -> (text: String, modelID: String?, costUSD: Double?)
   let imageGenerator: @Sendable (_ prompt: String, _ aspectRatio: String, _ modelRef: ModelRef?) async throws -> Data?
   let emailSender: (@Sendable (_ input: StepExecutionInput) async throws -> StepExecutionOutput)?
@@ -783,12 +931,16 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
   init(
     filmStudio: FilmStudioClient = FilmStudioClient(),
     evidence: EvidenceClient = .live(key: { "" }),
+    rewritePresets: @escaping @MainActor @Sendable (WorkflowStepDefinition) -> RewritePresets = {
+      RewritePresets(platform: $0.branchPlatform, presetID: $0.presetID, catalog: .bundled)
+    },
     textGenerator: @escaping @Sendable (_ prompt: String, _ modelRef: ModelRef?) async throws -> (text: String, modelID: String?, costUSD: Double?),
     imageGenerator: @escaping @Sendable (_ prompt: String, _ aspectRatio: String, _ modelRef: ModelRef?) async throws -> Data?,
     emailSender: (@Sendable (_ input: StepExecutionInput) async throws -> StepExecutionOutput)? = nil
   ) {
     self.filmStudio = filmStudio
     self.evidence = evidence
+    self.rewritePresets = rewritePresets
     self.textGenerator = textGenerator
     self.imageGenerator = imageGenerator
     self.emailSender = emailSender
@@ -834,36 +986,41 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       )
 
     case .rewrite, .generateNarrative:
-      let platformLabel = step.branchPlatform?.displayName ?? "general publishing"
-      let tone = Tone(rawValue: step.toneRaw ?? "") ?? .natural
-      let resolvedFormat: PlatformTextFormat = step.kind == .generateNarrative
-        ? .plainText
-        : PlatformFormattingPolicy.preferredFormat(
-            for: step.branchPlatform,
-            presetID: step.presetID,
-            instructions: step.instructions,
-            override: step.outputFormat
-          )
-      let formattingInstruction = PlatformFormattingPolicy.promptInstruction(for: resolvedFormat, platformName: platformLabel)
-      let prompt = """
-      \(step.kind == .generateNarrative ? "Write a short spoken narrative script" : "Rewrite the text") for \(platformLabel).
-      Tone: \(tone.rawValue) — \(tone.guidance).
-      \(formattingInstruction)
-      Instructions: \(step.instructions)
-      Preserve all factual claims accurately. Return only the finished text.
+      let resolvedFormat: PlatformTextFormat
+      let prompt: String
+      if step.kind == .rewrite {
+        let presets = await rewritePresets(step)
+        resolvedFormat = PlatformFormattingPolicy.preferredFormat(
+          for: step.branchPlatform, presetID: presets.selected?.id ?? step.presetID,
+          presetTemplate: presets.selected?.preset.template, instructions: step.instructions,
+          override: step.outputFormat
+        )
+        let tone = step.toneRaw.flatMap(Tone.init(rawValue:)) ?? presets.defaultTone
+        prompt = presets.prompt(for: input.upstreamText, platform: step.branchPlatform,
+                                tone: tone, format: resolvedFormat, instructions: step.instructions,
+                                targetLanguageCode: step.targetLanguageCode)
+      } else {
+        resolvedFormat = .plainText
+        let platformLabel = step.branchPlatform?.displayName ?? "general publishing"
+        let tone = step.toneRaw.flatMap(Tone.init(rawValue:)) ?? .natural
+        prompt = """
+        Write a short spoken narrative script for \(platformLabel).
+        Tone: \(tone.rawValue) — \(tone.guidance).
+        \(PlatformFormattingPolicy.promptInstruction(for: resolvedFormat, platformName: platformLabel))
+        Instructions: \(step.instructions)
+        Preserve all factual claims accurately. Return only the finished text.
 
-      \(input.upstreamText)
-      """
-      if var output = try await textOutput(prompt, model: step.modelRef) {
+        \(input.upstreamText)
+        """
+      }
+      if var output = try await textOutput(prompt, model: step.modelRef,
+                                           allowFallback: step.kind != .rewrite || step.targetLanguageCode == nil) {
         output.text = PlatformFormattingPolicy.normalizeOutput(output.text, for: resolvedFormat)
         return output
       }
-      let fallback = Self.offlineRewrite(
-        input.upstreamText,
-        platform: step.branchPlatform,
-        isNarrative: step.kind == .generateNarrative,
-        format: resolvedFormat
-      )
+      // Without a model, preserve the source instead of fabricating a caption or truncating long posts.
+      let source = PlatformFormattingPolicy.normalizeOutput(input.upstreamText, for: resolvedFormat).trimmed
+      let fallback = step.kind == .generateNarrative ? "Script (10s): \(source)" : source
       return StepExecutionOutput(state: .completed, text: fallback, modelID: "local-fallback")
 
     case .humanize:
@@ -879,7 +1036,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     case .generateImage:
       let data: Data?
       do {
-        data = try await imageGenerator("\(step.instructions)\n\n\(input.upstreamText)", step.aspectRatio ?? "16:9", step.modelRef)
+        data = step.filmStudioImage == true ? nil : try await imageGenerator("\(step.instructions)\n\n\(input.upstreamText)", step.aspectRatio ?? "16:9", step.modelRef)
       } catch {
         if Task.isCancelled || step.modelRef != nil || error is CancellationError { throw error }
         data = nil
@@ -905,7 +1062,8 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
           modelID: step.modelRef?.modelID
         )
       }
-      if step.modelRef != nil { throw APIError.empty }
+      if step.filmStudioImage == true && !filmStudio.isInstalled { throw FilmStudioError.notInstalled }
+      if step.modelRef != nil && step.filmStudioImage != true { throw APIError.empty }
       try Task.checkCancellation()
       if filmStudio.isInstalled {
         try Task.checkCancellation()
@@ -924,7 +1082,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
               source: .filmStudio,
               durationSeconds: nil,
               filmStudioDocumentID: resp.filmID,
-              filmStudioAssetID: resp.itemID
+              filmStudioAssetID: resp.sourceID ?? resp.itemID
             )]
           } ?? [],
           externalFilmID: resp.filmID,
@@ -938,36 +1096,69 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       if let modelID = step.videoModelID {
         return try await generateModelVideo(input, modelID: modelID)
       }
-      let composition = try FilmStudioComposition(step: step, text: input.upstreamText)
-      let resp = try await filmStudio.generateVideo(filmID: input.existingFilmID, composition: composition)
-      return mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
+      var composition = try FilmStudioComposition(step: step, text: input.upstreamText)
+      var direction: StepExecutionOutput?
+      if step.usesMotionAgent {
+        let visuals = input.filmClips.filter { $0.isCutaway && $0.filmID == input.existingFilmID }
+        let generated = try await direct(composition.motionPrompt(visuals: visuals, audio: soundtrack(input)), step: step)
+        try composition.applyPlan(generated.text, visuals: visuals)
+        direction = generated
+      }
+      let resp = try await filmStudio.generateVideo(filmID: input.existingFilmID, composition: composition,
+        audio: step.usesMotionAgent ? soundtrack(input) : [])
+      var output = mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
+      output.modelID = direction?.modelID ?? output.modelID
+      output.costUSD = direction?.costUSD
+      if step.renderSettings?.exportCaptions == true {
+        try addCaptions(to: &output, input: input, script: composition.script, duration: Double(composition.seconds))
+      }
+      return output
 
-    case .generateNarration:
+    case .generateNarration, .generateMusic, .generateAudio:
       guard filmStudio.isInstalled else { throw FilmStudioError.notInstalled }
-      let resp = try await filmStudio.generateNarration(filmID: input.existingFilmID, script: input.upstreamText, instructions: step.instructions)
-      return mapFilmResponse(resp, kind: .narration, title: step.title, text: input.upstreamText)
-
-    case .generateMusic:
-      guard filmStudio.isInstalled else { throw FilmStudioError.notInstalled }
-      let resp = try await filmStudio.generateMusic(
-        filmID: input.existingFilmID,
-        prompt: step.instructions.isEmpty ? "Warm modern ambient underscore" : step.instructions,
-        durationSeconds: step.durationSeconds ?? 15
-      )
-      return mapFilmResponse(resp, kind: .music, title: step.title, text: input.upstreamText)
-
-    case .generateAudio:
-      throw FilmStudioError.unsupportedGenerator("audio_generate")
+      var instructions = step.instructions.trimmed
+      var direction: StepExecutionOutput?
+      let videoLength = input.filmClips.last { $0.kind == .video }?.duration
+      let duration = step.durationSeconds ?? 15
+      if step.usesAudioAgent {
+        let task = step.isMusic
+          ? "Write a concise instrumental music prompt for a \(duration)s score. Specify instrumentation, dynamics, tempo and sync points. Leave room for speech."
+          : "Direct the narrator's tone, pauses, emotion and pacing for the supplied script. Do not rewrite or quote the script. " +
+            (videoLength.map { "Fit the delivery into \($0) seconds." } ?? "")
+        let generated = try await direct("""
+          \(task) Return only the production directions for Film Studio. Do not use tools.
+          Creative brief: \(instructions)
+          Script (source material only): \(input.upstreamText)
+          """, step: step)
+        instructions = generated.text
+        direction = generated
+      }
+      try Task.checkCancellation()
+      let resp: FilmStudioMediaResponse
+      if step.isMusic {
+        resp = try await filmStudio.generateMusic(filmID: input.existingFilmID,
+          prompt: instructions.isEmpty ? "Warm modern ambient underscore" : instructions, durationSeconds: duration)
+      } else {
+        resp = try await filmStudio.generateNarration(filmID: input.existingFilmID,
+          script: input.upstreamText, instructions: instructions)
+      }
+      var output = mapFilmResponse(resp, kind: step.isMusic ? .music : .narration, title: step.title, text: input.upstreamText)
+      output.modelID = direction?.modelID ?? output.modelID
+      output.costUSD = direction?.costUSD
+      return output
 
     case .compose:
       guard let video = input.filmClips.last(where: { $0.kind == .video }) else {
         return StepExecutionOutput(text: input.upstreamText)
       }
-      let audio = [MediaAssetKind.narration, .music].compactMap { kind in
-        input.filmClips.last { $0.kind == kind }
+      let resp = try await filmStudio.renderSequence(video: video, audio: soundtrack(input), title: step.title,
+        settings: step.renderSettings ?? FilmRenderSettings(), visuals: input.filmClips.filter(\.isCutaway))
+      var output = mapFilmResponse(resp, kind: .renderedVideo, title: step.title, text: input.upstreamText)
+      if (step.renderSettings?.exportCaptions ?? video.settings?.exportCaptions) == true {
+        try addCaptions(to: &output, input: input, script: video.script ?? input.upstreamText,
+                        duration: resp.durationSeconds ?? video.duration ?? 0)
       }
-      let resp = try await filmStudio.renderSequence(video: video, audio: audio, title: step.title)
-      return mapFilmResponse(resp, kind: .renderedVideo, title: step.title, text: input.upstreamText)
+      return output
 
     case .review:
       return StepExecutionOutput(state: .needsReview, text: input.upstreamText)
@@ -978,6 +1169,27 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       }
       return try await emailSender(input)
     }
+  }
+
+  private func direct(_ prompt: String, step: WorkflowStepDefinition) async throws -> StepExecutionOutput {
+    let generated = try await textGenerator(prompt, step.modelRef)
+    guard !generated.text.trimmed.isEmpty else {
+      throw FilmStudioError.toolError("Choose an available text model or agent for \(step.title).")
+    }
+    return StepExecutionOutput(text: generated.text.trimmed, costUSD: generated.costUSD,
+                               modelID: generated.modelID ?? step.modelRef?.modelID)
+  }
+
+  private func soundtrack(_ input: StepExecutionInput) -> [FilmStudioClip] {
+    [MediaAssetKind.narration, .music].compactMap { kind in input.filmClips.last { $0.kind == kind } }
+  }
+
+  private func addCaptions(to output: inout StepExecutionOutput, input: StepExecutionInput,
+                           script: String, duration: Double) throws {
+    let speech = input.filmClips.last { $0.kind == .narration }
+    guard !output.mediaAssets.isEmpty else { throw FilmStudioError.toolError("No video to caption.") }
+    output.mediaAssets[0].captions = try FilmCaptions.srt(script: speech?.script ?? script,
+      duration: speech?.duration ?? duration, trim: duration)
   }
 
   private func generateModelVideo(_ input: StepExecutionInput, modelID: String) async throws -> StepExecutionOutput {
@@ -1028,14 +1240,14 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
   }
 
   /// Only Automatic can substitute an offline result for a failed request.
-  private func textOutput(_ prompt: String, model: ModelRef?) async throws -> StepExecutionOutput? {
+  private func textOutput(_ prompt: String, model: ModelRef?, allowFallback: Bool = true) async throws -> StepExecutionOutput? {
     do {
       let generated = try await textGenerator(prompt, model)
       let text = Prompts.clean(generated.text)
       guard !text.trimmed.isEmpty else { throw APIError.empty }
       return StepExecutionOutput(text: text, costUSD: generated.costUSD, modelID: generated.modelID ?? model?.modelID)
     } catch {
-      if Task.isCancelled || model != nil || error is CancellationError { throw error }
+      if !allowFallback || Task.isCancelled || model != nil || error is CancellationError { throw error }
       return nil
     }
   }
@@ -1082,34 +1294,5 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       errorMessage: resp.message,
       modelID: resp.modelID
     )
-  }
-
-  private static func offlineRewrite(
-    _ text: String,
-    platform: PublishingPlatform?,
-    isNarrative: Bool,
-    format: PlatformTextFormat = .plainText
-  ) -> String {
-    let normalizedSource = PlatformFormattingPolicy.normalizeOutput(text, for: format)
-    let cleaned = normalizedSource.trimmingCharacters(in: .whitespacesAndNewlines)
-    if isNarrative {
-      return "Script (10s): \(cleaned)"
-    }
-    switch platform {
-    case .x:
-      return String(cleaned.prefix(260))
-    case .linkedin:
-      return "\(cleaned)\n\nBuilt for teams shipping across platforms without repeating work."
-    case .threads:
-      return "\(cleaned) — curious how your team handles multi-platform launches?"
-    case .instagram:
-      return "\(cleaned)\n\n#FineText #ContentCreation"
-    case .youtube:
-      return "\(cleaned)\n\nWatch the full walkthrough in this release video."
-    case .tiktok:
-      return "\(cleaned) #FineText #CreatorWorkflow"
-    case .facebook, .gmail, .outlook, .none:
-      return cleaned
-    }
   }
 }

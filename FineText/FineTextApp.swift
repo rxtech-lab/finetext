@@ -14,6 +14,7 @@ import SwiftUI
   @State private var gemma = TranslationModelManager()
   @State private var updater: AppUpdater
   @State private var detector = AIDetectorManager()
+  @State private var showWelcome: Bool
   /// Local MCP server for other apps; started at launch when enabled in Settings → MCP.
   @State private var mcp: MCPServer
   private let container: ModelContainer
@@ -23,6 +24,9 @@ import SwiftUI
     let session = FineTextSession.current
     if session == .normal { AppAnalytics.configure() }
     let args = ProcessInfo.processInfo.arguments
+    _showWelcome = State(initialValue: session == .normal
+      ? !DefaultsKey.store.bool(forKey: DefaultsKey.hasSeenWelcome)
+      : args.contains("-FineTextWelcome"))
     let persistence = StudioPersistence.openWorkspace(for: session)
     let container = persistence.container
     let providers = ProviderStore()
@@ -85,6 +89,11 @@ import SwiftUI
   var body: some Scene {
     Window("FineText", id: AppNavigation.workspaceID) {
       StudioMainWindowView()
+        .sheet(isPresented: $showWelcome, onDismiss: {
+          DefaultsKey.store.set(true, forKey: DefaultsKey.hasSeenWelcome)
+        }) {
+          WelcomeSheet()
+        }
         .environment(studio)
         .environment(workspace)
         .environment(providers)
@@ -99,7 +108,7 @@ import SwiftUI
     .windowResizability(.contentMinSize)
     .defaultLaunchBehavior(.presented)
     .commands {
-      FineTextWindowCommands()
+      FineTextWindowCommands(showWelcome: $showWelcome)
     }
 
     Window("FineText Agent", id: AppNavigation.agentWindowID) {
@@ -146,11 +155,18 @@ import SwiftUI
   }
 }
 
-/// Sparkle updater. Only started when the build carries a public EdDSA key (CI release builds).
 @MainActor struct FineTextWindowCommands: Commands {
   @Environment(\.openWindow) private var openWindow
+  @Binding var showWelcome: Bool
 
   var body: some Commands {
+    CommandGroup(before: .help) {
+      Button(LocalizableKey.welcomeReplay.string) {
+        openWindow(id: AppNavigation.workspaceID)
+        showWelcome = true
+      }
+      .disabled(showWelcome)
+    }
     CommandGroup(after: .windowList) {
       Button("FineText Agent") {
         openWindow(id: AppNavigation.agentWindowID)
@@ -160,6 +176,7 @@ import SwiftUI
   }
 }
 
+/// Sparkle updater. Only started when the build carries a public EdDSA key (CI release builds).
 @MainActor @Observable final class AppUpdater {
   private let controller: SPUStandardUpdaterController
   let isConfigured: Bool

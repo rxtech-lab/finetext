@@ -2,6 +2,18 @@ import Foundation
 
 /// Centralized UI strings. Raw values are stable localization keys, never persisted model values.
 enum LocalizableKey: String, CaseIterable, Sendable {
+  case welcomeReplay
+  case welcomeSkip
+  case welcomeNext
+  case welcomeStart
+  case welcomeDraft
+  case welcomeDraftDetail
+  case welcomeFlow
+  case welcomeFlowDetail
+  case welcomeReview
+  case welcomeReviewDetail
+  case welcomeInsights
+  case welcomeInsightsDetail
   case targetLanguage
   case sameAsOriginal
   case nllbInvalidOutput

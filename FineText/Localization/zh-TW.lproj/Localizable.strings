@@ -529,3 +529,16 @@
 "keepOriginal" = "保留原文";
 "grammarRemoved" = "刪除「%@」";
 "grammarInserted" = "加入「%@」";
+
+"welcomeReplay" = "重看 FineText 導覽";
+"welcomeSkip" = "略過";
+"welcomeNext" = "下一步";
+"welcomeStart" = "開始使用";
+"welcomeDraft" = "歡迎使用 FineText";
+"welcomeDraftDetail" = "寫下初稿，讓 FineText 幫你潤飾文字、查證事實，再把一個想法寫成多篇貼文。";
+"welcomeFlow" = "建立可重複使用的流程";
+"welcomeFlowDetail" = "串接改寫、翻譯或產生配圖的步驟。儲存流程，下次寫作時就能直接使用。";
+"welcomeReview" = "發布前逐一預覽";
+"welcomeReviewDetail" = "在編輯器中為各平台調整文案與配圖。準備好後，選擇已連結的帳號發布。";
+"welcomeInsights" = "瞭解讀者喜歡什麼";
+"welcomeInsightsDetail" = "在數據分析中比較瀏覽次數和互動情形。問問哪些貼文收到最多回覆，為下一篇找靈感。";

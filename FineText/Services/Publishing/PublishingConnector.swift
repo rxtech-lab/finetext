@@ -44,7 +44,24 @@ struct BrowserSharePlan: Sendable, Equatable {
     return combined
   }
 
+  static func browserURL(_ raw: String) -> URL? {
+    guard let url = URL(string: raw.trimmed, encodingInvalidCharacters: false),
+          url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+          url.user == nil, url.password == nil else { return nil }
+    return url
+  }
+
   static func make(for composition: PlatformCompositionSnapshot, hasMedia: Bool = false) -> BrowserSharePlan? {
+    if let raw = composition.publishURL {
+      guard let url = browserURL(raw) else { return nil }
+      let text = composedText(for: composition)
+      return BrowserSharePlan(
+        platform: composition.platform, url: url, composedText: text,
+        prefillsTextInURL: false, copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Copy the caption and open \(url.absoluteString) to finish posting in your browser.",
+        openedMessage: text.isEmpty ? "Opened the publishing page" : "Caption copied. Paste it into the publishing page."
+      )
+    }
     switch composition.platform {
     case .x:
       let text = XPublishingConnector.composedText(for: composition)
@@ -183,8 +200,10 @@ protocol PublishingConnector: Sendable {
 struct PlatformCompositionSnapshot: Sendable {
   let id: UUID
   let platform: PublishingPlatform
+  let publishURL: String?
   let title: String
   let caption: String
+  let captionLimit: Int?
   let descriptionText: String
   let hashtags: [String]
   let visibility: PostVisibility
@@ -194,8 +213,10 @@ struct PlatformCompositionSnapshot: Sendable {
   @MainActor init(_ model: PlatformComposition) {
     self.id = model.id
     self.platform = model.platform
+    self.publishURL = model.publishURL
     self.title = model.title
     self.caption = model.caption
+    self.captionLimit = model.captionLimit
     self.descriptionText = model.descriptionText
     self.hashtags = model.hashtags
     self.visibility = model.visibility
@@ -346,6 +367,19 @@ struct PublishingConnectorRegistry: Sendable {
     account: PublishingAccount?,
     forBrowserShare: Bool = false
   ) -> [CompositionValidationIssue] {
+    if let raw = composition.publishURL {
+      guard forBrowserShare, account == nil, BrowserSharePlan.browserURL(raw) != nil else {
+        return [.init(severity: .blocker, code: "browser", message: "This destination uses a custom browser URL.", suggestedAction: "Review in Composer")]
+      }
+      var issues: [CompositionValidationIssue] = []
+      if composition.caption.trimmed.isEmpty && mediaAssets.isEmpty {
+        issues.append(.init(severity: .blocker, code: "empty", message: "Add a caption or media.", suggestedAction: "Add content"))
+      }
+      if composition.unresolvedClaimCount > 0 {
+        issues.append(.init(severity: .warning, code: "claims", message: "Review unverified claims before posting.", suggestedAction: "Review claims"))
+      }
+      return issues
+    }
     let allowBrowserWithoutAccount = composition.platform == .x || (forBrowserShare && composition.platform.supportsBrowserShare)
     if account == nil && !allowBrowserWithoutAccount {
       return [.init(severity: .blocker, code: "account", message: "Choose a connected account for this post.", suggestedAction: "Choose account")]
@@ -517,14 +551,16 @@ struct PublishingConnectorRegistry: Sendable {
     mediaAssets: [MediaAsset],
     destinationFolder: URL
   ) throws -> URL {
+    let variant = composition.rewriteStepID == nil && composition.destinationAlias == nil ? "" : "-\(composition.id.uuidString.prefix(8))"
     let exportDir = destinationFolder.appending(
-      path: "FineText-\(composition.platform.displayName)-\(Date.now.formatted(.iso8601.year().month().day()))",
+      path: "FineText-\(composition.platform.displayName)\(variant)-\(Date.now.formatted(.iso8601.year().month().day()))",
       directoryHint: .isDirectory
     )
     try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
 
     let textContent = """
     Platform: \(composition.platform.displayName)
+    Destination: \(composition.destinationName)
     Visibility: \(composition.visibility.displayName)
     \(composition.title.isEmpty ? "" : "Title: \(composition.title)\n")
     Caption:

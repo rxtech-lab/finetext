@@ -28,6 +28,18 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
   var runID: UUID?
   var platformRaw = PublishingPlatform.x.rawValue
   var accountID: UUID?
+  var rewriteStepID: UUID?
+  var destinationAlias: String?
+  var publishURL: String?
+
+  var destinationName: String { destinationAlias ?? platform.displayName }
+  var supportsBrowser: Bool { publishURL != nil || platform.supportsBrowserShare }
+  var captionLimit: Int? {
+    guard publishURL == nil else { return nil }
+    if platform == .x && lastPresetID == "xLongPost" { return 25_000 }
+    return platform.characterLimit
+  }
+
   var title = ""
   var caption = ""
   var descriptionText = ""

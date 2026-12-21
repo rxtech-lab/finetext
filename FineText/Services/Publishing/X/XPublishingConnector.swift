@@ -31,8 +31,8 @@ struct XPublishingConnector: PublishingConnector {
       let message = account == nil ? "Add a caption to share in your browser." : "X post needs text or media."
       issues.append(.init(severity: .blocker, code: "empty", message: message, suggestedAction: "Add Caption"))
     }
-    if composition.caption.count > 280 {
-      issues.append(.init(severity: account == nil ? .warning : .blocker, code: "length", message: "X caption exceeds 280 characters (\(composition.caption.count)/280).", suggestedAction: "Shorten with X Preset"))
+    if let limit = composition.captionLimit, composition.caption.count > limit {
+      issues.append(.init(severity: account == nil ? .warning : .blocker, code: "length", message: "X caption exceeds \(limit) characters (\(composition.caption.count)/\(limit)).", suggestedAction: "Shorten with X Preset"))
     }
     if composition.unresolvedClaimCount > 0 {
       issues.append(.init(severity: .warning, code: "claims", message: "\(composition.unresolvedClaimCount) unverified factual claim(s) carried from fact check.", suggestedAction: "Review Claims"))
@@ -251,11 +251,7 @@ struct XPublishingConnector: PublishingConnector {
   }
 
   static func composedText(for composition: PlatformCompositionSnapshot) -> String {
-    let base = composition.caption.trimmingCharacters(in: .whitespacesAndNewlines)
-    let missingTags = composition.hashtags.filter { !base.localizedCaseInsensitiveContains($0) }
-    guard !missingTags.isEmpty else { return base }
-    let combined = base.isEmpty ? missingTags.joined(separator: " ") : "\(base)\n\n\(missingTags.joined(separator: " "))"
-    return combined.count <= 280 ? combined : base
+    BrowserSharePlan.composedText(for: composition, characterLimit: composition.captionLimit)
   }
 
   private func uploadImageMedia(fileURL: URL, mimeType: String, token: String) async throws -> String {

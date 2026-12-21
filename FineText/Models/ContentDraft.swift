@@ -51,6 +51,13 @@ import SwiftData
     }
   }
 
+  func removeFlowPlatforms(_ removed: Set<PublishingPlatform>) {
+    let inherited = removed.subtracting(temporaryBranches.map(\.platform))
+    if enabledPlatforms.contains(where: inherited.contains) {
+      enabledPlatforms.removeAll(where: inherited.contains)
+    }
+  }
+
   var temporaryBranches: [TemporaryBranchOverride] {
     get {
       guard let temporaryBranchesData else { return [] }

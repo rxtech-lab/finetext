@@ -3,6 +3,8 @@ import SwiftData
 
 /// Fixtures for disposable demo workspaces and tests.
 enum StarterFlows {
+  static let launchSummary = "Summarize the update in a conversational tone."
+
   @MainActor static func populateDemo(in context: ModelContext) {
     seedIfNeeded(in: context)
     PerformanceTrackingService.seedDemoDataIfNeeded(in: context)
@@ -167,7 +169,7 @@ enum StarterFlows {
         title: "Rewrite",
         branchPlatform: .x,
         orderIndex: 0,
-        instructions: "Summarize the update in a conversational tone under 280 characters.",
+        instructions: launchSummary,
         toneRaw: Tone.casual.rawValue,
         presetID: "x"
       ),

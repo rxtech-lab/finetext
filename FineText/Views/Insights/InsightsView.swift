@@ -42,63 +42,21 @@ struct InsightsView: View {
 
   var body: some View {
     HSplitView {
-      VStack(spacing: 0) {
-        HStack {
-          Menu {
-            ForEach(conversations) { report in
-              Button(report.question) {
-                question = ""
-                activeReport = report
-              }
-            }
-          } label: {
-            Label("Chats", systemImage: "clock.arrow.circlepath")
-          }
-          .fixedSize()
-          .disabled(conversations.isEmpty || task != nil)
-          Spacer()
-          Button("New Chat", systemImage: "square.and.pencil") {
-            activeReport = nil
-            question = ""
-          }
-          .disabled(task != nil)
+      // Only the split view sets the column widths. Changing reports must not
+      // feed the intrinsic sizes of either pane back into the divider position.
+      GeometryReader { _ in
+        VStack(spacing: 0) {
+          chatHeader
+          Divider()
+          transcript
         }
-        .padding(14)
-        Divider()
-        transcript
-        Divider().padding(.bottom, 10)
-        HStack {
-          Picker("Platform", selection: $platformFilter) {
-            Text("All platforms").tag(nil as PublishingPlatform?)
-            ForEach(PublishingPlatform.socialPlatforms, id: \.self) { platform in
-              Text(platform.displayName).tag(Optional(platform))
-            }
-          }
-          Picker("Period", selection: $daysWindow) {
-            ForEach([7, 30, 90, 180, 365], id: \.self) { days in Text("Last \(days) days").tag(days) }
-          }
-        }
-        .labelsHidden().controlSize(.small).disabled(task != nil)
-        .padding(.horizontal, 14)
-        AgentComposer(text: $question, isStreaming: task != nil, placeholder: "Ask about your posts…",
-                      history: turns.map(\.question), onSend: submit, onStop: { task?.cancel() }) {
-          Menu {
-            Picker("Analyze with", selection: $engine) {
-              ForEach(engines, id: \.id) { item in Text(item.name).tag(item.id) }
-            }
-            Divider()
-            Button("Manage Agents…") { showClients = true }
-          } label: {
-            Label(engineName, systemImage: engine == "local" ? "desktopcomputer" : "sparkles")
-              .lineLimit(1)
-          }
-          .disabled(task != nil).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
+        .environment(\.agentTheme, .compact)
       }
-      .environment(\.agentTheme, .compact)
-      .frame(minWidth: 296, idealWidth: 350, maxWidth: 520)
-      dashboard.frame(minWidth: 375, maxWidth: .infinity, maxHeight: .infinity)
+      .frame(minWidth: 296, idealWidth: 460, maxWidth: 520)
+      GeometryReader { _ in
+        dashboard.frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+      .frame(minWidth: 375, maxWidth: .infinity)
     }
     .onAppear {
       activeReport = activeReport ?? studio.insightReports.first
@@ -131,6 +89,107 @@ struct InsightsView: View {
           posts: studio.publishedPosts.filter { report.excludedPostIDs.contains($0.id) }, reasons: report.exclusionReasons)
       }
     }
+  }
+
+  private var chatHeader: some View {
+    HStack {
+      Menu {
+        ForEach(conversations) { report in
+          Button(report.question) {
+            question = ""
+            activeReport = report
+          }
+        }
+      } label: {
+        Label("Chats", systemImage: "clock.arrow.circlepath")
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(conversations.isEmpty)
+      Spacer()
+      Button("New Chat", systemImage: "square.and.pencil") {
+        activeReport = nil
+        question = ""
+      }
+      .buttonStyle(.borderless)
+    }
+    .disabled(task != nil)
+    .padding(.horizontal, 16)
+    .frame(height: 46)
+  }
+
+  private var composerTheme: AgentTheme {
+    var theme = AgentTheme.compact
+    theme.toolChrome = .clear
+    theme.toolBorder = .clear
+    theme.composerLines = 2 ... 8
+    theme.accent = .accentColor
+    theme.onAccent = .white
+    return theme
+  }
+
+  private var composer: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 6) {
+        composerMenu(platformFilter?.displayName ?? "All platforms", icon: "globe") {
+          Picker("Platform", selection: $platformFilter) {
+            Text("All platforms").tag(nil as PublishingPlatform?)
+            ForEach(PublishingPlatform.socialPlatforms, id: \.self) { platform in
+              Text(platform.displayName).tag(Optional(platform))
+            }
+          }
+        }
+        .help("Filter by platform")
+        composerMenu("\(daysWindow) days", icon: "calendar") {
+          Picker("Period", selection: $daysWindow) {
+            ForEach([7, 30, 90, 180, 365], id: \.self) { days in Text("Last \(days) days").tag(days) }
+          }
+        }
+        .help("Last \(daysWindow) days")
+      }
+      .fixedSize()
+      .disabled(task != nil)
+      .padding(.horizontal, 12)
+      .padding(.top, 12)
+
+      AgentComposer(text: $question, isStreaming: task != nil, placeholder: "Ask about your posts…",
+                    history: turns.map(\.question), onSend: submit, onStop: { task?.cancel() }) {
+        composerMenu(engineName, icon: engine == "local" ? "desktopcomputer" : "sparkles") {
+          Picker("Analyze with", selection: $engine) {
+            ForEach(engines, id: \.id) { item in Text(item.name).tag(item.id) }
+          }
+          Divider()
+          Button("Manage Agents…") { showClients = true }
+        }
+        .disabled(task != nil)
+      }
+      .environment(\.agentTheme, composerTheme)
+      // The SDK includes outer padding for a standalone input.
+      .padding(.horizontal, -8)
+      .padding(.top, -8)
+      .padding(.bottom, -12)
+    }
+    .background {
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .fill(.regularMaterial)
+        .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+    }
+    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.separator.opacity(0.65)))
+    .padding(.horizontal, 14)
+    .padding(.bottom, 14)
+  }
+
+  private func composerMenu<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+    Menu(content: content) {
+      Label(title, systemImage: icon).lineLimit(1).truncationMode(.middle)
+    }
+    .menuStyle(.borderlessButton)
+    .controlSize(.small)
+    .fixedSize(horizontal: false, vertical: true)
+    .padding(.horizontal, 9)
+    .frame(height: 27)
+    .background(.quaternary.opacity(0.7), in: Capsule())
+    .contentShape(Capsule())
   }
 
   private var transcript: some View {
@@ -179,6 +238,7 @@ struct InsightsView: View {
         }
         .padding(16)
       }
+      .safeAreaInset(edge: .bottom, spacing: 0) { composer }
       .defaultScrollAnchor(.bottom, for: .initialOffset)
       .task(id: turns.last?.id) {
         await Task.yield()

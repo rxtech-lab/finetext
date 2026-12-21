@@ -5,6 +5,7 @@ struct CustomPlatformsSheet: View {
   @Environment(Preferences.self) private var preferences
   @Environment(\.dismiss) private var dismiss
   @State private var editing: CustomPlatform?
+  @State private var pendingDeletion: CustomPlatform?
   @State private var toast: Toast?
 
   var body: some View {
@@ -58,6 +59,24 @@ struct CustomPlatformsSheet: View {
         toast = nil
       } catch {}
     }
+    .confirmationDialog(
+      LocalizableKey.deleteCustomPlatform.string,
+      isPresented: Binding(
+        get: { pendingDeletion != nil },
+        set: { if !$0 { pendingDeletion = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: pendingDeletion
+    ) { platform in
+      Button(LocalizableKey.delete.string, role: .destructive) {
+        preferences.deleteCustomPlatform(platform.id)
+        toast = Toast(message: LocalizableKey.customPlatformDeleted.string, symbol: "trash")
+        Haptics.success()
+      }
+      Button(LocalizableKey.cancel.string, role: .cancel) {}
+    } message: { platform in
+      Text("“\(platform.name)”\n\(LocalizableKey.customPlatformHistoryHint.string)")
+    }
     .sheet(item: $editing) { platform in
       CustomPlatformEditorSheet(platform: platform) { message, symbol in
         toast = Toast(message: message, symbol: symbol)
@@ -92,6 +111,11 @@ struct CustomPlatformsSheet: View {
     }
     .buttonStyle(.plain)
     .padding(.vertical, 4)
+    .contextMenu {
+      Button(LocalizableKey.deleteCustomPlatform.string, systemImage: "trash", role: .destructive) {
+        pendingDeletion = platform
+      }
+    }
   }
 }
 

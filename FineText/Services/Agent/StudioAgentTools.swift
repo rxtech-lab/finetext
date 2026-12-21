@@ -85,7 +85,10 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
     modifying or deleting items when IDs are unknown.
   - Use `add_draft`, `update_draft`, `delete_draft` for drafts; `add_composition`, `update_composition`, \
     `delete_composition` for platform posts; `create_flow`, `update_flow`, `delete_flow`, `run_flow` for flows.
-  - For generateVideo, choose film_studio_mode for editable typography or 3D. For generated footage, call
+  - For custom motion, use generateNarrative then generateVideo with agent_motion true. Put optional
+    generateImage (film_studio_image true) or video model shots before it for cutaways. Add generateNarration
+    and generateMusic, then compose for the final mix. Set export options on compose. Only request paid
+    Film Studio media when authorized. Use film_studio_mode for templates. For generated footage, call
     list_video_models and choose a compatible video_model_id for the brief, platform and credit budget.
     Use video_model_id "auto" for a fresh choice on each run. Cloud generation spends Film Studio credits.
     Only run paid video when requested. Never retry an interrupted video by starting a new flow.
@@ -1014,6 +1017,13 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "instructions": .object(["type": .string("string")]),
         "target_language_code": .object(["type": .string("string")]),
         "tone": .object(["type": .string("string"), "enum": .array(Tone.allCases.map { .string($0.rawValue) })]),
+        "agent_motion": .object(["type": .string("boolean"), "description": .string("Design original motion graphics with the rewrite agent. Omit video_model_id and film_studio_mode.")]),
+        "film_studio_image": .object(["type": .string("boolean")]),
+        "audio_is_music": .object(["type": .string("boolean"), "description": .string("generateAudio only. Defaults to narration.")]),
+        "agent_direction": .object(["type": .string("boolean"), "description": .string("Ask the rewrite agent for music or narration direction.")]),
+        "resolution": .object(["type": .string("integer"), "description": .string("Short edge in pixels: 720, 1080, 1440, 2160. For compose or editable video.")]),
+        "fps": .object(["type": .string("integer"), "description": .string("24, 25, 30, 50 or 60 for compose or editable video.")]),
+        "export_captions": .object(["type": .string("boolean"), "description": .string("Write a separate SRT from the script with estimated timings.")]),
         "video_model_id": .object(["type": .string("string"), "description": .string("generateVideo only. Use an id from list_video_models or auto for agent selection. Omit for a local composition. Mutually exclusive with film_studio_mode.")]),
         "duration_seconds": .object(["type": .string("integer"), "description": .string("Model clips default to 8s. Editable compositions allow 1–300s.")]),
         "aspect_ratio": .object(["type": .string("string"), "enum": .array(["16:9", "9:16", "1:1", "4:5"].map { .string($0) })]),
@@ -1066,8 +1076,13 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
       if item["duration_seconds"] != nil && duration == nil { throw ToolMessageError("Use whole seconds.") }
       let previousID = item["id"]?.stringValue.flatMap(UUID.init(uuidString:))
       let existing = previous.first { $0.id == previousID && $0.kind == kind }
-      let preserveModel = kind != .generateVideo || (videoModel == WorkflowStepDefinition.agentVideoModel && existing?.videoModelID == videoModel)
-      let step = WorkflowStepDefinition(
+      let motion = item["agent_motion"]?.boolValue == true
+      if motion && (kind != .generateVideo || videoModel != nil || item["film_studio_mode"] != nil) {
+        throw ToolMessageError("Use agent_motion only for a video without a template or video model.")
+      }
+      let preserveModel = kind != .generateVideo || (motion && existing?.usesMotionAgent == true)
+        || (videoModel == WorkflowStepDefinition.agentVideoModel && existing?.videoModelID == videoModel)
+      var step = WorkflowStepDefinition(
         kind: kind,
         title: item["title"]?.stringValue,
         branchPlatform: branch,
@@ -1084,6 +1099,26 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         requiresReview: item["requires_review"]?.boolValue ?? false,
         splitPlatforms: splitPlatforms
       )
+      if motion { step.agentMotion = true }
+      if kind == .generateImage {
+        step.filmStudioImage = item["film_studio_image"]?.boolValue
+        if step.filmStudioImage == true { step.modelRef = nil }
+      }
+      if kind.isAudioStep {
+        if kind == .generateAudio { step.audioIsMusic = item["audio_is_music"]?.boolValue }
+        step.directAudioWithAgent = item["agent_direction"]?.boolValue
+        if step.directAudioWithAgent == false { step.modelRef = nil }
+      }
+      if item["resolution"] != nil || item["fps"] != nil || item["export_captions"] != nil {
+        let edge = item["resolution"]?.numberValue.flatMap { Int(exactly: $0) }
+        let fps = item["fps"]?.numberValue.flatMap { Int(exactly: $0) }
+        guard kind == .compose || (kind == .generateVideo && !step.usesVideoModel),
+              item["resolution"] == nil || FilmRenderSettings.resolutions.contains(edge ?? 0),
+              item["fps"] == nil || FilmRenderSettings.frameRates.contains(fps ?? 0) else {
+          throw ToolMessageError("Choose supported export settings on Compose or an editable video.")
+        }
+        step.renderSettings = FilmRenderSettings(shortEdge: edge, fps: fps, exportCaptions: item["export_captions"]?.boolValue)
+      }
       if kind == .generateVideo {
         guard step.videoDurations.contains(step.videoSeconds), step.videoAspects.contains(step.videoAspect) else {
           throw ToolMessageError("Unsupported duration or aspect ratio for this video. Try 8 seconds and 16:9 or 9:16.")
@@ -1181,8 +1216,15 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         ]
         if step.kind == .generateVideo {
           if let id = step.videoModelID { s["video_model_id"] = id }
+          else if step.usesMotionAgent { s["agent_motion"] = true }
           else { s["film_studio_mode"] = step.videoMode.rawValue }
         }
+        s["resolution"] = step.renderSettings?.shortEdge
+        s["fps"] = step.renderSettings?.fps
+        s["export_captions"] = step.renderSettings?.exportCaptions
+        s["agent_direction"] = step.directAudioWithAgent
+        s["audio_is_music"] = step.audioIsMusic
+        s["film_studio_image"] = step.filmStudioImage
         s["duration_seconds"] = step.durationSeconds
         s["aspect_ratio"] = step.aspectRatio
         s["requires_review"] = step.requiresReview
@@ -1206,6 +1248,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
       "id": comp.id.uuidString,
       "draft_id": comp.draftID.uuidString,
       "platform": comp.platform.rawValue,
+      "destination": comp.destinationName,
       "title": comp.title,
       "caption": comp.caption,
       "visibility": comp.visibility.rawValue,

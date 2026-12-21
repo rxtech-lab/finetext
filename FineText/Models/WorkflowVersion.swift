@@ -62,9 +62,9 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .instagram: "instagram"
     case .facebook: "facebook"
     case .linkedin: "linkedin"
-    case .youtube: "youtube"
+    case .youtube: "youtubeDescription"
     case .tiktok: "tiktok"
-    case .gmail, .outlook: "email"
+    case .gmail, .outlook: "emailSend"
     }
   }
 
@@ -125,6 +125,55 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .x, .threads, .instagram, .facebook, .linkedin, .youtube, .tiktok, .gmail, .outlook:
       .plainText
     }
+  }
+}
+
+/// The same destination rules drive both pickers and the prompt sent to the provider.
+struct RewritePresets: Sendable {
+  let choices: [PresetEntry]
+  let selected: PresetEntry?
+  let defaultTone: Tone
+
+  init(platform: PublishingPlatform?, presetID: String?, catalog: PresetCatalog,
+       bundled: [PresetEntry] = [], preferredTone: (Preset) -> Tone = { $0.defaultTone }) {
+    var entries = catalog.entries.filter { $0.preset.presetKind == .rewrite }
+    if let platform {
+      let menuID = platform.isEmail ? "email" : platform.rawValue
+      let menu = catalog.items.compactMap { node -> PresetMenu? in
+        guard case .menu(let menu) = node, menu.id == menuID else { return nil }
+        return menu
+      }.first
+      let defaultID = platform.defaultPresetID
+      entries = entries.filter { $0.id == defaultID || menu?.contains($0.id) == true }
+      // A cached catalog can predate support for this destination.
+      if !entries.contains(where: { $0.id == defaultID }),
+         let fallback = bundled.first(where: { $0.id == defaultID }) {
+        entries.insert(fallback, at: 0)
+      }
+    }
+    choices = entries
+    selected = entries.first { $0.id == presetID } ?? entries.first { $0.id == platform?.defaultPresetID }
+    defaultTone = selected.map { preferredTone($0.preset) } ?? .natural
+  }
+
+  func prompt(for text: String, platform: PublishingPlatform?, tone: Tone,
+              format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil) -> String {
+    let destination = platform?.displayName ?? "general publishing"
+    var lines = ["Rewrite the text for \(destination).", "Tone: \(tone.rawValue) — \(tone.guidance)."]
+    if let selected {
+      let preset = PresetSnapshot(selected)
+      lines.append("\(preset.promptTitle) guidelines:\n\(preset.guidelines(tone: tone))")
+      if platform?.isEmail == true {
+        lines.append("Return only the email body. The sending step manages the subject separately.")
+      }
+    }
+    if !instructions.trimmed.isEmpty { lines.append("Instructions: \(instructions)") }
+    if platform != nil || targetLanguageCode != nil {
+      lines.append(Language.outputInstruction(for: targetLanguageCode.map(Language.named(code:))))
+    }
+    lines.append(PlatformFormattingPolicy.promptInstruction(for: format, platformName: destination))
+    lines.append("Preserve all factual claims accurately. Return only the finished text.\n\n\(text)")
+    return lines.joined(separator: "\n")
   }
 }
 
@@ -263,7 +312,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
     case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
-    case .generateAudio: "Produces supported audio assets or accepts imported audio."
+    case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
     case .generateMusic: "Creates background music through Film Studio."
@@ -320,6 +369,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     }
   }
 
+  var isAudioStep: Bool { self == .generateMusic || self == .generateAudio || self == .generateNarration }
+
   var requiresFilmStudio: Bool {
     switch self {
     case .generateVideo, .generateNarration, .generateMusic, .generateAudio:
@@ -370,6 +421,28 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   }
 }
 
+struct FilmRenderSettings: Codable, Hashable, Sendable {
+  static let resolutions = [720, 1080, 1440, 2160]
+  static let frameRates = [24, 25, 30, 50, 60]
+  var shortEdge: Int?
+  var fps: Int?
+  var exportCaptions: Bool?
+
+  func dimensions(width: Int, height: Int) throws -> (Int, Int) {
+    guard width > 0, height > 0, width <= 16384, height <= 16384,
+          Self.frameRates.contains(fps ?? 30), Self.resolutions.contains(shortEdge ?? 1080) else {
+      throw FilmStudioError.toolError("Check the video resolution and frame rate.")
+    }
+    guard let shortEdge else { return (width, height) }
+    let scale = Double(shortEdge) / Double(min(width, height))
+    func even(_ value: Int) -> Int { 2 * Int((Double(value) * scale / 2).rounded()) }
+    guard max(even(width), even(height)) <= 8192 else {
+      throw FilmStudioError.toolError("Choose a smaller resolution for this aspect ratio.")
+    }
+    return (even(width), even(height))
+  }
+}
+
 struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var id: UUID
   var kind: StepKind
@@ -381,19 +454,46 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var targetLanguageCode: String?
   var toneRaw: String?
   var presetID: String?
+
+  mutating func selectRewritePreset(_ id: String?) {
+    // Older copies of Multilingual Launch put the short-post limit in the instructions.
+    if branchPlatform == .x, id != "x",
+       instructions == "Summarize the update in a conversational tone under 280 characters." {
+      instructions = StarterFlows.launchSummary
+    }
+    presetID = id
+  }
+
   var outputFormatRaw: String?
   var modelRef: ModelRef?
   var preferredAccountID: UUID?
+  var destinationAlias: String?
+  var publishURL: String?
+
+  var alias: String? {
+    guard kind == .rewrite, branchPlatform != nil,
+          let name = destinationAlias?.trimmed, !name.isEmpty else { return nil }
+    return name
+  }
   var durationSeconds: Int?
   var aspectRatio: String?
   // Older flow versions predate composition modes.
   var filmStudioMode: FilmStudioMode?
   /// Nil keeps existing editable compositions local, even for old flows with a stale modelRef.
   var videoModelID: String?
+  // Optional so saved workflows keep their legacy rendering and direct synthesis behavior.
+  var agentMotion: Bool?
+  var filmStudioImage: Bool?
+  var audioIsMusic: Bool?
+  var directAudioWithAgent: Bool?
+  var renderSettings: FilmRenderSettings?
+  var isMusic: Bool { kind == .generateMusic || (kind == .generateAudio && audioIsMusic == true) }
+  var usesAudioAgent: Bool { directAudioWithAgent ?? (modelRef != nil) }
+  var usesMotionAgent: Bool { kind == .generateVideo && videoModelID == nil && agentMotion == true }
   static let agentVideoModel = "auto"
   var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
   var videoLabel: String {
-    guard let videoModelID else { return videoMode.title }
+    guard let videoModelID else { return usesMotionAgent ? "Agent composition" : videoMode.title }
     return videoModelID == Self.agentVideoModel ? "Agent decides" : videoModelID
   }
   var videoDurations: [Int] {
@@ -421,6 +521,14 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var generationLocation: MediaGenerationLocation
   var requiresReview: Bool
   var splitPlatforms: [PublishingPlatform]
+  /// Names for destinations without a unique rewrite, including empty and media-only branches.
+  var platformAliases: [String: String]?
+
+  mutating func setPlatformAlias(_ alias: String?, for platform: PublishingPlatform) {
+    var names = platformAliases ?? [:]
+    names[platform.rawValue] = alias
+    platformAliases = names.isEmpty ? nil : names
+  }
   // Send Email step configuration (optional for backward compatibility with existing saved flows)
   var emailAccountID: UUID?
   var emailTo: String?
@@ -485,6 +593,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   }
 
   var displayLabel: String {
+    if let alias { return "Rewrite · \(alias)" }
     if kind == .translate, let code = targetLanguageCode {
       let langName = Language.named(code: code).name
       return "Translate → \(langName)"
@@ -502,7 +611,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
 
   /// Hash of configuration settings used to detect stale downstream results when a step changes.
   var configurationFingerprint: String {
-    [
+    let mode = videoModelID.map { "video:\($0)" } ?? videoMode.rawValue
+    var values: [String] = [
       kind.rawValue,
       branchPlatform?.rawValue ?? "shared",
       instructions,
@@ -513,13 +623,21 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       modelRef.map { "\($0.providerID.uuidString)/\($0.modelID)" } ?? "",
       durationSeconds.map(String.init) ?? "",
       aspectRatio ?? "",
-      kind == .generateVideo ? (videoModelID.map { "video:\($0)" } ?? videoMode.rawValue) : generationLocation.rawValue,
+      kind == .generateVideo ? mode : generationLocation.rawValue,
       emailAccountID?.uuidString ?? "",
       emailTo ?? "",
       emailCc ?? "",
       emailBcc ?? "",
       emailSubject ?? "",
-    ].joined(separator: "|")
+    ]
+    if usesMotionAgent { values.append("motion") }
+    if filmStudioImage == true { values.append("filmImage") }
+    if audioIsMusic == true { values.append("music") }
+    if kind.isAudioStep && usesAudioAgent { values.append("direction") }
+    if let settings = renderSettings, settings != FilmRenderSettings() {
+      values.append("render-\(settings.shortEdge ?? 0)-\(settings.fps ?? 0)-\(String(describing: settings.exportCaptions))")
+    }
+    return values.joined(separator: "|")
   }
 }
 
@@ -611,6 +729,115 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
 
 /// Derives explicit typed DAG edges from an ordered shared+branched step list.
 enum WorkflowGraphBuilder {
+  static func setAlias(_ name: String, for branch: Branch, in steps: inout [WorkflowStepDefinition]) {
+    guard !branch.isPrefix else { return }
+    let alias = name.trimmed.isEmpty ? nil : name.trimmed
+    if let rewrite = branch.rewrite, branch.steps.filter({ $0.kind == .rewrite }).count == 1 {
+      guard let index = steps.firstIndex(where: { $0.id == rewrite.id }) else { return }
+      steps[index].destinationAlias = alias
+    } else if let index = steps.firstIndex(where: { $0.kind == .splitByPlatform }) {
+      // Naming a sequential chain must not turn its rewrites into parallel posts.
+      steps[index].setPlatformAlias(alias, for: branch.platform)
+    }
+  }
+
+  static func removingBranch(_ branch: Branch, from steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition] {
+    let platform = branch.platform
+    let cards = branches(for: [platform], in: steps)
+    guard !branch.isPrefix, let current = cards.first(where: { !$0.isPrefix && $0.id == branch.id }),
+          current.steps.map(\.id) == branch.steps.map(\.id) else { return steps }
+
+    // With siblings, the card owns only its rewrite and the steps following it.
+    // The platform prefix and the split entry still feed the other destinations.
+    if cards.count > 1 {
+      let removedIDs = Set(current.steps.map(\.id))
+      return steps.filter { !removedIDs.contains($0.id) }
+    }
+    var remaining = steps.filter { $0.branchPlatform != platform }
+    for index in remaining.indices where remaining[index].kind == .splitByPlatform {
+      remaining[index].splitPlatforms.removeAll { $0 == platform }
+      remaining[index].setPlatformAlias(nil, for: platform)
+    }
+    if !remaining.contains(where: { $0.branchPlatform != nil || !$0.splitPlatforms.isEmpty }) {
+      remaining.removeAll { $0.kind == .splitByPlatform }
+    }
+    return remaining
+  }
+
+  /// Unnamed legacy pipelines stay sequential. Once a rewrite is named, each rewrite
+  /// starts a separate post. Steps before the first rewrite feed all of them.
+  struct Destination {
+    let rewriteID: UUID?
+    let steps: [WorkflowStepDefinition]
+    var platformAlias: String?
+    var sharesPrefix = false
+    var alias: String? { rewrite?.alias ?? platformAlias }
+    var rewrite: WorkflowStepDefinition? { steps.last { $0.kind == .rewrite } }
+
+    // A platform prefix can feed several posts. Its settings must not overwrite a sibling's account.
+    var publishingSteps: ArraySlice<WorkflowStepDefinition> {
+      guard sharesPrefix, let rewriteID else { return steps[...] }
+      return steps.drop(while: { $0.id != rewriteID })
+    }
+
+    var preferredAccountID: UUID? {
+      guard rewrite?.publishURL == nil else { return nil }
+      return publishingSteps.last { $0.preferredAccountID != nil }?.preferredAccountID
+    }
+  }
+
+  static func destinations(for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> [Destination] {
+    let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+    guard branch.contains(where: { $0.alias != nil }) else {
+      let name = steps.first { $0.kind == .splitByPlatform }?.platformAliases?[platform.rawValue]
+      return [Destination(rewriteID: nil, steps: branch, platformAlias: name)]
+    }
+    let starts = branch.indices.filter { branch[$0].kind == .rewrite }
+    let prefix = branch.prefix(starts[0])
+    return zip(starts, starts.dropFirst() + [branch.endIndex]).map { start, end in
+      Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]), sharesPrefix: starts.count > 1)
+    }
+  }
+
+  /// A graph card owns each editable step exactly once, even when several
+  /// destinations consume the same platform-specific preparation steps.
+  struct Branch: Identifiable {
+    struct ID: Hashable {
+      let platform: PublishingPlatform
+      let rewriteID: UUID?
+    }
+    let id: ID
+    let steps: [WorkflowStepDefinition]
+    let isPrefix: Bool
+    var alias: String?
+    var platform: PublishingPlatform { id.platform }
+    var rewrite: WorkflowStepDefinition? { steps.last { $0.kind == .rewrite } }
+    var title: String {
+      if isPrefix { return "\(platform.displayName) · Shared" }
+      guard let alias else { return platform.displayName }
+      return "\(platform.displayName) · \(alias)"
+    }
+  }
+
+  static func branches(for platforms: [PublishingPlatform], in steps: [WorkflowStepDefinition]) -> [Branch] {
+    platforms.flatMap { platform -> [Branch] in
+      let posts = destinations(for: platform, in: steps)
+      var cards: [Branch] = []
+      if let first = posts.first, posts.count > 1 {
+        let prefix = first.steps.prefix { $0.id != first.rewriteID }
+        if !prefix.isEmpty {
+          cards.append(Branch(id: .init(platform: platform, rewriteID: nil), steps: Array(prefix), isPrefix: true))
+        }
+      }
+      for post in posts {
+        cards.append(Branch(id: .init(platform: platform, rewriteID: post.rewriteID),
+                            steps: posts.count > 1 ? Array(post.publishingSteps) : post.steps,
+                            isPrefix: false, alias: post.alias))
+      }
+      return cards
+    }
+  }
+
   static func deriveEdges(from steps: [WorkflowStepDefinition]) -> [WorkflowEdge] {
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
     var edges: [WorkflowEdge] = []
@@ -623,15 +850,15 @@ enum WorkflowGraphBuilder {
     let splitAnchor = shared.first(where: { $0.kind == .splitByPlatform }) ?? shared.last
     let branchPlatforms = Set(steps.compactMap(\.branchPlatform))
     for platform in PublishingPlatform.allCases where branchPlatforms.contains(platform) {
-      let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
-      guard let first = branch.first else { continue }
-      if let anchor = splitAnchor {
-        edges.append(WorkflowEdge(fromStepID: anchor.id, toStepID: first.id, dataType: anchor.kind.outputType))
-      }
-      for idx in 1..<branch.count {
-        let prev = branch[idx - 1]
-        let curr = branch[idx]
-        edges.append(WorkflowEdge(fromStepID: prev.id, toStepID: curr.id, dataType: prev.kind.outputType))
+      var connected = Set<UUID>()
+      for destination in destinations(for: platform, in: steps) {
+        var previous = splitAnchor
+        for step in destination.steps {
+          if let parent = previous, connected.insert(step.id).inserted {
+            edges.append(WorkflowEdge(fromStepID: parent.id, toStepID: step.id, dataType: parent.kind.outputType))
+          }
+          previous = step
+        }
       }
     }
     return edges

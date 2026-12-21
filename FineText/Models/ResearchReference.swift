@@ -86,8 +86,15 @@ enum ClaimVerificationStatus: String, CaseIterable, Codable, Sendable {
 }
 
 extension WorkflowRun {
-  func warningCount(for platform: PublishingPlatform, references: [ResearchReference]) -> Int {
-    let applicable = Set(activeSteps.filter { $0.branchPlatform == nil || $0.branchPlatform == platform }.map(\.id))
+  func destinationStepIDs(for composition: PlatformComposition) -> Set<UUID> {
+    let steps = activeSteps
+    let destination = WorkflowGraphBuilder.destinations(for: composition.platform, in: steps)
+      .first { $0.rewriteID == composition.rewriteStepID }
+    return Set((steps.filter { $0.branchPlatform == nil } + (destination?.steps ?? [])).map(\.id))
+  }
+
+  func warningCount(for composition: PlatformComposition, references: [ResearchReference]) -> Int {
+    let applicable = destinationStepIDs(for: composition)
     return references.filter { $0.runID == id && applicable.contains($0.stepID) && $0.requiresAttention }.count
   }
 }

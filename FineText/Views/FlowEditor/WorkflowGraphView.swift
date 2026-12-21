@@ -3,12 +3,17 @@ import SwiftUI
 /// Groups consecutive steps into jobs, leaving the fan-out visible even on a narrow canvas.
 struct WorkflowGraphView<StepContent: View>: View {
   let steps: [WorkflowStepDefinition]
-  let platforms: [PublishingPlatform]
-  let addStep: ((PublishingPlatform?) -> Void)?
+  typealias Branch = WorkflowGraphBuilder.Branch
+  let branches: [Branch]
+  let addStep: ((Branch?) -> Void)?
+  var setAlias: ((Branch) -> Void)? = nil
+  var editDestination: ((WorkflowStepDefinition) -> Void)? = nil
+  var addPlatform: (() -> Void)? = nil
+  var deleteBranch: ((Branch) -> Void)? = nil
   @ViewBuilder let stepContent: (WorkflowStepDefinition) -> StepContent
 
   var body: some View {
-    let shared = orderedSteps(for: nil)
+    let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
     let splitIndex = shared.firstIndex { $0.kind == .splitByPlatform }
     let prefix = Array(shared.prefix(splitIndex ?? shared.count))
     // Older versions can have more shared steps following the split. These depend
@@ -26,7 +31,7 @@ struct WorkflowGraphView<StepContent: View>: View {
       let jobWidth = min(308, max(minimumWidth, (available - (splitIndex == nil ? 0 : splitWidth + inputGap)) / 2))
       ScrollView([.horizontal, .vertical]) {
         HStack(spacing: 0) {
-          job(title: "Shared steps", icon: "square.stack", steps: prefix, platform: nil)
+          job(title: "Shared steps", icon: "square.stack", steps: prefix, branch: nil)
             .frame(width: jobWidth)
             .graphAnchor(.shared)
 
@@ -37,20 +42,20 @@ struct WorkflowGraphView<StepContent: View>: View {
               .padding(.leading, inputGap)
           }
 
-          if !platforms.isEmpty || !tail.isEmpty {
+          if !branches.isEmpty || !tail.isEmpty {
             VStack(spacing: 20) {
               if !tail.isEmpty {
-                job(title: "After split", icon: "arrow.right", steps: tail, platform: nil, canAdd: false)
+                job(title: "After split", icon: "arrow.right", steps: tail, branch: nil, canAdd: false)
                   .frame(width: jobWidth)
                   .graphAnchor(.continuation)
               }
-              ForEach(platforms) { platform in
+              ForEach(branches) { branch in
                 job(
-                  title: platform.displayName, icon: platform.symbolName,
-                  steps: orderedSteps(for: platform), platform: platform
+                  title: branch.title, icon: branch.platform.symbolName,
+                  steps: branch.steps, branch: branch
                 )
                 .frame(width: jobWidth)
-                .graphAnchor(.platform(platform))
+                .graphAnchor(.branch(branch.id))
               }
             }
             .padding(.leading, outputGap)
@@ -63,6 +68,20 @@ struct WorkflowGraphView<StepContent: View>: View {
         }
         .padding(inset)
         .frame(minWidth: viewport.size.width, minHeight: viewport.size.height)
+        .contentShape(Rectangle())
+        .contextMenu {
+          if let addStep {
+            Menu("Add Step", systemImage: "plus") {
+              Button("Shared Steps…", systemImage: "square.stack") { addStep(nil) }
+              ForEach(branches) { branch in
+                Button("\(branch.title)…", systemImage: branch.platform.symbolName) { addStep(branch) }
+              }
+            }
+          }
+          if let addPlatform {
+            Button("Add Platform…", systemImage: "arrow.triangle.branch", action: addPlatform)
+          }
+        }
       }
       .background {
         Canvas { context, size in
@@ -79,13 +98,20 @@ struct WorkflowGraphView<StepContent: View>: View {
     }
   }
 
-  private func orderedSteps(for platform: PublishingPlatform?) -> [WorkflowStepDefinition] {
-    steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+  @ViewBuilder
+  private func branchActions(_ branch: Branch) -> some View {
+    Button("Add Step…", systemImage: "plus") { addStep?(branch) }
+    if !branch.isPrefix, let setAlias {
+      Button(branch.alias == nil ? "Add Alias…" : "Edit Alias…", systemImage: "tag") { setAlias(branch) }
+    }
+    if let rewrite = branch.rewrite, let editDestination {
+      Button("Edit Destination…", systemImage: "pencil") { editDestination(rewrite) }
+    }
   }
 
   private func job(
     title: String, icon: String, steps: [WorkflowStepDefinition],
-    platform: PublishingPlatform?, canAdd: Bool = true
+    branch: Branch?, canAdd: Bool = true
   ) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 8) {
@@ -93,6 +119,9 @@ struct WorkflowGraphView<StepContent: View>: View {
           .frame(width: 18)
         Text(title)
           .font(.headline)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+          .help(title)
         Text("\(steps.count)")
           .font(.caption.monospacedDigit().weight(.medium))
           .foregroundStyle(.secondary)
@@ -101,24 +130,49 @@ struct WorkflowGraphView<StepContent: View>: View {
           .background(.quaternary, in: Capsule())
         Spacer(minLength: 0)
         if canAdd, let addStep {
-          Button { addStep(platform) } label: {
-            Image(systemName: "plus")
-              .frame(width: 22, height: 22)
-              .contentShape(Rectangle())
+          if let branch {
+            Menu {
+              branchActions(branch)
+            } label: {
+              Image(systemName: "plus").frame(width: 22, height: 22)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Actions for \(title)")
+            .accessibilityLabel("Actions for \(title)")
+          } else {
+            Button { addStep(nil) } label: {
+              Image(systemName: "plus").frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Add shared step")
+            .accessibilityLabel("Add shared step")
           }
-          .buttonStyle(.plain)
-          .foregroundStyle(.secondary)
-          .help(platform.map { "Add step to \($0.displayName)" } ?? "Add shared step")
-          .accessibilityLabel("Add step to \(title)")
         }
       }
       .padding(.leading, 14)
       .padding(.trailing, 8)
-      .frame(height: 38)
+      .padding(.vertical, 6)
+      .frame(minHeight: 38)
       .background(.secondary.opacity(0.07))
       .contextMenu {
         if canAdd, let addStep {
-          Button("Add Step…", systemImage: "plus") { addStep(platform) }
+          if let branch {
+            branchActions(branch)
+          } else {
+            Button("Add Step…", systemImage: "plus") { addStep(nil) }
+          }
+          if let addPlatform {
+            Button("Add Platform…", systemImage: "arrow.triangle.branch", action: addPlatform)
+          }
+          if let branch, !branch.isPrefix, let deleteBranch {
+            Divider()
+            Button("Delete \(branch.title)…", systemImage: "trash", role: .destructive) {
+              deleteBranch(branch)
+            }
+          }
         }
       }
 
@@ -129,7 +183,7 @@ struct WorkflowGraphView<StepContent: View>: View {
         }
         if steps.isEmpty {
           if canAdd, let addStep {
-            Button("Add Step…", systemImage: "plus") { addStep(platform) }
+            Button("Add Step…", systemImage: "plus") { addStep(branch) }
               .buttonStyle(.borderless)
               .frame(height: 34)
           } else {
@@ -150,7 +204,7 @@ struct WorkflowGraphView<StepContent: View>: View {
 }
 
 private enum GraphNode: Hashable {
-  case shared, split, continuation, platform(PublishingPlatform)
+  case shared, split, continuation, branch(WorkflowGraphBuilder.Branch.ID)
 }
 
 private struct GraphAnchors: PreferenceKey {
@@ -177,6 +231,18 @@ private struct GraphConnections: View {
       var lines = Path()
       var ports = Path()
       for (node, frame) in frames where node != .shared {
+        // Route sibling posts from their common platform card when present.
+        if case .branch(let id) = node, id.rewriteID != nil,
+           let prefix = frames[.branch(.init(platform: id.platform, rewriteID: nil))] {
+          let start = CGPoint(x: prefix.minX, y: prefix.midY)
+          let end = CGPoint(x: frame.minX, y: frame.midY)
+          lines.move(to: start)
+          lines.addLine(to: CGPoint(x: start.x - 14, y: start.y))
+          lines.addLine(to: CGPoint(x: start.x - 14, y: end.y))
+          lines.addLine(to: end)
+          ports.addEllipse(in: CGRect(x: end.x - 3, y: end.y - 3, width: 6, height: 6))
+          continue
+        }
         let source = node == .split ? shared : frames[.split] ?? shared
         let start = CGPoint(x: source.maxX, y: source.midY)
         let end = CGPoint(x: frame.minX, y: frame.midY)

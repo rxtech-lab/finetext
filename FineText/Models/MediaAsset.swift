@@ -132,6 +132,10 @@ enum MediaAssetSource: String, CaseIterable, Codable, Sendable {
     baseDirectory.appending(path: relativeFilePath)
   }
 
+  func captionURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> URL {
+    localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension("srt")
+  }
+
   func fileExists(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> Bool {
     FileManager.default.fileExists(atPath: localURL(in: baseDirectory).path)
   }

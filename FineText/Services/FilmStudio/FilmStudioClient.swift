@@ -29,6 +29,10 @@ struct FilmStudioClip: Sendable {
   let duration: Double?
   var width: Int?
   var height: Int?
+  var script: String?
+  var settings: FilmRenderSettings?
+  var brief: String?
+  var isCutaway: Bool { kind == .image || (kind == .video && sourceID.hasPrefix("video:")) }
 }
 
 enum FilmStudioJobState: String, Codable, Sendable {
@@ -452,13 +456,15 @@ final class FilmStudioClient: Sendable {
 
   private static let sequenceTools = ["sequence_create", "sequence_add_clip", "sequence_render"]
 
-  func generateVideo(filmID: String?, composition: FilmStudioComposition) async throws -> FilmStudioMediaResponse {
-    let film = try await document(filmID, requiring: ["footage_create", "footage_update"] + Self.sequenceTools)
+  func generateVideo(filmID: String?, composition: FilmStudioComposition,
+                     audio: [FilmStudioClip] = []) async throws -> FilmStudioMediaResponse {
+    let tools = ["footage_create", "footage_update"] + Self.sequenceTools
+    let film = try await document(filmID, requiring: composition.cuts.isEmpty ? tools : tools + ["sequence_add_track"])
     return try await renderQueue.enqueue(label: film.id) {
       let item = try await self.createItem("remotion", in: film, fields: [
         "prompt": composition.instructions, "text": composition.script,
         "durationSeconds": composition.seconds, "compositionWidth": composition.width,
-        "compositionHeight": composition.height, "compositionFps": FilmStudioComposition.fps,
+        "compositionHeight": composition.height, "compositionFps": composition.fps,
         "compositionSource": try composition.source()
       ])
       guard let source = item.source, source.hasPrefix("remotion:") else {
@@ -467,55 +473,82 @@ final class FilmStudioClient: Sendable {
       let video = FilmStudioClip(kind: .video, filmID: film.id, sourceID: source,
                                  duration: Double(composition.seconds))
       return try await self.render(film, title: "FineText " + composition.mode.title, video: video,
-        audio: [], width: composition.width, height: composition.height)
+        audio: audio, width: composition.width, height: composition.height, fps: composition.fps, cuts: composition.cuts)
     }
   }
 
-  func renderSequence(video: FilmStudioClip, audio: [FilmStudioClip], title: String) async throws -> FilmStudioMediaResponse {
-    guard audio.allSatisfy({ $0.filmID == video.filmID }) else {
-      throw FilmStudioError.toolError("Choose video and audio from the same film.")
+  func renderSequence(video: FilmStudioClip, audio: [FilmStudioClip], title: String,
+                      settings: FilmRenderSettings = FilmRenderSettings(),
+                      visuals: [FilmStudioClip] = []) async throws -> FilmStudioMediaResponse {
+    let editable = video.sourceID.hasPrefix("remotion:")
+    let film = try await document(video.filmID, requiring: editable ? ["footage_get"] + Self.sequenceTools : Self.sequenceTools)
+    var size = (video.width, video.height)
+    var sourceFPS = video.settings?.fps
+    var editList: [MotionCut] = []
+    if editable {
+      let id = String(video.sourceID.dropFirst("remotion:".count))
+      let item = try await transport.callTool(name: "footage_get", arguments: ["film": film.id, "footage_id": id])
+      size = (item["compositionWidth"].flatMap(Int.init), item["compositionHeight"].flatMap(Int.init))
+      sourceFPS = item["compositionFps"].flatMap(Int.init) ?? sourceFPS
+      editList = try MotionCut.read(source: item["compositionSource"] ?? "",
+        visuals: visuals.filter { $0.filmID == video.filmID }, seconds: video.duration ?? 0)
     }
-    if video.sourceID.hasPrefix("video:") {
-      guard let width = video.width, let height = video.height, width > 0, height > 0 else {
-        throw FilmStudioError.toolError("Missing video dimensions for the selected take.")
-      }
-      let film = try await document(video.filmID, requiring: Self.sequenceTools)
-      return try await renderQueue.enqueue(label: film.id) {
-        try await self.render(film, title: title, video: video, audio: audio, width: width, height: height)
-      }
+    guard let sourceWidth = size.0, let sourceHeight = size.1 else {
+      throw FilmStudioError.toolError("Missing video dimensions for the selected take.")
     }
-    let film = try await document(video.filmID, requiring: ["footage_get"] + Self.sequenceTools)
-    let id = String(video.sourceID.dropFirst("remotion:".count))
-    let item = try await transport.callTool(name: "footage_get", arguments: ["film": film.id, "footage_id": id])
-    guard let width = item["compositionWidth"].flatMap(Int.init),
-          let height = item["compositionHeight"].flatMap(Int.init) else {
-      throw FilmStudioError.toolError("Couldn’t read the size of the Film Studio composition.")
-    }
+    let (width, height) = try settings.dimensions(width: sourceWidth, height: sourceHeight)
+    let fps = settings.fps ?? sourceFPS ?? 30
+    let cuts = editList
     return try await renderQueue.enqueue(label: film.id) {
-      try await self.render(film, title: title, video: video, audio: audio, width: width, height: height)
+      try await self.render(film, title: title, video: video, audio: audio, width: width, height: height,
+                            fps: fps, cuts: cuts)
     }
   }
 
   private func render(_ film: FilmStudioDocument, title: String, video: FilmStudioClip,
-                      audio: [FilmStudioClip], width: Int, height: Int) async throws -> FilmStudioMediaResponse {
+                      audio: [FilmStudioClip], width: Int, height: Int, fps: Int,
+                      cuts: [MotionCut]) async throws -> FilmStudioMediaResponse {
+    guard audio.allSatisfy({ $0.filmID == film.id }) else {
+      throw FilmStudioError.toolError("Choose video and audio from the same film.")
+    }
     try Task.checkCancellation()
     let sequence = try await transport.callTool(name: "sequence_create", arguments: [
-      "film": film.id, "name": title, "width": width, "height": height, "fps": FilmStudioComposition.fps
+      "film": film.id, "name": title, "width": width, "height": height, "fps": fps
     ])
     guard let id = sequence["id"], !id.isEmpty else { throw FilmStudioError.toolError("Missing Film Studio sequence ID.") }
+    // Film Studio inserts new video tracks below V1. Keep V1 above the
+    // full-length, opaque animation so the cutaways are actually visible.
+    var baseTrack = "V1"
+    if !cuts.isEmpty {
+      let track = try await transport.callTool(name: "sequence_add_track", arguments: [
+        "film": film.id, "sequence_id": id, "kind": "video"
+      ])
+      guard let trackID = track["track_id"], !trackID.isEmpty else { throw MotionCut.invalid }
+      baseTrack = trackID
+    }
     for clip in [video] + audio {
-      let track = clip.kind == .video ? "V1" : clip.kind == .music ? "A2" : "A1"
+      let track = clip.kind == .video ? baseTrack : clip.kind == .music ? "A2" : "A1"
       var args: [String: any Sendable] = ["film": film.id, "sequence_id": id, "source_id": clip.sourceID,
                                           "track": track, "start": 0]
       if let duration = video.duration { args["duration"] = min(duration, clip.duration ?? duration) }
       _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
+    }
+    for cut in cuts {
+      try Task.checkCancellation()
+      _ = try await transport.callTool(name: "sequence_add_clip", arguments: [
+        "film": film.id, "sequence_id": id, "source_id": cut.source, "track": "V1",
+        "start": cut.start, "duration": cut.end - cut.start
+      ])
     }
     try Task.checkCancellation()
     do {
       let result = try await transport.callTool(name: "sequence_render", arguments: [
         "film": film.id, "sequence_id": id, "format": "mp4"
       ])
-      return try media(result, pathKey: "path", film: film, item: id, source: audio.isEmpty ? video.sourceID : nil)
+      var response = try media(result, pathKey: "path", film: film, item: id, source: video.sourceID)
+      response.width = response.width ?? width
+      response.height = response.height ?? height
+      return response
     } catch FilmStudioError.mcpUnavailable(let detail) {
       throw FilmStudioError.localRenderInterrupted(filmID: film.id, itemID: id, reason: detail)
     }
@@ -594,6 +627,7 @@ final class FilmStudioClient: Sendable {
     narrationVolume: Float = 1.0,
     musicVolume: Float = 0.2,
     trimEndSeconds: Double? = nil,
+    settings: FilmRenderSettings = FilmRenderSettings(),
     outputURL: URL
   ) async throws -> URL {
     let composition = AVMutableComposition()
@@ -607,10 +641,24 @@ final class FilmStudioClient: Sendable {
     }
     let range = CMTimeRange(start: .zero, duration: targetDuration)
 
-    if let sourceVideo = try await videoAsset.loadTracks(withMediaType: .video).first,
-       let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
-      try compVideo.insertTimeRange(range, of: sourceVideo, at: .zero)
+    guard let sourceVideo = try await videoAsset.loadTracks(withMediaType: .video).first,
+          let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+      throw FilmStudioError.toolError("Choose a file with a video track.")
     }
+    try compVideo.insertTimeRange(range, of: sourceVideo, at: .zero)
+    let transform = try await sourceVideo.load(.preferredTransform)
+    let naturalSize = try await sourceVideo.load(.naturalSize)
+    let bounds = CGRect(origin: .zero, size: naturalSize).applying(transform)
+    let (width, height) = try settings.dimensions(width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()))
+    let scale = CGAffineTransform(scaleX: CGFloat(width) / bounds.width, y: CGFloat(height) / bounds.height)
+    let origin = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY)
+    var layer = AVVideoCompositionLayerInstruction.Configuration(assetTrack: compVideo)
+    layer.setTransform(transform.concatenating(origin).concatenating(scale), at: .zero)
+    let instruction = AVVideoCompositionInstruction(configuration: .init(
+      layerInstructions: [AVVideoCompositionLayerInstruction(configuration: layer)], timeRange: range))
+    let picture = AVVideoComposition(configuration: .init(
+      frameDuration: CMTime(value: 1, timescale: CMTimeScale(settings.fps ?? 30)),
+      instructions: [instruction], renderSize: CGSize(width: width, height: height)))
 
     var audioParams: [AVMutableAudioMixInputParameters] = []
 
@@ -651,6 +699,7 @@ final class FilmStudioClient: Sendable {
       throw FilmStudioError.toolError("Could not initialize AVAssetExportSession.")
     }
     exporter.audioMix = audioMix
+    exporter.videoComposition = picture
     try await exporter.export(to: outputURL, as: .mov)
     return outputURL
   }

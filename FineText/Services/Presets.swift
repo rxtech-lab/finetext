@@ -133,6 +133,9 @@ enum PresetNode: Codable, Hashable, Sendable, Identifiable {
 
 struct PresetCatalog: Codable, Hashable, Sendable {
   static let supportedSchemaVersion = 1
+  static let bundled: PresetCatalog = Bundle.main.url(forResource: "presets", withExtension: "json")
+    .flatMap { try? Data(contentsOf: $0) }.flatMap { try? decode($0) }
+    ?? PresetCatalog(schemaVersion: 1, version: "empty", items: [])
 
   let schemaVersion: Int
   let version: String
@@ -289,6 +292,7 @@ enum StructuredOutput {
 
   private(set) var catalog: PresetCatalog
   private(set) var entries: [PresetEntry]
+  let bundledEntries: [PresetEntry]
   private(set) var isRefreshing = false
   private(set) var lastChecked: Date?
   private(set) var lastError: String?
@@ -304,6 +308,7 @@ enum StructuredOutput {
     self.session = session
     let cached = (try? Data(contentsOf: cacheURL)).flatMap { try? PresetCatalog.decode($0) }
     let fallback = bundled.flatMap { try? Data(contentsOf: $0) }.flatMap { try? PresetCatalog.decode($0) }
+    bundledEntries = fallback?.entries ?? []
     let catalog = cached ?? fallback ?? PresetCatalog(schemaVersion: 1, version: "empty", items: [])
     self.catalog = catalog
     entries = catalog.entries

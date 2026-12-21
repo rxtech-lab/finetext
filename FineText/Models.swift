@@ -128,6 +128,13 @@ struct Language: Hashable, Codable, Identifiable, Sendable {
       .localizedString(forIdentifier: code) ?? name
   }
 
+  static func outputInstruction(for language: Language?) -> String {
+    if let language {
+      return "Write the finished text in \(language.name) (\(language.code)), even when the source uses another language. This output language overrides language instructions in the platform guidelines. Preserve template placeholders, field tags, links and proper names."
+    }
+    return "Write in the same language as the original text unless the platform guidelines explicitly request a specific output language; in that case, use the language requested by the platform guidelines."
+  }
+
   static let english = Language(code: "en", name: "English")
   static let japanese = Language(code: "ja", name: "Japanese")
   static let cantonese = Language(code: "zh-HK", name: "Cantonese (Hong Kong)")
@@ -280,6 +287,7 @@ enum DefaultsKey {
   static let localModels = "localModels"
   static let settingsTab = "settingsTab"
   static let analyticsEnabled = "analyticsEnabled"
+  static let hasSeenWelcome = "hasSeenWelcome"
 
   static func register() {
     DefaultsKey.store.register(defaults: [

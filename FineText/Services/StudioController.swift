@@ -45,6 +45,13 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   }
 }
 
+extension Workspace {
+  func rewritePresets(for platform: PublishingPlatform?, presetID: String?) -> RewritePresets {
+    RewritePresets(platform: platform, presetID: presetID, catalog: presets.catalog,
+                   bundled: presets.bundledEntries, preferredTone: { preferences.tone(for: $0) })
+  }
+}
+
 /// Central `@Observable` controller for FineText's full desktop workspace.
 /// Separates draft/flow/publishing/insights state from the compact menu bar `Workspace`.
 @MainActor @Observable final class StudioController {
@@ -107,6 +114,9 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     let liveExecutor = LiveWorkflowStepExecutor(
       filmStudio: filmStudio,
       evidence: .live { Keychain.get(account: EvidenceClient.keyAccount) },
+      rewritePresets: { step in
+        workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
+      },
       textGenerator: { [weak workspace] prompt, modelRef in
         guard let workspace else { return ("", nil, nil) }
         return try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: modelRef)
@@ -315,6 +325,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   @discardableResult
   func saveNewVersion(of workflow: Workflow, steps: [WorkflowStepDefinition], changeNote: String) -> WorkflowVersion? {
+    let previousPlatforms = workflow.targetPlatforms
     let nextNum = workflow.currentVersionNumber + 1
     let version = WorkflowVersion(
       workflowID: workflow.id,
@@ -327,6 +338,15 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
       try context.transaction {
         workflow.versions.append(version)
         workflow.currentVersionNumber = nextNum
+        let removed = Set(previousPlatforms).subtracting(version.targetPlatforms)
+        if !removed.isEmpty {
+          for draft in drafts where draft.selectedWorkflowID == workflow.id && !draft.isArchived {
+            draft.removeFlowPlatforms(removed)
+          }
+        }
+        if let draft = activeDraft, draft.selectedWorkflowID == workflow.id {
+          draft.enabledPlatforms += version.targetPlatforms.filter { !previousPlatforms.contains($0) }
+        }
         workflow.updatedAt = .now
       }
     } catch {
@@ -408,8 +428,18 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
       showOverlay(WorkflowEngineError.temporaryStorageBlocksExternalOperation.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
       return
     }
+    if scope == .incomplete {
+      guard activeRun?.id == run.id, activeDraft?.id == draft.id, let workflow = selectedWorkflow else { return }
+      do {
+        try workflowEngine.extendRun(run, draft: draft, workflow: workflow)
+      } catch {
+        showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+        return
+      }
+    }
     let message: String = switch scope {
     case .resume: "Resuming \(run.workflowName)…"
+    case .incomplete: "Running incomplete steps…"
     case .failedOnly: "Retrying failed steps…"
     case .step(let id): "Rerunning \(run.frozenSteps.first { $0.id == id }?.displayLabel ?? "step")…"
     }
@@ -507,42 +537,42 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     let order = Dictionary(uniqueKeysWithValues: PublishingPlatform.allCases.enumerated().map { ($1, $0) })
     return compositions
       .filter { $0.draftID == draft.id && $0.runID == runID }
-      .sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
+      .sorted {
+        if $0.platform == $1.platform { return $0.destinationName.localizedStandardCompare($1.destinationName) == .orderedAscending }
+        return (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99)
+      }
   }
 
   func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone) async {
-    showOverlay("Rewriting \(composition.platform.displayName) caption…", symbol: "wand.and.sparkles", isWorking: true)
-    let presetEntry = workspace.presets.entry(id: presetID)
-    let presetPrompt = presetEntry?.preset.template ?? "Rewrite for \(composition.platform.displayName) in a \(tone.rawValue) tone."
+    showOverlay("Rewriting \(composition.destinationName) caption…", symbol: "wand.and.sparkles", isWorking: true)
+    let presets = workspace.rewritePresets(for: composition.platform, presetID: presetID)
     let resolvedFormat = PlatformFormattingPolicy.preferredFormat(
       for: composition.platform,
-      presetID: presetID,
-      presetTemplate: presetEntry?.preset.template
+      presetID: presets.selected?.id,
+      presetTemplate: presets.selected?.preset.template
     )
-    let formattingInstruction = PlatformFormattingPolicy.promptInstruction(
-      for: resolvedFormat,
-      platformName: composition.platform.displayName
-    )
-    let prompt = """
-    Rewrite ONLY this \(composition.platform.displayName) caption using tone \(tone.rawValue).
-    \(formattingInstruction)
-    Guidelines: \(presetPrompt)
-    Return only the updated caption.
-
-    \(composition.caption)
-    """
-    let generated = try? await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: nil)
-    composition.prepareForEdit()
-    if let text = generated?.text, !text.trimmed.isEmpty {
-      composition.caption = PlatformFormattingPolicy.normalizeOutput(Prompts.clean(text), for: resolvedFormat)
-    } else {
-      let normalized = PlatformFormattingPolicy.normalizeOutput(composition.caption, for: resolvedFormat)
-      composition.caption = "[\(tone.rawValue.capitalized)] \(normalized)"
+    let source = composition.caption
+    let prompt = presets.prompt(for: source, platform: composition.platform,
+                                tone: tone, format: resolvedFormat)
+    let caption: String
+    do {
+      let generated = try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: nil)
+      caption = PlatformFormattingPolicy.normalizeOutput(Prompts.clean(generated.text), for: resolvedFormat)
+      guard !caption.trimmed.isEmpty else { throw APIError.empty }
+    } catch {
+      showOverlay("Rewrite failed. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
+      return
     }
-    composition.lastPresetID = presetID
+    guard composition.caption == source else {
+      showOverlay("Caption changed during rewrite. Your edits were kept.", symbol: "info.circle")
+      return
+    }
+    composition.prepareForEdit()
+    composition.caption = caption
+    composition.lastPresetID = presets.selected?.id
     try? context.save()
     reloadAll()
-    showOverlay("Updated \(composition.platform.displayName) caption (media unchanged)", symbol: "checkmark.circle")
+    showOverlay("Updated \(composition.destinationName) caption (media unchanged)", symbol: "checkmark.circle")
   }
 
   func publishSelected(_ selected: [(composition: PlatformComposition, accountID: UUID)]) async {
@@ -559,7 +589,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     for (comp, accountID) in selected {
       guard comp.accountID == accountID,
             let account = accounts.publishingAccount(for: comp.platform, id: accountID) else {
-        failures.append("\(comp.platform.displayName): no connected account")
+        failures.append("\(comp.destinationName): no connected account")
         continue
       }
       let attached = mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
@@ -575,10 +605,10 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
         if post != nil || attempt.state == .published {
           successCount += 1
         } else if let msg = attempt.errorMessage {
-          failures.append("\(comp.platform.displayName): \(msg)")
+          failures.append("\(comp.destinationName): \(msg)")
         }
       } catch {
-        failures.append("\(comp.platform.displayName): \(error.localizedDescription)")
+        failures.append("\(comp.destinationName): \(error.localizedDescription)")
       }
     }
 
