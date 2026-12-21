@@ -13,7 +13,7 @@ FineText is a native Mac menu bar app for polishing your words and creating visu
 
 ## Writing checks
 
-Choose **Editor → Check Writing** for one draft or **Flows → Add Step → Text** to reuse a check. Choose a text model in the sheet or step inspector. The model receives the draft and any retrieved excerpts.
+Choose **Drafts → Check Writing** for one draft or **Flows → Add Step → Text** to reuse a check. Choose a text model in the sheet or step inspector. The model receives the draft and any retrieved excerpts.
 
 - **Grammar Fix** suggests changes to spelling, grammar and punctuation.
 - **Web Check** compares claims with search excerpts. **News Check** uses coverage from the past month.

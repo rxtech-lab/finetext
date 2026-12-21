@@ -5,41 +5,41 @@ struct NewTextView: View {
   @State private var checkWriting = false
   @State private var showAddTemporaryBranch = false
 
+  @State private var showFlow = false
+  let draft: ContentDraft
+  let onDelete: () -> Void
+
   var body: some View {
-    if let draft = studio.activeDraft {
+    GeometryReader { geometry in
+      let compact = geometry.size.width < 740
       HSplitView {
-        editor(for: draft)
+        editor(compact: compact)
           .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
-        inspector(for: draft)
-          .frame(minWidth: 280, idealWidth: 310, maxWidth: 380, maxHeight: .infinity)
-      }
-      .id(draft.id)
-      .sheet(isPresented: $checkWriting) { WritingCheckSheet(draft: draft) }
-      .sheet(isPresented: $showAddTemporaryBranch) {
-        AddTemporaryBranchSheet { override in
-          var branches = draft.temporaryBranches
-          branches.removeAll { $0.platform == override.platform }
-          branches.append(override)
-          draft.temporaryBranches = branches
-          if !draft.enabledPlatforms.contains(override.platform) {
-            draft.enabledPlatforms.append(override.platform)
-          }
-          studio.saveDraft(draft, successMessage: "Added \(override.platform.displayName) to this draft")
+        if !compact {
+          inspector(for: draft)
+            .frame(minWidth: 280, idealWidth: 310, maxWidth: 380, maxHeight: .infinity)
         }
       }
-    } else {
-      ContentUnavailableView {
-        Label("No Draft Open", systemImage: "doc.text")
-      } description: {
-        Text("Open a saved draft or start a new one.")
-      } actions: {
-        Button("Browse Drafts") { studio.selectedDestination = .drafts }
+    }
+    .sheet(isPresented: $checkWriting) { WritingCheckSheet(draft: draft) }
+    .sheet(isPresented: $showFlow) {
+      VStack(spacing: 0) {
+        HStack {
+          Text(draft.displayTitle).font(.headline).lineLimit(1)
+          Spacer()
+          Button("Done") { showFlow = false }
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding()
+        Divider()
+        inspector(for: draft)
       }
+      .frame(width: 380, height: 580)
     }
   }
 
-  private func editor(for draft: ContentDraft) -> some View {
-    @Bindable var draft = draft
+  private func editor(compact: Bool) -> some View {
+    @Bindable var draft = self.draft
 
     return VStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 16) {
@@ -51,6 +51,20 @@ struct NewTextView: View {
           Spacer()
           Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
             .disabled(draft.plainText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
+          if compact {
+            Button("Flow", systemImage: "arrow.triangle.branch") { showFlow = true }
+          }
+          Menu {
+            Text("Updated \(draft.updatedAt.formatted(date: .long, time: .shortened))")
+            Button("Export Markdown…") { studio.exportDraft(draft) }
+            Divider()
+            Button("Delete Draft", role: .destructive, action: onDelete)
+          } label: {
+            Label("Draft Actions", systemImage: "ellipsis.circle")
+          }
+          .menuIndicator(.hidden)
+          .labelStyle(.iconOnly)
+          .help("Draft actions")
         }
 
         TextField("Draft title", text: $draft.title)
@@ -65,7 +79,7 @@ struct NewTextView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
-      .padding(.horizontal, 36)
+      .padding(.horizontal, 24)
       .padding(.top, 32)
       .padding(.bottom, 16)
       .frame(maxWidth: 800)
@@ -79,9 +93,6 @@ struct NewTextView: View {
         Spacer()
         if studio.activeRun?.draftID == draft.id {
           Button("Review Results") { studio.selectedDestination = .composer }
-        }
-        if !studio.storageHealth.isPersistent {
-          Button("Export Draft") { studio.exportDraft(draft) }
         }
         Button("Save Draft") { studio.saveDraft(draft) }
           .keyboardShortcut("s", modifiers: .command)
@@ -106,6 +117,10 @@ struct NewTextView: View {
     return VStack(spacing: 0) {
       ScrollView {
         VStack(alignment: .leading, spacing: 20) {
+          if let run = studio.activeRun, run.draftID == draft.id {
+            latestRun(run)
+            Divider()
+          }
           flowPicker(for: draft)
 
           if !shared.isEmpty {
@@ -186,6 +201,43 @@ struct NewTextView: View {
       .frame(minHeight: 66)
     }
     .background(Color(nsColor: .windowBackgroundColor))
+    .sheet(isPresented: $showAddTemporaryBranch) {
+      AddTemporaryBranchSheet { override in
+        var branches = draft.temporaryBranches
+        branches.removeAll { $0.platform == override.platform }
+        branches.append(override)
+        draft.temporaryBranches = branches
+        if !draft.enabledPlatforms.contains(override.platform) {
+          draft.enabledPlatforms.append(override.platform)
+        }
+        studio.saveDraft(draft, successMessage: "Added \(override.platform.displayName) to this draft")
+      }
+    }
+  }
+
+  private func latestRun(_ run: WorkflowRun) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Latest Run").font(.headline)
+      Text("\(run.workflowName) v\(run.workflowVersionNumber)")
+        .font(.callout)
+      ProgressView(value: Double(run.completedStepCount), total: Double(max(1, run.totalActiveStepCount)))
+      Text("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete")
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+      HStack {
+        if [.interrupted, .paused, .stopped, .failed].contains(run.status) {
+          Button("Resume Flow") {
+            showFlow = false
+            Task { await studio.resumeRun(run) }
+          }
+          .disabled(studio.isExecutingFlow)
+        }
+        Button("Inspect Flow Run") {
+          studio.selectedWorkflowID = run.workflowID
+          studio.selectedDestination = .flows
+        }
+      }
+    }
   }
 
   private func flowPicker(for draft: ContentDraft) -> some View {

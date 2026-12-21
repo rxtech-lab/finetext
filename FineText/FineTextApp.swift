@@ -43,7 +43,7 @@ import SwiftUI
     // Optional launch argument for deterministic UI screenshots in testing/verification
     if let idx = args.firstIndex(of: "-FineTextDestination"),
        idx + 1 < args.count,
-       let dest = StudioDestination(rawValue: args[idx + 1]) {
+       let dest = StudioDestination(rawValue: args[idx + 1] == "newText" ? "drafts" : args[idx + 1]) {
       studio.selectedDestination = dest
     }
     let updaterInstance = AppUpdater()
@@ -304,7 +304,7 @@ import SwiftUI
     let targets: [(StudioDestination, String)] = FineTextSession.current == .empty ? [
       (.flows, "flows"), (.accounts, "accounts"),
     ] : [
-      (.newText, "01-new-text"),
+      (.drafts, "01-new-text"),
       (.flows, "02-flow-editor"),
       (.composer, "03-composer"),
       (.published, "04-published"),

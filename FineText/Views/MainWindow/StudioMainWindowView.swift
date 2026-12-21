@@ -109,7 +109,6 @@ struct StudioMainWindowView: View {
     @Bindable var studio = studio
     return List(selection: $studio.selectedDestination) {
       Section("Workspace") {
-        sidebarItem(.newText)
         sidebarItem(.drafts, count: studio.drafts.count)
         sidebarItem(.flows, count: studio.activeWorkflows.count)
         sidebarItem(.mediaLibrary, count: studio.mediaAssets.count)
@@ -161,8 +160,6 @@ struct StudioMainWindowView: View {
   @ViewBuilder
   private var destinationContent: some View {
     switch studio.selectedDestination {
-    case .newText:
-      NewTextView()
     case .drafts:
       DraftsView()
     case .menuBarHistory:

@@ -68,7 +68,7 @@ struct DeepLinkMenuLabel: View {
         case .rewrite:
           workspace.route = nil
           workspace.tab = .rewrite
-          studio.selectedDestination = .newText
+          studio.selectedDestination = .drafts
           openWindow(id: AppNavigation.workspaceID)
         case .agent:
           openWindow(id: AppNavigation.agentWindowID)

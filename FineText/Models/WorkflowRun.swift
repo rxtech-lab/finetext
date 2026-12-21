@@ -86,7 +86,7 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     stepResults.filter { $0.state == .failed && canRerunStep($0.stepID) }
   }
 
-  /// Isolated execution consumes the saved parent outputs and never runs prerequisites.
+  /// Reruns start with saved input and never restart earlier prerequisites.
   func canRerunStep(_ id: UUID) -> Bool {
     guard let target = result(for: id), activeSteps.contains(where: { $0.id == id }),
           target.state != .running else { return false }

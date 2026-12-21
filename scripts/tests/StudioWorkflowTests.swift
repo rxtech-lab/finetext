@@ -1118,6 +1118,8 @@ actor SendCounter {
     let cards = WorkflowGraphBuilder.branches(for: [.x, .linkedin], in: steps)
     precondition(cards.map(\.steps) == [[prefix], [long, follow], [short], [article], []])
     precondition(cards.filter(\.isPrefix).map(\.steps) == [[prefix]])
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: follow.id, to: long, in: steps) == nil)
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: follow.id, to: short, in: steps) == nil)
     precondition(Set(cards.map(\.id)).count == cards.count)
     precondition(cards[1].title.contains("x.long post") && cards[2].title.contains("x.shortpost"))
     let unnamed = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x)
@@ -1342,18 +1344,54 @@ actor SendCounter {
     let before = await executor.executedStepIDs.count
     try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .failedOnly)
     let retries = await executor.executedStepIDs.dropFirst(before)
-    precondition(Array(retries) == [rewrite.id] && failed.externalJobID == nil && failed.state == .completed)
-    precondition(run.status == .paused && run.result(for: compose.id)?.state == .waiting)
+    precondition(Array(retries) == [rewrite.id, compose.id] && failed.externalJobID == nil && failed.state == .completed)
+    precondition(run.status == .completed && run.result(for: compose.id)?.state == .completed)
     precondition(untouched.caption == "Manual edit")
     try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(run.status == .completed)
     let count = await executor.executedStepIDs.count
     try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
     let calls = await executor.executedStepIDs.dropFirst(count)
-    precondition(Array(calls) == [rewrite.id] && run.result(for: compose.id)?.state == .outdated)
-    precondition(run.status == .paused && run.completedAt == nil && run.result(for: sibling.id)?.state == .completed)
+    precondition(Array(calls) == [rewrite.id, compose.id] && run.result(for: compose.id)?.state == .completed)
+    precondition(run.status == .completed && run.completedAt != nil && run.result(for: sibling.id)?.state == .completed)
     try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(compose.id))
     precondition(run.status == .completed)
+
+    let independent = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, orderIndex: 2, dependsOnPrevious: false)
+    let finish = WorkflowStepDefinition(kind: .compose, branchPlatform: .x, orderIndex: 3)
+    // Deliberately store the steps out of order. The row indices determine execution.
+    let mixed = [finish, independent] + steps
+    let ordered = try engine.createRun(for: draft, workflow: nil, baseSteps: mixed)
+    precondition(ordered.frozenSteps.first { $0.id == independent.id }?.usesPreviousOutput == false)
+    precondition(ordered.frozenSteps.first { $0.id == rewrite.id }?.usesPreviousOutput == true)
+    let offset = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Start", storageHealth: .persistent)
+    let sequence = await executor.executedStepIDs.dropFirst(offset).filter { $0 != sibling.id }
+    precondition(sequence == [rewrite.id, compose.id, independent.id, finish.id])
+    precondition(ordered.result(for: finish.id)?.outputText == "[JA] Start")
+    let again = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Start", storageHealth: .persistent, scope: .step(compose.id))
+    let suffix = await executor.executedStepIDs.dropFirst(again)
+    precondition(Array(suffix) == [compose.id, independent.id, finish.id])
+    let sharedStart = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Changed", storageHealth: .persistent, scope: .step(source.id))
+    let fanout = await executor.executedStepIDs.dropFirst(sharedStart)
+    precondition(fanout.count == 5 && fanout.contains(sibling.id))
+    precondition(ordered.result(for: finish.id)?.outputText == "[JA] Changed")
+    await executor.setOffline(rewrite.id)
+    let failedStart = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Changed", storageHealth: .persistent, scope: .step(rewrite.id))
+    let attempted = await executor.executedStepIDs.dropFirst(failedStart)
+    precondition(Array(attempted) == [rewrite.id, independent.id, finish.id])
+    precondition(ordered.result(for: compose.id)?.state == .outdated && ordered.status == .failed)
+    precondition(ordered.canRerunStep(independent.id) && !ordered.canRerunStep(compose.id))
+    await executor.setOffline(nil)
+    let moved = WorkflowGraphBuilder.reorderedGroup(moving: finish.id, to: rewrite, in: mixed)!
+    precondition(moved.map(\.id) == [finish.id, rewrite.id, compose.id, independent.id])
+    precondition(moved.map(\.orderIndex) == [0, 1, 2, 3])
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: sibling.id, to: rewrite, in: mixed) == nil)
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: source.id, to: split, in: mixed) == nil)
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: finish.id, to: independent, in: moved)?.last?.id == finish.id)
 
     let fresh = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
     precondition(draft.latestRunID == fresh.id && run.id != fresh.id && run.status == .completed)
@@ -1375,8 +1413,8 @@ actor SendCounter {
     precondition(fresh.status == .interrupted)
     try await engine.execute(run: fresh, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
     precondition(fresh.result(for: rewrite.id)?.externalJobID == "job_42")
-    precondition(fresh.result(for: compose.id)?.state == .outdated && fresh.status == .paused)
-    print("PASS: fresh flow, failed-only retry, isolated rerun, dependency invalidation, stop and resume")
+    precondition(fresh.result(for: compose.id)?.state == .completed && fresh.status == .completed)
+    print("PASS: fresh flow, cascading retries, job recovery, stop and resume")
   }
 
   @MainActor static func verifyWorkspaceIsolation(in directory: URL) throws {

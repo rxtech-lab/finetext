@@ -94,13 +94,6 @@ enum WorkflowExecutionScope: Equatable {
   case incomplete
   case failedOnly
   case step(UUID)
-
-  var isTargetedRetry: Bool {
-    switch self {
-    case .resume, .incomplete: false
-    case .failedOnly, .step: true
-    }
-  }
 }
 
 enum WorkflowEngineError: LocalizedError, Sendable {
@@ -337,18 +330,22 @@ enum WorkflowEngineError: LocalizedError, Sendable {
   /// leaving unrelated completed branches completely untouched.
   func markDownstreamOutdated(in run: WorkflowRun, afterChangedStepID stepID: UUID) {
     let downstream = WorkflowGraphValidator.downstreamStepIDs(from: stepID, edges: run.frozenEdges)
-    for result in run.stepResults where downstream.contains(result.stepID) {
+    invalidateResults(in: run, ids: downstream)
+    run.updatedAt = .now
+    try? context.save()
+  }
+
+  private func invalidateResults(in run: WorkflowRun, ids: Set<UUID>) {
+    for result in run.stepResults where ids.contains(result.stepID) {
       // A delivered message is a receipt, never an instruction to send it again.
       if result.stepKind == .sendEmail && result.state == .completed { continue }
       if result.state == .completed || result.state == .needsReview {
         result.state = .outdated
       }
     }
-    run.updatedAt = .now
-    try? context.save()
   }
 
-  /// Runs or resumes a `WorkflowRun`. Never repeats already-completed steps with matching input & config hashes.
+  /// Resume reuses matching results. An explicit rerun refreshes the selected suffix even for identical inputs.
   /// Always stops at creating/updating `PlatformComposition` records — NEVER auto-publishes.
   @discardableResult
   func execute(
@@ -362,7 +359,13 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     let activeSteps = run.activeSteps
     let activeIDs = Set(activeSteps.map(\.id))
     let activeEdges = run.frozenEdges.filter { activeIDs.contains($0.fromStepID) && activeIDs.contains($0.toStepID) }
-    let orderedIDs = try WorkflowGraphValidator.topologicalOrder(steps: activeSteps, edges: activeEdges)
+    // Scheduling includes both display order and explicit dependencies. Only
+    // input edges propagate data or block a step after an upstream failure.
+    let order = WorkflowGraphBuilder.deriveEdges(from: activeSteps, orderOnly: true)
+    let schedule = activeEdges + order.filter { link in
+      !activeEdges.contains { $0.fromStepID == link.fromStepID && $0.toStepID == link.toStepID }
+    }
+    let orderedIDs = try WorkflowGraphValidator.topologicalOrder(steps: activeSteps, edges: schedule)
     let stepByID = Dictionary(uniqueKeysWithValues: activeSteps.map { ($0.id, $0) })
 
     // Ensure every active step has a StepResult row.
@@ -371,17 +374,26 @@ enum WorkflowEngineError: LocalizedError, Sendable {
       run.stepResults.append(created)
     }
 
-    let targets: Set<UUID>
+    let roots: Set<UUID>
     switch scope {
     case .resume, .incomplete:
-      targets = activeIDs
+      roots = []
     case .failedOnly:
-      targets = Set(run.retryableFailures.map(\.stepID))
+      roots = Set(run.retryableFailures.map(\.stepID))
+      guard !roots.isEmpty else { throw WorkflowEngineError.unavailableStep }
     case .step(let id):
       guard run.canRerunStep(id) else { throw WorkflowEngineError.unavailableStep }
-      targets = [id]
+      roots = [id]
     }
-    guard !targets.isEmpty else { throw WorkflowEngineError.unavailableStep }
+    var targets = roots.isEmpty ? activeIDs : roots
+    for root in roots {
+      targets.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: root, edges: schedule))
+    }
+    // Persist invalidation before starting work. A pause, failure, or review
+    // must not leave later steps showing a success from the previous attempt.
+    if !roots.isEmpty {
+      invalidateResults(in: run, ids: targets.subtracting(roots))
+    }
     var replacedMedia = Set<UUID>()
     run.completedAt = nil
     run.status = .running
@@ -419,10 +431,13 @@ enum WorkflowEngineError: LocalizedError, Sendable {
 
       let resend = step.kind == .sendEmail && result.state == .completed
       let recoveringJob = result.externalJobID != nil && [.interrupted, .needsVerification].contains(result.state)
-      if (scope.isTargetedRetry && !recoveringJob) || result.state == .outdated || result.state == .failed {
-        if scope.isTargetedRetry {
-          markDownstreamOutdated(in: run, afterChangedStepID: stepID)
-        }
+      let explicit = roots.contains(stepID)
+      // Never repeat a sent message or discard a job handle during a cascade.
+      if !explicit && !roots.isEmpty && [.interrupted, .needsVerification].contains(result.state) {
+        blockDependents(of: stepID)
+        continue
+      }
+      if (explicit && !recoveringJob) || result.state == .outdated || result.state == .failed {
         replacedMedia.formUnion(Set(result.outputMediaAssetIDs).subtracting(upstreamMediaIDs))
         result.resetForRerun()
       } else if resend {
@@ -695,7 +710,6 @@ enum WorkflowEngineError: LocalizedError, Sendable {
       run.status = .completed
       run.completedAt = .now
     } else {
-      // A targeted retry never starts waiting or outdated descendants.
       run.status = .paused
     }
     run.updatedAt = .now

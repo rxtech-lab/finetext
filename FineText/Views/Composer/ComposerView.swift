@@ -145,7 +145,7 @@ struct ComposerView: View {
       } else if studio.activeRun != nil {
         Button("Open Flows") { studio.selectedDestination = .flows }
       } else {
-        Button("Open in Editor") { studio.selectedDestination = .newText }
+        Button("Edit Draft") { studio.selectedDestination = .drafts }
         Button("Create Sample Posts") { seedQuickCompositionsFromActiveDraft() }
           .buttonStyle(.borderedProminent)
       }

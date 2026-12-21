@@ -123,7 +123,7 @@ struct MediaLibraryView: View {
           .fill(Color.secondary.opacity(0.12))
           .frame(height: 112)
         if asset.kind.isVideoCompatible {
-          VideoThumbnail(asset: asset, isInspector: false) {
+          VideoThumbnail(asset: asset, style: .grid) {
             selectedAssetID = asset.id
             previewAsset = asset
           }
@@ -212,7 +212,7 @@ struct MediaLibraryView: View {
               .fill(Color.secondary.opacity(0.12))
               .frame(height: 150)
             if asset.kind.isVideoCompatible {
-              VideoThumbnail(asset: asset, isInspector: true) {
+              VideoThumbnail(asset: asset, style: .inspector) {
                 previewAsset = asset
               }
               .frame(height: 150)
@@ -307,9 +307,11 @@ struct MediaLibraryView: View {
   }
 }
 
-private struct VideoThumbnail: View {
+struct VideoThumbnail: View {
+  enum Style { case grid, inspector, step }
+
   let asset: MediaAsset
-  let isInspector: Bool
+  let style: Style
   let preview: () -> Void
 
   private final class Poster {
@@ -334,21 +336,26 @@ private struct VideoThumbnail: View {
   var body: some View {
     let url = asset.localURL()
     if asset.fileExists() {
+      let size: CGFloat = style == .inspector ? 44 : 34
       ZStack {
         Color.black.overlay {
           if let poster {
             Image(decorative: poster.image, scale: 1)
               .resizable()
-              .aspectRatio(contentMode: isInspector ? .fit : .fill)
+              .aspectRatio(contentMode: style == .grid ? .fill : .fit)
           }
         }
         Button(action: preview) {
           Image(systemName: "play.fill")
-            .font(isInspector ? .title2 : .body)
+            .font(style == .inspector ? .title2 : .body)
             .foregroundStyle(.white)
-            .frame(width: isInspector ? 44 : 34, height: isInspector ? 44 : 34)
-            .background(.black.opacity(0.6), in: Circle())
-            .overlay(Circle().stroke(.white.opacity(0.65)))
+            .frame(width: size, height: size)
+            .background(.black.opacity(0.7), in: Circle())
+            .overlay(Circle().stroke(.white.opacity(0.75)))
+            .padding(8)
+            .frame(maxWidth: style == .step ? .infinity : nil,
+                   maxHeight: style == .step ? .infinity : nil, alignment: .bottomLeading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Preview \(asset.title)")
@@ -362,7 +369,8 @@ private struct VideoThumbnail: View {
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
             .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
-            .padding(6)
+            .padding(8)
+            .allowsHitTesting(false)
         }
       }
       .task(id: url) {
@@ -400,8 +408,6 @@ private struct VideoPreviewSheet: View {
   @Environment(\.dismiss) private var dismiss
   let title: String
   let url: URL
-  @State private var player = AVPlayer()
-  @State private var failed = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -412,16 +418,36 @@ private struct VideoPreviewSheet: View {
           .keyboardShortcut(.cancelAction)
       }
       .padding()
+      VideoPlayback(url: url)
+    }
+    .frame(minWidth: 540, idealWidth: 800, maxWidth: .infinity,
+           minHeight: 360, idealHeight: 506, maxHeight: .infinity)
+  }
+}
+
+/// Insert only after a play request so browsing outputs never starts audio.
+struct VideoPlayback: View {
+  let url: URL
+  @State private var player = AVPlayer()
+  @State private var failed = false
+
+  var body: some View {
+    ZStack {
       if failed {
-        ContentUnavailableView("Video unavailable", systemImage: "film",
-          description: Text("Check that the local file exists and uses a supported video format."))
+        VStack(spacing: 6) {
+          Label("Video unavailable", systemImage: "film").font(.headline)
+          Text("Check that the local file exists and uses a supported video format.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         VideoPreviewPlayer(player: player)
       }
     }
-    .frame(minWidth: 540, idealWidth: 800, maxWidth: .infinity,
-           minHeight: 360, idealHeight: 506, maxHeight: .infinity)
-    .onAppear {
+    .onChange(of: url, initial: true) {
+      failed = false
       player.replaceCurrentItem(with: AVPlayerItem(url: url))
       player.play()
     }

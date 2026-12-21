@@ -1027,6 +1027,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "video_model_id": .object(["type": .string("string"), "description": .string("generateVideo only. Use an id from list_video_models or auto for agent selection. Omit for a local composition. Mutually exclusive with film_studio_mode.")]),
         "duration_seconds": .object(["type": .string("integer"), "description": .string("Model clips default to 8s. Editable compositions allow 1–300s.")]),
         "aspect_ratio": .object(["type": .string("string"), "enum": .array(["16:9", "9:16", "1:1", "4:5"].map { .string($0) })]),
+        "depends_on_previous": .object(["type": .string("boolean"), "description": .string("Use the previous output (default true). False uses the job input and keeps step order.")]),
         "requires_review": .object(["type": .string("boolean")]),
         "film_studio_mode": .object(["type": .string("string"), "enum": .array(FilmStudioMode.allCases.map { .string($0.rawValue) })]),
         "preset_id": .object(["type": .string("string")]),
@@ -1097,6 +1098,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         filmStudioMode: item["film_studio_mode"]?.stringValue.flatMap(FilmStudioMode.init(rawValue:)),
         videoModelID: videoModel,
         requiresReview: item["requires_review"]?.boolValue ?? false,
+        dependsOnPrevious: item["depends_on_previous"]?.boolValue ?? existing?.dependsOnPrevious,
         splitPlatforms: splitPlatforms
       )
       if motion { step.agentMotion = true }
@@ -1228,6 +1230,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         s["duration_seconds"] = step.durationSeconds
         s["aspect_ratio"] = step.aspectRatio
         s["requires_review"] = step.requiresReview
+        s["depends_on_previous"] = step.usesPreviousOutput
         s["preset_id"] = step.presetID
         if let branch = step.branchPlatform { s["branch_platform"] = branch.rawValue }
         if !step.instructions.isEmpty { s["instructions"] = step.instructions }

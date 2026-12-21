@@ -4,7 +4,6 @@ import SwiftData
 
 /// Primary navigation destinations in FineText's three-column main window.
 enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
-  case newText
   case drafts
   case menuBarHistory
   case flows
@@ -18,7 +17,6 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   var title: String {
     switch self {
-    case .newText: "Editor"
     case .drafts: "Drafts"
     case .menuBarHistory: LocalizableKey.menuBarHistory.string
     case .flows: "Flows"
@@ -32,8 +30,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   var symbolName: String {
     switch self {
-    case .newText: "square.and.pencil"
-    case .drafts: "doc.on.doc"
+    case .drafts: "square.and.pencil"
     case .menuBarHistory: "clock.arrow.circlepath"
     case .flows: "arrow.triangle.branch"
     case .mediaLibrary: "photo.on.rectangle.angled"
@@ -64,10 +61,10 @@ extension Workspace {
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
 
-  var selectedDestination: StudioDestination = .newText {
+  var selectedDestination: StudioDestination = .drafts {
     didSet {
       // Browsing the saved flows library doesn't change the editor's assigned flow.
-      if selectedDestination == .newText, let draft = activeDraft {
+      if selectedDestination == .drafts, let draft = activeDraft {
         selectedWorkflowID = draft.selectedWorkflowID
       }
     }
@@ -137,15 +134,7 @@ extension Workspace {
 
     reloadAll()
 
-    if let firstDraft = drafts.first {
-      activeDraft = firstDraft
-      selectedWorkflowID = firstDraft.selectedWorkflowID ?? activeWorkflows.first?.id
-      if let runID = firstDraft.latestRunID {
-        activeRun = runs.first { $0.id == runID }
-      }
-    } else {
-      selectedWorkflowID = activeWorkflows.first?.id
-    }
+    selectDraft(drafts.first)
 
     if selectedPublishedPostID == nil {
       selectedPublishedPostID = publishedPosts.first(where: { $0.title == "FineText launch" })?.id ?? publishedPosts.first?.id
@@ -234,6 +223,12 @@ extension Workspace {
 
   // MARK: - Draft CRUD
 
+  func selectDraft(_ draft: ContentDraft?) {
+    activeDraft = draft
+    activeRun = draft?.latestRunID.flatMap { id in runs.first { $0.id == id } }
+    selectedWorkflowID = draft?.selectedWorkflowID ?? activeWorkflows.first?.id
+  }
+
   func createNewDraft(from session: RefinementSession? = nil) {
     let wf = selectedWorkflow
     let draft = ContentDraft(
@@ -254,9 +249,8 @@ extension Workspace {
       return
     }
     drafts.insert(draft, at: 0)
-    activeDraft = draft
-    activeRun = nil
-    selectedDestination = .newText
+    selectDraft(draft)
+    selectedDestination = .drafts
     showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
   }
 
@@ -281,8 +275,7 @@ extension Workspace {
 
   func deleteDraft(_ draft: ContentDraft) {
     if activeDraft?.id == draft.id {
-      activeDraft = nil
-      activeRun = nil
+      selectDraft(drafts.first { $0.id != draft.id })
     }
     context.delete(draft)
     try? context.save()

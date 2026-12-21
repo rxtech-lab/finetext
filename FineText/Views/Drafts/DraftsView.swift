@@ -35,7 +35,6 @@ struct LibraryColumn<Content: View>: View {
 struct DraftsView: View {
   @Environment(StudioController.self) private var studio
   @State private var searchText = ""
-  @State private var selectedDraftID: UUID?
   @State private var pendingDeleteDraft: ContentDraft?
 
   private var filteredDrafts: [ContentDraft] {
@@ -48,18 +47,22 @@ struct DraftsView: View {
     }
   }
 
-  private func open(_ draft: ContentDraft, in destination: StudioDestination) {
-    studio.activeDraft = draft
-    studio.activeRun = studio.runs.first { $0.id == draft.latestRunID }
-    studio.selectedWorkflowID = destination == .flows ? studio.activeRun?.workflowID ?? draft.selectedWorkflowID : draft.selectedWorkflowID
-    studio.selectedDestination = destination
+  private var selection: Binding<UUID?> {
+    Binding(
+      get: { studio.activeDraft?.id },
+      set: { id in
+        // Filtering the list must never close or replace the draft being edited.
+        guard let id, let draft = studio.drafts.first(where: { $0.id == id }) else { return }
+        studio.selectDraft(draft)
+      }
+    )
   }
 
   var body: some View {
     let drafts = filteredDrafts
     HStack(spacing: 0) {
       LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
-        List(drafts, selection: $selectedDraftID) { draft in
+        List(drafts, selection: selection) { draft in
           VStack(alignment: .leading, spacing: 6) {
             Text(draft.displayTitle)
               .font(.headline)
@@ -81,39 +84,39 @@ struct DraftsView: View {
           .padding(.vertical, 8)
           .tag(draft.id)
           .contextMenu {
-            Button("Open in Editor") { open(draft, in: .newText) }
             Button("Export Markdown…") { studio.exportDraft(draft) }
             Divider()
             Button("Delete Draft", role: .destructive) { pendingDeleteDraft = draft }
           }
         }
-        .onChange(of: drafts.map(\.id), initial: true) { _, ids in
-          if let selectedDraftID, ids.contains(selectedDraftID) { return }
-          if let activeID = studio.activeDraft?.id, ids.contains(activeID) {
-            selectedDraftID = activeID
-          } else {
-            selectedDraftID = ids.first
+        .overlay {
+          if drafts.isEmpty && !searchText.trimmed.isEmpty {
+            ContentUnavailableView.search(text: searchText)
           }
         }
       }
-      .frame(width: 280)
+      .frame(width: 240)
 
       Divider()
 
-      Group {
-        if let draft = drafts.first(where: { $0.id == selectedDraftID }) {
-          detailPane(for: draft)
-            .id(draft.id)
-        } else if !drafts.isEmpty {
-          ContentUnavailableView("Select a Draft", systemImage: "doc.on.doc")
-        } else if !searchText.trimmed.isEmpty {
-          ContentUnavailableView.search(text: searchText)
-        } else {
-          ContentUnavailableView("No Drafts", systemImage: "doc.on.doc",
-            description: Text("Use New Draft to start writing in the editor."))
+      if let draft = studio.activeDraft {
+        NewTextView(draft: draft) { pendingDeleteDraft = draft }
+          .id(draft.id)
+      } else {
+        ContentUnavailableView {
+          Label("No Drafts", systemImage: "doc.on.doc")
+        } description: {
+          Text("Start a draft to write or paste your text.")
+        } actions: {
+          Button("New Draft") { studio.createNewDraft() }
+            .buttonStyle(.borderedProminent)
         }
       }
-      .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .onChange(of: studio.activeDraft?.id) { _, id in
+      if let id, !searchText.isEmpty, !filteredDrafts.contains(where: { $0.id == id }) {
+        searchText = ""
+      }
     }
     .confirmationDialog(
       "Delete this draft?",
@@ -129,95 +132,6 @@ struct DraftsView: View {
       }
     } message: {
       Text("The draft and its unsent edits will be removed. Published posts remain in Published history.")
-    }
-  }
-
-  @ViewBuilder
-  private func detailPane(for draft: ContentDraft) -> some View {
-    let run = draft.latestRunID.flatMap { id in studio.runs.first { $0.id == id } }
-    ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        HStack(alignment: .top) {
-          VStack(alignment: .leading, spacing: 4) {
-            Text(draft.displayTitle)
-              .font(.title2.weight(.semibold))
-            Text("Updated \(draft.updatedAt.formatted(date: .long, time: .shortened))")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-          Button("Open in Editor") { open(draft, in: .newText) }
-          .buttonStyle(.borderedProminent)
-          Button("Export") {
-            studio.exportDraft(draft)
-          }
-          .buttonStyle(.bordered)
-          Button(role: .destructive) {
-            pendingDeleteDraft = draft
-          } label: {
-            Label("Delete Draft", systemImage: "trash").labelStyle(.iconOnly)
-          }
-          .buttonStyle(.bordered)
-        }
-
-        if let run {
-          VStack(alignment: .leading, spacing: 10) {
-            HStack {
-              Label("\(run.workflowName) v\(run.workflowVersionNumber)", systemImage: "arrow.triangle.branch")
-                .font(.headline)
-              Spacer()
-              Text("\(run.completedStepCount) of \(run.totalActiveStepCount) complete")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-
-            ProgressView(value: Double(run.completedStepCount), total: Double(max(1, run.totalActiveStepCount)))
-
-            HStack(spacing: 10) {
-              if [.interrupted, .paused, .stopped, .failed].contains(run.status) {
-                Button {
-                  open(draft, in: .drafts)
-                  Task { await studio.resumeRun(run) }
-                } label: {
-                  Label("Resume Flow", systemImage: "play.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(studio.isExecutingFlow)
-              }
-              Button("Review Results") {
-                open(draft, in: .composer)
-              }
-              .buttonStyle(.bordered)
-
-              Button("Inspect Flow Run") {
-                open(draft, in: .flows)
-              }
-              .buttonStyle(.bordered)
-            }
-          }
-          .padding(14)
-          .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-          .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
-        }
-
-        Divider()
-        if !draft.enabledPlatforms.isEmpty {
-          Label(draft.enabledPlatforms.map(\.displayName).joined(separator: ", "), systemImage: "paperplane")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-        }
-        if draft.plainText.trimmed.isEmpty {
-          Text("No content yet.")
-            .font(.system(size: 16))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-          Text(DraftMarkdown.swiftUIAttributedString(fromMarkdown: draft.originalText))
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-      }
-      .padding(28)
     }
   }
 

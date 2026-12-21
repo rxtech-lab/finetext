@@ -520,6 +520,9 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   }
   var generationLocation: MediaGenerationLocation
   var requiresReview: Bool
+  /// Missing in older versions, which always consume the preceding output.
+  var dependsOnPrevious: Bool?
+  var usesPreviousOutput: Bool { dependsOnPrevious ?? true }
   var splitPlatforms: [PublishingPlatform]
   /// Names for destinations without a unique rewrite, including empty and media-only branches.
   var platformAliases: [String: String]?
@@ -555,6 +558,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     videoModelID: String? = nil,
     generationLocation: MediaGenerationLocation = .cloud,
     requiresReview: Bool = false,
+    dependsOnPrevious: Bool? = nil,
     splitPlatforms: [PublishingPlatform] = [],
     emailAccountID: UUID? = nil,
     emailTo: String? = nil,
@@ -580,6 +584,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.videoModelID = videoModelID
     self.generationLocation = kind == .generateVideo && videoModelID == nil ? .local : generationLocation
     self.requiresReview = requiresReview
+    self.dependsOnPrevious = dependsOnPrevious
     self.splitPlatforms = splitPlatforms
     self.emailAccountID = emailAccountID
     self.emailTo = emailTo
@@ -630,6 +635,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       emailBcc ?? "",
       emailSubject ?? "",
     ]
+    if !usesPreviousOutput { values.append("independent") }
     if usesMotionAgent { values.append("motion") }
     if filmStudioImage == true { values.append("filmImage") }
     if audioIsMusic == true { values.append("music") }
@@ -838,12 +844,45 @@ enum WorkflowGraphBuilder {
     }
   }
 
-  static func deriveEdges(from steps: [WorkflowStepDefinition]) -> [WorkflowEdge] {
+  /// A split and the rewrite that starts a separate post are fixed boundaries.
+  /// Both drag and keyboard/menu moves must stay inside one card.
+  static func movableSteps(for step: WorkflowStepDefinition, in steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition] {
+    if let platform = step.branchPlatform {
+      let cards = branches(for: [platform], in: steps)
+      guard let card = cards.first(where: { $0.steps.contains(where: { $0.id == step.id }) }) else { return [] }
+      if cards.count > 1, let anchor = card.id.rewriteID {
+        return card.steps.filter { $0.id != anchor }
+      }
+      return card.steps
+    }
+    let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
+    return shared.split { $0.kind == .originalText || $0.kind == .splitByPlatform }
+      .first { group in group.contains { $0.id == step.id } }.map(Array.init) ?? []
+  }
+
+  static func reorderedGroup(moving id: UUID, to target: WorkflowStepDefinition,
+                             in steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition]? {
+    let movable = movableSteps(for: target, in: steps)
+    guard id != target.id, movable.contains(where: { $0.id == id }),
+          movable.contains(where: { $0.id == target.id }) else { return nil }
+    var group = steps.filter { $0.branchPlatform == target.branchPlatform }.sorted { $0.orderIndex < $1.orderIndex }
+    guard let from = group.firstIndex(where: { $0.id == id }),
+          let to = group.firstIndex(where: { $0.id == target.id }) else { return nil }
+    let moving = group.remove(at: from)
+    group.insert(moving, at: to)
+    for index in group.indices { group[index].orderIndex = index }
+    return group
+  }
+
+  /// Input edges carry text, references and media. Order edges also link steps
+  /// that start from the job input so that they run and rerun in display order.
+  static func deriveEdges(from steps: [WorkflowStepDefinition], orderOnly: Bool = false) -> [WorkflowEdge] {
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
     var edges: [WorkflowEdge] = []
     for idx in shared.indices.dropFirst() {
-      let prev = shared[idx - 1]
       let curr = shared[idx]
+      let input = orderOnly || curr.usesPreviousOutput ? shared[idx - 1] : shared.first { $0.kind == .originalText }
+      guard let prev = input else { continue }
       edges.append(WorkflowEdge(fromStepID: prev.id, toStepID: curr.id, dataType: prev.kind.outputType))
     }
 
@@ -854,7 +893,8 @@ enum WorkflowGraphBuilder {
       for destination in destinations(for: platform, in: steps) {
         var previous = splitAnchor
         for step in destination.steps {
-          if let parent = previous, connected.insert(step.id).inserted {
+          let input = orderOnly || step.usesPreviousOutput ? previous : splitAnchor
+          if let parent = input, connected.insert(step.id).inserted {
             edges.append(WorkflowEdge(fromStepID: parent.id, toStepID: step.id, dataType: parent.kind.outputType))
           }
           previous = step
