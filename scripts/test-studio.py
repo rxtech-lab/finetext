@@ -1,8 +1,46 @@
 #!/usr/bin/env python3
 """Run end-to-end Swift tests covering V1->V2 migration, DAG execution, branching, Film Studio recovery, 7 publishing connectors, analytics, and insights."""
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+import os
+import runpy
 import subprocess
 import tempfile
+import threading
+
+
+def run_tests(binary, temporary):
+    command = [str(binary), temporary]
+    env = os.environ.copy()
+    fixture = env.get('FINETEXT_CLI_FLOWCY_FIXTURE')
+    if not fixture:
+        subprocess.run(command, check=True, timeout=240 if env.get('FINETEXT_CLI_FIXTURE') else 60)
+        return
+    if not env.get('FINETEXT_CLI_FIXTURE'):
+        raise ValueError("Set FINETEXT_CLI_FIXTURE to the signed CLI release directory")
+
+    # Reuse Film Studio's provider fixture. Interrupt polling after the provider
+    # accepts the video so resumption must use the original job.
+    class Flowcy(runpy.run_path(fixture)['Flowcy']):
+        def do_GET(self):
+            if self.path == '/api/v1/jobs/video' and not self.server.interrupted:
+                self.server.interrupted = True
+                return self.respond({'error': 'expired'}, 401)
+            super().do_GET()
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Flowcy) as server:
+        server.endpoint = f'http://127.0.0.1:{server.server_port}'
+        server.submissions, server.denied = [], []
+        server.paid = server.finished = True
+        server.interrupted = server.interrupt_music = False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            subprocess.run(command, check=True, timeout=240,
+                           env=dict(env, FINETEXT_CLI_LOOPBACK=server.endpoint))
+            assert server.interrupted and len(server.submissions) == 4, server.submissions
+        finally:
+            server.shutdown()
+
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
@@ -18,6 +56,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Presets.swift',
         'FineText/Services/GrammarMarkup.swift',
         'FineText/Services/DraftMarkdown.swift',
+        'FineText/Views/Drafts/RichDraftEditorView.swift',
         'FineText/Models/ContentDraft.swift',
         'FineText/Models/Workflow.swift',
         'FineText/Models/WorkflowVersion.swift',
@@ -37,7 +76,10 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Workflow/WorkflowExecutionEngine.swift',
         'FineText/Services/Research/ResearchService.swift',
         'FineText/Services/Research/EvidenceClient.swift',
+        'FineText/Services/FlowcyEndpoint.swift',
         'FineText/Services/FilmStudio/FilmStudioComposition.swift',
+        'FineText/Services/FilmStudio/FilmStudioCLI.swift',
+        'FineText/Services/FilmStudio/FilmStudioTransport.swift',
         'FineText/Services/FilmStudio/FilmStudioClient.swift',
         'FineText/Services/Publishing/PublishingConnector.swift',
         'FineText/Services/Publishing/SocialOAuthService.swift',
@@ -63,4 +105,4 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         *[str(root / source) for source in sources],
         '-o', str(binary),
     ], check=True)
-    subprocess.run([str(binary), temporary], check=True, timeout=60)
+    run_tests(binary, temporary)

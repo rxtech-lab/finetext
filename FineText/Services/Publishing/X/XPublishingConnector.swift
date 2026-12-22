@@ -236,10 +236,15 @@ struct XPublishingConnector: PublishingConnector {
     )
   }
 
-  /// Web intents only carry text. X handles the signed-in account, media and final confirmation.
+  static let composerURL = URL(string: "https://x.com/compose/post")!
+  // Leave room for cookies and redirects. This is a conservative URL budget, independent of X's post limits.
+  private static let maxIntentBytes = 2_048
+
+  /// Oversized intents can trigger HTTP 431. Open the empty composer for clipboard sharing instead.
   static func shareURL(for composition: PlatformCompositionSnapshot) -> URL? {
     let text = composedText(for: composition)
     guard composition.platform == .x, !text.isEmpty else { return nil }
+    guard text.utf8.count <= maxIntentBytes else { return composerURL }
     var components = URLComponents()
     components.scheme = "https"
     components.host = "x.com"
@@ -247,7 +252,8 @@ struct XPublishingConnector: PublishingConnector {
     components.queryItems = [URLQueryItem(name: "text", value: text)]
     // Form-style query decoders interpret a literal plus as a space.
     components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-    return components.url
+    guard let url = components.url, url.absoluteString.utf8.count <= maxIntentBytes else { return composerURL }
+    return url
   }
 
   static func composedText(for composition: PlatformCompositionSnapshot) -> String {

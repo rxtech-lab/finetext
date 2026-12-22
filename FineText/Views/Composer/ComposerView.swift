@@ -7,6 +7,7 @@ struct ComposerView: View {
   @Environment(StudioController.self) private var studio
   @State private var selectedCompositionID: UUID?
   @State private var showPublishConfirmSheet = false
+  @State private var previewVideo: MediaAsset?
   @State private var showComposeVideoSheet = false
   @State private var showAttachLiveURLSheet = false
   // A saved account or batch checkbox must never opt a draft into metered X publishing.
@@ -71,6 +72,9 @@ struct ComposerView: View {
         }
         Task { await studio.publishSelected(eligible) }
       }
+    }
+    .sheet(item: $previewVideo) { asset in
+      VideoPreviewSheet(title: asset.title, url: asset.localURL())
     }
     .sheet(isPresented: $showComposeVideoSheet) {
       ComposeVideoSheet(assets: studio.mediaAssets) { rendered in
@@ -142,10 +146,10 @@ struct ComposerView: View {
     } actions: {
       if studio.activeDraft == nil {
         Button("Browse Drafts") { studio.selectedDestination = .drafts }
-      } else if studio.activeRun != nil {
-        Button("Open Flows") { studio.selectedDestination = .flows }
+      } else if let draft = studio.activeDraft, let run = studio.activeRun {
+        Button("Open Flows") { studio.openFlow(for: draft, workflowID: run.workflowID) }
       } else {
-        Button("Edit Draft") { studio.selectedDestination = .drafts }
+        Button("Edit Draft") { if let draft = studio.activeDraft { studio.editDraft(draft) } }
         Button("Create Sample Posts") { seedQuickCompositionsFromActiveDraft() }
           .buttonStyle(.borderedProminent)
       }
@@ -433,8 +437,7 @@ struct ComposerView: View {
                 assets: studio.mediaAssets,
                 attachedIDs: comp.mediaAssetIDs,
                 allCompositions: activeCompositions,
-                onCopyMedia: { studio.copyMediaAsset($0) },
-                onCopyFile: { studio.copyMediaFile($0) }
+                mediaActions: mediaActions
               ) { asset in
                 comp.prepareForEdit()
                 var ids = comp.mediaAssetIDs
@@ -632,7 +635,13 @@ struct ComposerView: View {
       RoundedRectangle(cornerRadius: 8)
         .fill(Color.secondary.opacity(0.14))
         .frame(width: width, height: height)
-      if asset.kind == .image, let nsImg = NSImage(contentsOf: asset.localURL()) {
+      if asset.kind.isVideoCompatible {
+        VideoThumbnail(asset: asset, style: width == nil ? .composer : .compact) {
+          previewVideo = asset
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+      } else if asset.kind == .image, let nsImg = NSImage(contentsOf: asset.localURL()) {
         Image(nsImage: nsImg)
           .resizable()
           .scaledToFill()
@@ -652,25 +661,37 @@ struct ComposerView: View {
       }
     }
     .contentShape(RoundedRectangle(cornerRadius: 8))
-    .contextMenu {
-      Button {
-        studio.copyMediaAsset(asset)
-      } label: {
-        Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+    .contextMenu { mediaActions(asset) }
+  }
+
+  @ViewBuilder
+  private func mediaActions(_ asset: MediaAsset) -> some View {
+    if asset.kind.isVideoCompatible {
+      Button("Preview Video", systemImage: "play") { previewVideo = asset }
+        .disabled(!asset.fileExists())
+      Button("Save to Desktop", systemImage: "square.and.arrow.down") {
+        studio.saveVideoToDesktop(asset)
       }
-      if asset.kind == .image {
-        Button {
-          studio.copyMediaFile(asset)
-        } label: {
-          Label("Copy File", systemImage: "doc.on.clipboard")
-        }
-      }
+      .disabled(!asset.fileExists())
       Divider()
+    }
+    Button {
+      studio.copyMediaAsset(asset)
+    } label: {
+      Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+    }
+    if asset.kind == .image {
       Button {
-        NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+        studio.copyMediaFile(asset)
       } label: {
-        Label("Reveal in Finder", systemImage: "folder")
+        Label("Copy File", systemImage: "doc.on.clipboard")
       }
+    }
+    Divider()
+    Button {
+      NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+    } label: {
+      Label("Reveal in Finder", systemImage: "folder")
     }
   }
 
@@ -701,7 +722,10 @@ struct ComposerView: View {
           guard let plan else { return }
           if plan.copiesTextToClipboard && !plan.composedText.isEmpty {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(plan.composedText, forType: .string)
+            guard NSPasteboard.general.setString(plan.composedText, forType: .string) else {
+              studio.showOverlay("Couldn’t copy the caption. Try again.", symbol: "exclamationmark.triangle", isError: true)
+              return
+            }
           }
           guard NSWorkspace.shared.open(plan.url) else {
             studio.showOverlay("Couldn’t open \(comp.destinationName) in your browser", symbol: "exclamationmark.triangle", isError: true)
@@ -709,7 +733,8 @@ struct ComposerView: View {
           }
           studio.showOverlay(plan.openedMessage, symbol: "safari")
         } label: {
-          Label(comp.publishURL == nil ? "Share to \(comp.destinationName)" : "Copy & Open \(comp.destinationName)", systemImage: "arrow.up.right.square")
+          let copyAndOpen = comp.publishURL != nil || (comp.platform == .x && plan?.copiesTextToClipboard == true)
+          Label(copyAndOpen ? "Copy & Open \(comp.destinationName)" : "Share to \(comp.destinationName)", systemImage: "arrow.up.right.square")
             .lineLimit(1)
         }
         .buttonStyle(.borderedProminent)
@@ -847,9 +872,9 @@ struct ComposerView: View {
     guard let draft = studio.activeDraft, studio.activeRun == nil else { return }
     let platforms: [PublishingPlatform] = [.x, .youtube, .tiktok]
     for platform in platforms {
-      let baseCaption = draft.originalText.trimmed.isEmpty
+      let baseCaption = draft.textMarkdown.trimmed.isEmpty
         ? "Today we're launching FineText flows across platforms."
-        : PlatformFormattingPolicy.normalizeOutput(draft.originalText, for: platform.textFormat)
+        : PlatformFormattingPolicy.normalizeOutput(draft.textMarkdown, for: platform.textFormat)
       let comp = PlatformComposition(
         draftID: draft.id,
         platform: platform,
@@ -866,12 +891,11 @@ struct ComposerView: View {
   }
 }
 
-struct FlowWrapMediaTray: View {
+struct FlowWrapMediaTray<Actions: View>: View {
   let assets: [MediaAsset]
   let attachedIDs: [UUID]
   let allCompositions: [PlatformComposition]
-  let onCopyMedia: (MediaAsset) -> Void
-  let onCopyFile: (MediaAsset) -> Void
+  let mediaActions: (MediaAsset) -> Actions
   let onToggle: (MediaAsset) -> Void
 
   var body: some View {
@@ -902,23 +926,7 @@ struct FlowWrapMediaTray: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-          Button {
-            onCopyMedia(asset)
-          } label: {
-            Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
-          }
-          if asset.kind == .image {
-            Button {
-              onCopyFile(asset)
-            } label: {
-              Label("Copy File", systemImage: "doc.on.clipboard")
-            }
-          }
-          Button {
-            NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
-          } label: {
-            Label("Reveal in Finder", systemImage: "folder")
-          }
+          mediaActions(asset)
           Divider()
           Button {
             onToggle(asset)

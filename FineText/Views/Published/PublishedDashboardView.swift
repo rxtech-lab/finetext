@@ -14,16 +14,16 @@ struct PublishedDashboardView: View {
   @State private var pendingDeletion: PublishedPost?
 
   private var availableFlows: [String] {
-    ["All"] + Array(Set(studio.publishedPosts.map(\.workflowName).filter { !$0.isEmpty })).sorted()
+    ["All"] + Array(Set(studio.analyticsPosts.map(\.workflowName).filter { !$0.isEmpty })).sorted()
   }
 
   private var availableLanguages: [String] {
-    ["All"] + Array(Set(studio.publishedPosts.map(\.languageCode))).sorted()
+    ["All"] + Array(Set(studio.analyticsPosts.map(\.languageCode))).sorted()
   }
 
   private var filteredPosts: [PublishedPost] {
     let cutoff = Date.now.addingTimeInterval(-Double(daysFilter) * 86400)
-    return studio.publishedPosts.filter { post in
+    return studio.analyticsPosts.filter { post in
       (platformFilter == nil || post.platform == platformFilter)
         && (flowFilter == "All" || post.workflowName == flowFilter)
         && (languageFilter == "All" || post.languageCode == languageFilter)
@@ -51,7 +51,12 @@ struct PublishedDashboardView: View {
           .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
       }
     }
-    .onChange(of: selectedPost?.id) {
+    .onChange(of: studio.analyticsDraft?.id) {
+      if !availableFlows.contains(flowFilter) { flowFilter = "All" }
+      if !availableLanguages.contains(languageFilter) { languageFilter = "All" }
+    }
+    .onChange(of: selectedPost?.id, initial: true) {
+      studio.selectedPublishedPostID = selectedPost?.id
       if let post = selectedPost {
         let keys = MetricKey.nativeKeys(for: post.platform)
         if !keys.contains(selectedMetric), let first = keys.first {
@@ -107,7 +112,7 @@ struct PublishedDashboardView: View {
       Spacer()
 
       Button {
-        Task { await studio.refreshAllPublishedAnalytics(manual: true) }
+        Task { await studio.refreshPublishedAnalytics(manual: true) }
       } label: {
         Label("Refresh", systemImage: "arrow.clockwise")
       }
@@ -375,7 +380,7 @@ struct PublishedDashboardView: View {
             Text("AGENT INSIGHTS")
               .font(.caption.weight(.semibold))
               .foregroundStyle(.secondary)
-            Text("Shorter opening sentences received higher median reply rates on comparable X posts.")
+            Text(studio.analyticsReports.first?.findingHeadline ?? "Explore how your posts performed.")
               .font(.callout.weight(.medium))
             Text("Compare matched 24h windows across your published history and generate a reviewable flow revision.")
               .font(.caption)

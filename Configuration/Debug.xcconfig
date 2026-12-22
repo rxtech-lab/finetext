@@ -6,8 +6,6 @@ PRESETS_URL = http:/$()/localhost:3000/api/presets
 // Companion OAuth broker for confidential-client platforms (Meta, LinkedIn, TikTok).
 OAUTH_BROKER_BASE_URL = http:/$()/localhost:3000
 #include "../Generated/OAuth.xcconfig"
-// Flowcy agent API. Every configuration uses production.
-FLOWCY_BASE_URL = https:/$()/www.flowcy.dev
 // Passkeys need the associated-domains entitlement; automatic Debug signing provides its profile.
 FLOWCY_PASSKEYS_ENABLED = YES
 FINETEXT_ENTITLEMENTS = Configuration/FineText-Debug.entitlements

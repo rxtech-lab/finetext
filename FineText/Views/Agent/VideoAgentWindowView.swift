@@ -16,12 +16,13 @@ struct VideoAgentWindowView: View {
       }
       .navigationTitle("Refine \(video.step?.title ?? "Video")")
       .toolbar {
+        FilmStudioInstallButton()
         if let film = asset.filmStudioDocumentID {
-          Button("Open in Film Studio", systemImage: "arrow.up.forward.app") {
-            Task { await studio.openFilmStudioProject(film) }
+          Button("Show Project in Finder", systemImage: "folder") {
+            studio.revealFilmStudioProject(film)
           }
           .labelStyle(.titleAndIcon)
-          .help("Open the saved project in Film Studio")
+          .help("Reveal the saved Film Studio project")
         }
       }
     } else {

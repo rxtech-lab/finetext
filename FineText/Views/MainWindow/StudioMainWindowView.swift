@@ -8,7 +8,7 @@ struct StudioMainWindowView: View {
   @Environment(\.openSettings) private var openSettings
   @Environment(\.openWindow) private var openWindow
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
-  @State private var showFilmConnection = false
+  @State private var showFilmCLI = false
 
   var body: some View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -27,6 +27,9 @@ struct StudioMainWindowView: View {
     .navigationSplitViewStyle(.balanced)
     .navigationTitle(studio.selectedDestination.title)
     .toolbar {
+      if [.flows, .mediaLibrary, .composer, .published, .insights].contains(studio.selectedDestination) {
+        ToolbarItem(placement: .automatic) { Spacer() }
+      }
       if let run = studio.executingRun {
         ToolbarItem(placement: .primaryAction) {
           Button("Stop Flow", systemImage: "stop.fill", role: .destructive) {
@@ -67,10 +70,8 @@ struct StudioMainWindowView: View {
       }
     }
     .animation(.snappy(duration: 0.22), value: studio.actionOverlay?.id)
-    .sheet(isPresented: $showFilmConnection) {
-      FilmConnectionSheet {
-        studio.showOverlay("Film Studio connection saved", symbol: "checkmark.circle")
-      }
+    .sheet(isPresented: $showFilmCLI) {
+      FilmStudioCLISheet()
     }
     .alert(
       studio.filmStudioFailure?.step ?? "Film Studio",
@@ -82,18 +83,21 @@ struct StudioMainWindowView: View {
     ) { failure in
       switch failure.error.recovery {
       case .install:
-        Button("Download Film Studio") { NSWorkspace.shared.open(FilmStudioClient.downloadURL) }
+        Button("Install Film Studio CLI…") { showFilmCLI = true }
         Button("Import Existing Video") { studio.importMediaFile() }
       case .connection:
-        Button("Configure Connection…") { showFilmConnection = true }
-      case .selectFilm:
-        Button("Open Film Studio") {
-          if let url = LiveFilmStudioTransport.applicationURL { NSWorkspace.shared.open(url) }
+        Button("Manage Film Studio CLI…") { showFilmCLI = true }
+      case .account:
+        Button("Flowcy Settings…") {
+          DefaultsKey.store.set(SettingsTab.flowcy.rawValue, forKey: DefaultsKey.settingsTab)
+          openSettings()
         }
+      case .selectFilm:
+        Button("Show Movies Folder") { NSWorkspace.shared.open(FilmStudioClient.projectDirectory) }
       case .inspectStep:
         EmptyView()
       }
-      if failure.error.recovery != .inspectStep {
+      if failure.error.recovery == .connection {
         Button("Check Again") {
           Task { await studio.checkFilmStudioConnection(for: failure.step) }
         }
@@ -111,11 +115,11 @@ struct StudioMainWindowView: View {
       Section("Workspace") {
         sidebarItem(.drafts, count: studio.drafts.count)
         sidebarItem(.flows, count: studio.activeWorkflows.count)
-        sidebarItem(.mediaLibrary, count: studio.mediaAssets.count)
+        sidebarItem(.mediaLibrary, count: studio.libraryAssets.count)
       }
       Section("Publishing") {
         sidebarItem(.composer, count: studio.compositions(for: studio.activeRun?.id).count)
-        sidebarItem(.published, count: studio.publishedPosts.count)
+        sidebarItem(.published, count: studio.analyticsPosts.count)
         sidebarItem(.insights)
         HStack {
           sidebarItem(.accounts)
@@ -165,15 +169,15 @@ struct StudioMainWindowView: View {
     case .menuBarHistory:
       MenuBarHistoryView()
     case .flows:
-      FlowsView()
+      FlowsView().modifier(DraftPickerToolbar(scope: .flow))
     case .mediaLibrary:
-      MediaLibraryView()
+      MediaLibraryView().modifier(DraftPickerToolbar(scope: .media))
     case .composer:
-      ComposerView()
+      ComposerView().modifier(DraftPickerToolbar(scope: .composer))
     case .published:
-      PublishedDashboardView()
+      PublishedDashboardView().modifier(DraftPickerToolbar(scope: .analytics))
     case .insights:
-      InsightsView()
+      InsightsView().modifier(DraftPickerToolbar(scope: .analytics))
     case .accounts:
       AccountsView()
     }
@@ -200,6 +204,156 @@ struct StudioMainWindowView: View {
         .foregroundStyle(.secondary)
     }
     .help(studio.storageHealth.isPersistent ? "All drafts, flows, and analytics snapshots are saved locally." : "Temporary in-memory session.")
+  }
+}
+
+private struct DraftPickerToolbar: ViewModifier {
+  enum Scope { case flow, composer, media, analytics }
+
+  @Environment(StudioController.self) private var studio
+  @State private var showDraftPicker = false
+  let scope: Scope
+
+  private var currentDraft: ContentDraft? {
+    switch scope {
+    case .flow, .composer: studio.activeDraft
+    case .media: studio.mediaDraft
+    case .analytics: studio.analyticsDraft
+    }
+  }
+
+  private var allowsAll: Bool { scope == .analytics || scope == .media }
+
+  func body(content: Content) -> some View {
+    content
+      .toolbar(removing: .title)
+      .toolbar {
+        ToolbarItem(placement: .navigation) { draftPickerButton }
+      }
+      .sheet(isPresented: $showDraftPicker) {
+        NavigationStack {
+          DraftPickerSheet(currentID: currentDraft?.id, allowsAll: allowsAll) { draft in
+            switch scope {
+            case .flow:
+              if let draft { studio.selectFlowDraft(draft) }
+            case .composer:
+              if let draft { studio.selectComposerDraft(draft) }
+            case .media:
+              studio.mediaDraft = draft
+            case .analytics:
+              studio.analyticsDraft = draft
+            }
+          }
+        }
+        .frame(width: 540, height: 460)
+      }
+  }
+
+  private var draftPickerButton: some View {
+    let title = currentDraft?.displayTitle ?? (allowsAll ? "All Drafts" : "No drafts")
+    return Button {
+      showDraftPicker = true
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: "magnifyingglass")
+        Text(title)
+          .lineLimit(1)
+          .frame(maxWidth: 190, alignment: .leading)
+        Image(systemName: "chevron.down")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+      }
+    }
+    .disabled(studio.drafts.isEmpty || (!allowsAll && studio.isExecutingFlow))
+    .help(studio.drafts.isEmpty ? "Create a draft to get started" : "Choose draft · \(title)")
+    .accessibilityLabel(scope == .flow ? "Flow draft" : "Choose draft")
+    .accessibilityValue(title)
+  }
+}
+
+private struct DraftPickerSheet: View {
+  @Environment(StudioController.self) private var studio
+  @Environment(\.dismiss) private var dismiss
+  let currentID: UUID?
+  let allowsAll: Bool
+  let onSelect: (ContentDraft?) -> Void
+  @State private var searchText = ""
+
+  private var isLocked: Bool { !allowsAll && studio.isExecutingFlow }
+
+  var body: some View {
+    let query = searchText.trimmed
+    let drafts = query.isEmpty ? studio.drafts : studio.drafts.filter {
+      $0.displayTitle.localizedStandardContains(query) || $0.originalText.localizedStandardContains(query)
+    }
+
+    VStack(spacing: 0) {
+      LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
+        List {
+          if allowsAll && query.isEmpty {
+            row(nil)
+          }
+          ForEach(drafts) { draft in
+            row(draft)
+          }
+        }
+        .disabled(isLocked)
+        .overlay {
+          if drafts.isEmpty { ContentUnavailableView.search(text: query) }
+        }
+      }
+      .onSubmit {
+        if let draft = drafts.first { choose(draft) }
+      }
+      Divider()
+      HStack {
+        Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+      .padding()
+    }
+    .frame(maxHeight: .infinity)
+    .navigationTitle("Choose Draft")
+  }
+
+  private func row(_ draft: ContentDraft?) -> some View {
+    let selected = draft?.id == currentID
+    return Button {
+      choose(draft)
+    } label: {
+      HStack(spacing: 12) {
+        if let draft {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(draft.displayTitle).font(.headline)
+            let preview = draft.plainText.trimmed
+            Text(preview.isEmpty ? "Empty draft" : preview)
+              .foregroundStyle(.secondary)
+          }
+          .lineLimit(1)
+          Spacer()
+          Text(draft.updatedAt, format: .relative(presentation: .named))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        } else {
+          Label("All Drafts", systemImage: "tray.full").font(.headline)
+          Spacer()
+        }
+        Image(systemName: "checkmark")
+          .foregroundStyle(.tint)
+          .opacity(selected ? 1 : 0)
+          .accessibilityHidden(true)
+      }
+      .padding(.vertical, 6)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+
+  private func choose(_ draft: ContentDraft?) {
+    guard !isLocked else { return }
+    onSelect(draft)
+    dismiss()
   }
 }
 

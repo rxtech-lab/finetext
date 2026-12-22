@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Rich Draft Editor Controller
 
@@ -133,6 +134,10 @@ import SwiftUI
       return
     }
 
+    if range.length == 1, storage.attribute(.attachment, at: range.location, effectiveRange: nil) != nil {
+      showToolbar = false
+      return
+    }
     guard let rect = selectionRectInScrollView(tv: tv, sv: sv, range: range) else {
       showToolbar = false
       return
@@ -198,7 +203,7 @@ import SwiftUI
 /// Automatically converts typed and pasted Markdown into styled rich text without showing raw syntax,
 /// and floats a formatting toolbar directly above any active text selection.
 struct RichDraftEditorView: View {
-  @Binding var markdown: String
+  let draft: ContentDraft
   var placeholder: String = "Write or paste your text here…"
   var onEditingChanged: (() -> Void)? = nil
 
@@ -208,13 +213,13 @@ struct RichDraftEditorView: View {
     GeometryReader { proxy in
       ZStack(alignment: .topLeading) {
         RichDraftTextViewRepresentable(
-          markdown: $markdown,
+          draft: draft,
           controller: controller,
           onEditingChanged: onEditingChanged
         )
         .accessibilityLabel("Original text")
 
-        if markdown.isEmpty && controller.isEditorEmpty {
+        if draft.originalText.isEmpty && controller.isEditorEmpty {
           Text(placeholder)
             .font(.system(size: 16))
             .foregroundStyle(.tertiary)
@@ -444,7 +449,7 @@ private struct InlineFormattingToolbar: View {
 // MARK: - NSViewRepresentable Bridge
 
 private struct RichDraftTextViewRepresentable: NSViewRepresentable {
-  @Binding var markdown: String
+  let draft: ContentDraft
   let controller: RichDraftEditorController
   let onEditingChanged: (() -> Void)?
 
@@ -505,7 +510,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     context.coordinator.textView = textView
     context.coordinator.scrollView = scrollView
     context.coordinator.observeScroll(scrollView)
-    context.coordinator.loadMarkdown(markdown)
+    context.coordinator.loadMarkdown(draft.originalText)
 
     return scrollView
   }
@@ -514,13 +519,14 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     context.coordinator.parent = self
     controller.textView = context.coordinator.textView
     controller.scrollView = scrollView
-    context.coordinator.syncFromExternalMarkdownIfNeeded(markdown)
+    context.coordinator.syncFromExternalMarkdownIfNeeded(draft.originalText)
   }
 
   @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
     var parent: RichDraftTextViewRepresentable
     weak var textView: RichDraftTextView?
     weak var scrollView: NSScrollView?
+    private var imageIDs = Set<String>()
     private var lastSyncedMarkdown: String = ""
     private var isApplyingInternalUpdate = false
     private var boundsObserver: NSObjectProtocol?
@@ -552,8 +558,9 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       isApplyingInternalUpdate = true
       defer { isApplyingInternalUpdate = false }
 
-      let attributed = DraftMarkdown.attributedString(fromMarkdown: markdown)
-      storage.setAttributedString(attributed)
+      let document = DraftEditorDocument(markdown: markdown, images: parent.draft.inlineImages)
+      imageIDs = Set(document.images.keys)
+      storage.setAttributedString(document.render())
       tv.typingAttributes = DraftMarkdown.attributes(for: .body)
       tv.needsDisplay = true
       lastSyncedMarkdown = markdown
@@ -568,12 +575,17 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
 
     func syncMarkdownFromEditor() {
       guard !isApplyingInternalUpdate, let tv = textView, let storage = tv.textStorage else { return }
-      let serialized = DraftMarkdown.markdown(from: storage)
+      let document = DraftEditorDocument(storage)
+      let serialized = document.markdown
       lastSyncedMarkdown = serialized
       parent.controller.isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
-      if parent.markdown != serialized {
+      if parent.draft.originalText != serialized {
         isApplyingInternalUpdate = true
-        parent.markdown = serialized
+        if imageIDs != Set(document.images.keys) {
+          parent.draft.inlineImages = document.images
+          imageIDs = Set(document.images.keys)
+        }
+        parent.draft.originalText = serialized
         isApplyingInternalUpdate = false
         parent.onEditingChanged?()
       }
@@ -621,6 +633,72 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       }
       return false
     }
+  }
+}
+
+/// The file wrapper keeps the original bytes alive for undo after an image is deleted.
+struct DraftEditorDocument: Codable {
+  static let pasteboardType = NSPasteboard.PasteboardType("app.rxlab.finetext.draft-selection")
+  let markdown: String
+  let images: [String: Data]
+
+  init(markdown: String, images: [String: Data]) {
+    self.markdown = markdown
+    self.images = images
+  }
+
+  @MainActor init(_ text: NSAttributedString) {
+    guard text.containsAttachments else {
+      self.init(markdown: DraftMarkdown.markdown(from: text), images: [:])
+      return
+    }
+    let source = NSMutableAttributedString(attributedString: text)
+    var images: [String: Data] = [:]
+    text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length), options: .reverse) { value, range, _ in
+      guard let wrapper = (value as? NSTextAttachment)?.fileWrapper,
+            let name = wrapper.preferredFilename, let data = wrapper.regularFileContents else { return }
+      let id = (name as NSString).deletingPathExtension
+      images[id] = data
+      let block = DraftMarkdown.blockStyle(in: text.attributes(at: range.location, effectiveRange: nil))
+      let marker = String(repeating: DraftImageReference.marker(id), count: range.length)
+      source.replaceCharacters(in: range, with: NSAttributedString(string: marker, attributes: DraftMarkdown.attributes(for: block)))
+    }
+    self.init(markdown: DraftMarkdown.markdown(from: source), images: images)
+  }
+
+  @MainActor func render() -> NSAttributedString {
+    let text = DraftMarkdown.attributedString(fromMarkdown: markdown)
+    guard !images.isEmpty else { return text }
+    let string = text.string
+    let matches = DraftImageReference.pattern.matches(in: string, range: NSRange(location: 0, length: text.length))
+    for match in matches.reversed() {
+      let id = (string as NSString).substring(with: match.range(at: 1))
+      let block = DraftMarkdown.blockStyle(in: text.attributes(at: match.range.location, effectiveRange: nil))
+      if let data = images[id], let image = Self.image(data, id: id, block: block) {
+        text.replaceCharacters(in: match.range, with: image)
+      }
+    }
+    return text
+  }
+
+  @MainActor static func image(_ data: Data, id: String = UUID().uuidString, block: DraftBlockStyle) -> NSAttributedString? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let type = CGImageSourceGetType(source), let format = UTType(type as String), format.conforms(to: .image),
+          let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 720,
+          ] as CFDictionary) else { return nil }
+    let size = NSSize(width: preview.width, height: preview.height)
+    let scale = min(1, 360 / size.width, 260 / size.height)
+    let image = NSImage(cgImage: preview, size: NSSize(width: size.width * scale, height: size.height * scale))
+    let wrapper = FileWrapper(regularFileWithContents: data)
+    wrapper.preferredFilename = id + "." + (format.preferredFilenameExtension ?? "img")
+    let attachment = NSTextAttachment(fileWrapper: wrapper)
+    attachment.attachmentCell = NSTextAttachmentCell(imageCell: image)
+    let result = NSMutableAttributedString(attachment: attachment)
+    result.addAttributes(DraftMarkdown.attributes(for: block), range: NSRange(location: 0, length: 1))
+    return result
   }
 }
 
@@ -686,42 +764,59 @@ final class RichDraftTextView: NSTextView {
     return super.performKeyEquivalent(with: event)
   }
 
-  // MARK: - Smart Paste (Auto-convert pasted Markdown into rich text)
+  // MARK: - Clipboard
 
-  override func paste(_ sender: Any?) {
-    let pb = NSPasteboard.general
-    if let raw = pb.string(forType: .string) {
-      let range = selectedRange()
-      if DraftMarkdown.containsMarkdownSyntax(raw) {
-        let converted = DraftMarkdown.attributedString(fromMarkdown: raw)
-        if shouldChangeText(in: range, replacementString: converted.string) {
-          textStorage?.replaceCharacters(in: range, with: converted)
-          setSelectedRange(NSRange(location: range.location + converted.length, length: 0))
-          didChangeText()
-          syncTypingAttributesForCaret()
-          needsDisplay = true
-          onProgrammaticChange?()
-        }
-        return
-      } else {
-        // Paste plain text using the current block's base attributes to keep typography clean.
-        let currentBlock = currentCaretBlockStyle()
-        let styled = NSAttributedString(string: raw, attributes: DraftMarkdown.attributes(for: currentBlock))
-        if shouldChangeText(in: range, replacementString: raw) {
-          textStorage?.replaceCharacters(in: range, with: styled)
-          setSelectedRange(NSRange(location: range.location + styled.length, length: 0))
-          didChangeText()
-          syncTypingAttributesForCaret()
-          needsDisplay = true
-          onProgrammaticChange?()
-        }
-        return
-      }
-    }
-    super.paste(sender)
+  private static let imageTypes: [NSPasteboard.PasteboardType] = [
+    .init(UTType.gif.identifier), .png, .init(UTType.jpeg.identifier), .tiff, .init(UTType.heic.identifier),
+  ]
+
+  override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+    [DraftEditorDocument.pasteboardType] + Self.imageTypes + [.fileURL] + super.readablePasteboardTypes
   }
 
-  // MARK: - Copy as Markdown + Rich Text
+  override func paste(_ sender: Any?) {
+    if !pasteContents(of: .general) { super.paste(sender) }
+  }
+
+  @discardableResult
+  func pasteContents(of board: NSPasteboard) -> Bool {
+    let block = currentCaretBlockStyle()
+    let content: NSAttributedString
+    if let data = board.data(forType: DraftEditorDocument.pasteboardType),
+       let document = try? PropertyListDecoder().decode(DraftEditorDocument.self, from: data) {
+      content = document.render()
+    } else if let image = pastedImage(from: board, block: block) {
+      content = image
+    } else if let raw = board.string(forType: .string) {
+      content = DraftMarkdown.containsMarkdownSyntax(raw)
+        ? DraftMarkdown.attributedString(fromMarkdown: raw)
+        : NSAttributedString(string: raw, attributes: DraftMarkdown.attributes(for: block))
+    } else {
+      return false
+    }
+    let range = selectedRange()
+    guard isEditable, shouldChangeText(in: range, replacementString: content.string) else { return true }
+    textStorage?.replaceCharacters(in: range, with: content)
+    setSelectedRange(NSRange(location: range.location + content.length, length: 0))
+    didChangeText()
+    syncTypingAttributesForCaret()
+    scrollRangeToVisible(selectedRange())
+    return true
+  }
+
+  private func pastedImage(from board: NSPasteboard, block: DraftBlockStyle) -> NSAttributedString? {
+    for type in Self.imageTypes {
+      if let data = board.data(forType: type), let image = DraftEditorDocument.image(data, block: block) {
+        return image
+      }
+    }
+    let options: [NSPasteboard.ReadingOptionKey: Any] = [
+      .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier],
+    ]
+    guard let url = board.readObjects(forClasses: [NSURL.self], options: options)?.first as? URL,
+          url.isFileURL, let data = try? Data(contentsOf: url) else { return nil }
+    return DraftEditorDocument.image(data, block: block)
+  }
 
   override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
     let range = selectedRange()
@@ -729,11 +824,18 @@ final class RichDraftTextView: NSTextView {
       return super.writeSelection(to: pboard, types: types)
     }
     let slice = storage.attributedSubstring(from: range)
-    let md = DraftMarkdown.markdown(from: slice)
+    let document = DraftEditorDocument(slice)
+    if slice.length == 1, let image = document.images.values.first {
+      return MediaClipboard.copyImageData(image, to: pboard)
+    }
     pboard.clearContents()
-    pboard.setString(md, forType: .string)
-    if let rtf = try? slice.data(from: NSRange(location: 0, length: slice.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) {
-      pboard.setData(rtf, forType: .rtf)
+    if !document.images.isEmpty, let data = try? PropertyListEncoder().encode(document) {
+      pboard.setData(data, forType: DraftEditorDocument.pasteboardType)
+    }
+    pboard.setString(DraftImageReference.removingImages(from: document.markdown), forType: .string)
+    let type: NSAttributedString.DocumentType = document.images.isEmpty ? .rtf : .rtfd
+    if let rich = try? slice.data(from: NSRange(location: 0, length: slice.length), documentAttributes: [.documentType: type]) {
+      pboard.setData(rich, forType: document.images.isEmpty ? .rtf : .rtfd)
     }
     return true
   }
@@ -767,7 +869,8 @@ final class RichDraftTextView: NSTextView {
         if newBlock == .codeBlock {
           inline = DraftMarkdown.InlineStyle()
         }
-        let updated = DraftMarkdown.attributes(for: newBlock, style: inline)
+        var updated = DraftMarkdown.attributes(for: newBlock, style: inline)
+        updated[.attachment] = attrs[.attachment]
         storage.setAttributes(updated, range: subRange)
       }
     }
@@ -805,6 +908,7 @@ final class RichDraftTextView: NSTextView {
     guard shouldChangeText(in: range, replacementString: nil) else { return }
     storage.beginEditing()
     storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+      guard attrs[.attachment] == nil else { return }
       let block = DraftMarkdown.blockStyle(in: attrs)
       var inline = DraftMarkdown.inlineStyle(in: attrs)
       inline[keyPath: keyPath] = targetValue
@@ -823,6 +927,7 @@ final class RichDraftTextView: NSTextView {
 
     storage.beginEditing()
     storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+      guard attrs[.attachment] == nil else { return }
       let block = DraftMarkdown.blockStyle(in: attrs)
       var inline = DraftMarkdown.inlineStyle(in: attrs)
       inline.linkURL = url
@@ -848,7 +953,9 @@ final class RichDraftTextView: NSTextView {
     let resetBlock = (range.location == paragraphRange.location && NSMaxRange(range) >= NSMaxRange(paragraphRange) - 1)
     storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
       let block = resetBlock ? .body : DraftMarkdown.blockStyle(in: attrs)
-      storage.setAttributes(DraftMarkdown.attributes(for: block), range: subRange)
+      var updated = DraftMarkdown.attributes(for: block)
+      updated[.attachment] = attrs[.attachment]
+      storage.setAttributes(updated, range: subRange)
     }
     storage.endEditing()
     didChangeText()
@@ -1043,7 +1150,9 @@ final class RichDraftTextView: NSTextView {
     if newLineRange.length > 0 {
       storage.enumerateAttributes(in: newLineRange, options: []) { attrs, subRange, _ in
         let inline = newBlock == .codeBlock ? DraftMarkdown.InlineStyle() : DraftMarkdown.inlineStyle(in: attrs)
-        storage.setAttributes(DraftMarkdown.attributes(for: newBlock, style: inline), range: subRange)
+        var updated = DraftMarkdown.attributes(for: newBlock, style: inline)
+        updated[.attachment] = attrs[.attachment]
+        storage.setAttributes(updated, range: subRange)
       }
     }
     storage.endEditing()
@@ -1134,7 +1243,7 @@ final class RichDraftTextView: NSTextView {
       }
     }
 
-    guard let match else { return false }
+    guard let match, !match.replacementText.contains("\u{FFFC}") else { return false }
 
     let replaceRange = NSRange(location: caret - match.matchUTF16Length, length: match.matchUTF16Length)
     guard replaceRange.location >= lineRange.location, NSMaxRange(replaceRange) <= storage.length else { return false }

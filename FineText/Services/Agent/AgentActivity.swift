@@ -10,20 +10,36 @@ import Observation
     let stepID: UUID
   }
 
+  enum Tool: Sendable { case scriptAndScore, motionDesign }
+  enum ToolState: Sendable { case running, completed, retried, failed, cancelled }
+
   struct Entry: Identifiable {
-    enum Kind { case request, reply, status, problem }
+    enum Kind: Equatable {
+      case request, reply, status, problem
+      case tool(Tool, attempt: Int, state: ToolState)
+    }
     let id = UUID()
-    let kind: Kind
+    var kind: Kind
     var title: String
     var text: String
     var streaming = false
     let date = Date.now
+    var productionNotes: FilmProductionPlan?
+
+    /// Show the fields that arrived, even when a missing track triggers a retry.
+    var productionPlan: FilmProductionPlan? {
+      guard kind == .reply, !streaming else { return nil }
+      let source = text.trimmed
+      guard source.hasPrefix("{") || source.hasPrefix("```json") || source.hasPrefix("```\n"),
+            let plan = try? FilmProductionPlan.parse(source, narration: false, music: false),
+            [plan.concept, plan.narration, plan.voice, plan.music].contains(where: { $0?.trimmed.isEmpty == false })
+      else { return nil }
+      return plan
+    }
   }
 
   /// The step the current task is working for. Set by the engine around each step.
   @TaskLocal static var current: Key?
-  /// What the next request is for, such as "Script and score".
-  @TaskLocal static var purpose: String?
 
   private(set) var logs: [Key: [Entry]] = [:]
   private(set) var live: Set<Key> = []
@@ -48,12 +64,30 @@ import Observation
     await MainActor.run { shared.append(Entry(kind: kind, title: "", text: text), to: key) }
   }
 
+  // MARK: - Film tools
+
+  func startTool(_ tool: Tool, attempt: Int, model: String) -> (Key, UUID)? {
+    guard let key = Self.current, live.contains(key) else { return nil }
+    let entry = Entry(kind: .tool(tool, attempt: attempt, state: .running), title: model, text: "")
+    append(entry, to: key)
+    return (key, entry.id)
+  }
+
+  func finishTool(_ call: (Key, UUID)?, state: ToolState, plan: FilmProductionPlan? = nil) {
+    update(call) { entry in
+      guard case let .tool(tool, attempt, _) = entry.kind else { return }
+      entry.kind = .tool(tool, attempt: attempt, state: state)
+      entry.productionNotes = plan
+      entry.productionNotes?.narration = nil
+    }
+  }
+
   // MARK: - Requests
 
   /// Records the prompt and opens a reply that fills in as tokens arrive. Returns nil outside a flow step.
   func request(_ prompt: String, model: String) -> (Key, UUID)? {
     guard let key = Self.current, live.contains(key) else { return nil }
-    append(Entry(kind: .request, title: Self.purpose ?? "Request", text: prompt), to: key)
+    append(Entry(kind: .request, title: "Request", text: prompt), to: key)
     let reply = Entry(kind: .reply, title: model, text: "", streaming: true)
     append(reply, to: key)
     return (key, reply.id)

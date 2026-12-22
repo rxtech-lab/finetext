@@ -15,6 +15,7 @@ import SwiftData
     question: String,
     posts: [PublishedPost],
     workflows: [Workflow],
+    draftID: UUID? = nil,
     platformFilter: PublishingPlatform? = nil,
     daysWindow: Int = 30,
     targetObservationHours: Double = 24,
@@ -30,7 +31,9 @@ import SwiftData
 
     let cutoff = Date.now.addingTimeInterval(-Double(daysWindow) * 86400)
     let inScope = posts.filter { post in
-      (resolvedPlatform == nil || post.platform == resolvedPlatform) && post.publishedAt >= cutoff
+      (draftID == nil || post.draftID == draftID)
+        && (resolvedPlatform == nil || post.platform == resolvedPlatform)
+        && post.publishedAt >= cutoff
     }
 
     var comparable: [(post: PublishedPost, snapshot: MetricSnapshot)] = []
@@ -183,6 +186,7 @@ import SwiftData
       report.newInstruction = proposed
     }
 
+    report.draftID = draftID
     report.conversationID = conversationID
     if let cloudSummaryGenerator {
       let prompt = """

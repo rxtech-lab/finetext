@@ -2,6 +2,9 @@ import Foundation
 
 enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
   case circularConnection(stepTitles: [String])
+  case invalidVideoInput
+  case missingTranslationParts
+  case missingVideoLanguage
   case emptyWorkflow
   case missingStep(UUID)
 
@@ -10,6 +13,12 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
     case .circularConnection(let titles):
       let path = titles.joined(separator: " → ")
       return "This flow contains a circular connection (\(path)). Remove the loop before running."
+    case .invalidVideoInput:
+      return "Place Translate Video Project directly after an editable Film Studio video and use its output."
+    case .missingTranslationParts:
+      return "Select at least one part of the video to translate."
+    case .missingVideoLanguage:
+      return "Choose a target language for Translate Video Project."
     case .emptyWorkflow:
       return "Add at least one step before running this flow."
     case .missingStep(let id):
@@ -80,6 +89,17 @@ enum WorkflowGraphValidator {
       throw WorkflowValidationError.circularConnection(stepTitles: names)
     }
 
+    for step in steps where step.kind == .translateVideo {
+      guard !step.translatedParts.isEmpty else { throw WorkflowValidationError.missingTranslationParts }
+      let parents = edges.filter { $0.toStepID == step.id }
+      guard step.usesPreviousOutput, parents.count == 1, let parent = parents.first,
+            stepByID[parent.fromStepID]?.isEditableVideo == true else {
+        throw WorkflowValidationError.invalidVideoInput
+      }
+      guard Language.all.contains(where: { $0.code == step.targetLanguageCode }) else {
+        throw WorkflowValidationError.missingVideoLanguage
+      }
+    }
     return ordered
   }
 
@@ -274,9 +294,9 @@ enum WorkflowGraphValidator {
     for platform: PublishingPlatform,
     in steps: [WorkflowStepDefinition]
   ) -> TranslationTiming {
-    let hasSharedTranslation = steps.contains { $0.branchPlatform == nil && $0.kind == .translate }
+    let hasSharedTranslation = steps.contains { $0.branchPlatform == nil && $0.kind.isTranslation }
     let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
-    let branchTranslateIndex = branch.firstIndex { $0.kind == .translate }
+    let branchTranslateIndex = branch.firstIndex { $0.kind.isTranslation }
     let branchRewriteIndex = branch.firstIndex { $0.kind == .rewrite || $0.kind == .generateNarrative }
 
     if hasSharedTranslation && branchTranslateIndex != nil {

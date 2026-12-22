@@ -85,6 +85,9 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
     modifying or deleting items when IDs are unknown.
   - Use `add_draft`, `update_draft`, `delete_draft` for drafts; `add_composition`, `update_composition`, \
     `delete_composition` for platform posts; `create_flow`, `update_flow`, `delete_flow`, `run_flow` for flows.
+  - Use translateVideo directly after an editable generateVideo (no video_model_id) with target_language_code
+    and depends_on_previous true. Set translation_parts to any subset of remotion, captions and narration.
+    Omitting it defaults to all three for a new step. Re-recording speech uses credits.
   - For custom motion, use generateVideo with agent_motion true. It writes its own script and score when
     include_narration and include_music are true, and models objects when include_3d is true. Do not add separate
     narration or music steps to the same branch then. Put optional generateImage (film_studio_image true) or
@@ -209,8 +212,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         do {
           try studio.context.save()
           studio.reloadAll()
-          studio.activeDraft = draft
-          studio.activeRun = nil
+          studio.selectAgentDraft(draft)
           if let flow { studio.selectedWorkflowID = flow.id }
           studio.showOverlay("Created draft “\(draft.displayTitle)”", symbol: "doc.badge.plus")
           return .text(encodeJSON(["created": true, "draft": draftSummary(draft)]))
@@ -468,7 +470,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         let models = try await client.videoModels(refresh: args["refresh"]?.boolValue ?? false)
         let rows = models.map { model -> [String: Any] in
           var row: [String: Any] = ["id": model.id, "name": model.displayName,
-            "durations": FilmVideoModel.durations(for: model.id), "default": model.isDefault == true]
+            "durations": FilmGenerationModel.durations(for: model.id), "default": model.isDefault == true]
           row["provider"] = model.provider
           row["credits_per_unit"] = model.creditsPerUnit
           row["unit"] = model.unit
@@ -671,7 +673,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
                 let match = studio.drafts.first(where: { $0.id == uuid }) else {
             return "Draft \"\(rawDraftID)\" was not found."
           }
-          studio.activeDraft = match
+          studio.selectAgentDraft(match)
         }
         if let rawFlowID = args["flow_id"]?.stringValue, !rawFlowID.isEmpty {
           guard let uuid = UUID(uuidString: rawFlowID),
@@ -698,7 +700,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         let payload: [String: Any] = [
           "completed": run?.status == .completed,
           "status": run?.status.rawValue ?? "unavailable",
-          "video_steps": run?.stepResults.filter { $0.stepKind == .generateVideo }.map { result in
+          "video_steps": run?.stepResults.filter { $0.stepKind.outputType == .video }.map { result in
             ["step_id": result.stepID.uuidString, "platform": result.branchPlatformRaw ?? "shared",
              "state": result.state.rawValue, "model": result.modelID ?? "", "error": result.errorMessage ?? ""]
           } ?? [],
@@ -1017,6 +1019,8 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "branch_platform": .object(["type": .string("string"), "enum": platformEnum]),
         "instructions": .object(["type": .string("string")]),
         "target_language_code": .object(["type": .string("string")]),
+        "translation_parts": .object(["type": .string("array"), "minItems": .number(1),
+          "items": .object(["type": .string("string"), "enum": .array(VideoTranslationPart.allCases.map { .string($0.rawValue) })])]),
         "tone": .object(["type": .string("string"), "enum": .array(Tone.allCases.map { .string($0.rawValue) })]),
         "agent_motion": .object(["type": .string("boolean"), "description": .string("Design original motion graphics with the rewrite agent. Omit video_model_id and film_studio_mode.")]),
         "include_narration": .object(["type": .string("boolean"), "description": .string("agent_motion only. Write and speak a script for the film. Uses Film Studio credits.")]),
@@ -1029,7 +1033,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "fps": .object(["type": .string("integer"), "description": .string("24, 25, 30, 50 or 60 for compose or editable video.")]),
         "export_captions": .object(["type": .string("boolean"), "description": .string("Write a separate SRT from the script with estimated timings.")]),
         "video_model_id": .object(["type": .string("string"), "description": .string("generateVideo only. Use an id from list_video_models or auto for agent selection. Omit for a local composition. Mutually exclusive with film_studio_mode.")]),
-        "duration_seconds": .object(["type": .string("integer"), "description": .string("Model clips default to 8s. Editable compositions allow 1–300s.")]),
+        "duration_seconds": .object(["type": .string("integer"), "description": .string("Model clips default to 8s. Editable compositions accept any positive whole number of seconds.")]),
         "aspect_ratio": .object(["type": .string("string"), "enum": .array(["16:9", "9:16", "1:1", "4:5"].map { .string($0) })]),
         "depends_on_previous": .object(["type": .string("boolean"), "description": .string("Use the previous output (default true). False uses the job input and keeps step order.")]),
         "requires_review": .object(["type": .string("boolean")]),
@@ -1093,7 +1097,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         branchPlatform: branch,
         orderIndex: order,
         instructions: item["instructions"]?.stringValue ?? "",
-        targetLanguageCode: item["target_language_code"]?.stringValue,
+        targetLanguageCode: item["target_language_code"]?.stringValue ?? (kind == .translateVideo ? existing?.targetLanguageCode : nil),
         toneRaw: item["tone"]?.stringValue,
         presetID: item["preset_id"]?.stringValue,
         modelRef: preserveModel ? existing?.modelRef : nil,
@@ -1105,6 +1109,23 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         dependsOnPrevious: item["depends_on_previous"]?.boolValue ?? existing?.dependsOnPrevious,
         splitPlatforms: splitPlatforms
       )
+      if let parts = item["translation_parts"] {
+        guard kind == .translateVideo, let list = parts.arrayValue, !list.isEmpty else {
+          throw ToolMessageError("Select at least one translation_parts value for translateVideo.")
+        }
+        step.translationParts = Set(try list.map { value in
+          guard let part = value.stringValue.flatMap(VideoTranslationPart.init(rawValue:)) else {
+            throw ToolMessageError("Use remotion, captions or narration in translation_parts.")
+          }
+          return part
+        })
+      } else if kind == .translateVideo {
+        step.translationParts = existing?.translationParts
+      }
+      // Preserve inspector selections when the agent edits a step by ID.
+      step.musicModelID = existing?.musicModelID
+      step.speechProvider = existing?.speechProvider
+      step.agentChoosesNarrative = existing?.agentChoosesNarrative
       if motion {
         step.agentMotion = true
         let before = existing?.usesMotionAgent == true ? existing : nil
@@ -1117,9 +1138,9 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         if step.filmStudioImage == true { step.modelRef = nil }
       }
       if kind.isAudioStep {
-        if kind == .generateAudio { step.audioIsMusic = item["audio_is_music"]?.boolValue }
-        step.directAudioWithAgent = item["agent_direction"]?.boolValue
-        if step.directAudioWithAgent == false { step.modelRef = nil }
+        if kind == .generateAudio { step.audioIsMusic = item["audio_is_music"]?.boolValue ?? existing?.audioIsMusic }
+        step.directAudioWithAgent = item["agent_direction"]?.boolValue ?? existing?.directAudioWithAgent
+        if step.directAudioWithAgent == false && !step.choosesAudioModel { step.modelRef = nil }
       }
       if item["resolution"] != nil || item["fps"] != nil || item["export_captions"] != nil {
         let edge = item["resolution"]?.numberValue.flatMap { Int(exactly: $0) }
@@ -1132,8 +1153,10 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         step.renderSettings = FilmRenderSettings(shortEdge: edge, fps: fps, exportCaptions: item["export_captions"]?.boolValue)
       }
       if kind == .generateVideo {
-        guard step.videoDurations.contains(step.videoSeconds), step.videoAspects.contains(step.videoAspect) else {
-          throw ToolMessageError("Unsupported duration or aspect ratio for this video. Try 8 seconds and 16:9 or 9:16.")
+        guard step.supportsVideoDuration, step.videoAspects.contains(step.videoAspect) else {
+          throw ToolMessageError(step.usesVideoModel
+            ? "Unsupported duration or aspect ratio for this video. Try 8 seconds and 16:9 or 9:16."
+            : "Use positive whole seconds and a supported aspect ratio.")
         }
       }
       parsed.append(step)
@@ -1145,6 +1168,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
       }
       parsed.insert(WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0), at: 0)
     }
+    _ = try WorkflowGraphValidator.topologicalOrder(steps: parsed, edges: WorkflowGraphBuilder.deriveEdges(from: parsed))
     return parsed
   }
 
@@ -1236,6 +1260,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
           }
           else { s["film_studio_mode"] = step.videoMode.rawValue }
         }
+        if step.kind == .translateVideo { s["translation_parts"] = step.translatedParts.map(\.rawValue).sorted() }
         s["resolution"] = step.renderSettings?.shortEdge
         s["fps"] = step.renderSettings?.fps
         s["export_captions"] = step.renderSettings?.exportCaptions

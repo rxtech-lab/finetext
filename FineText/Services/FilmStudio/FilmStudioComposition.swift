@@ -17,9 +17,9 @@ struct FilmStudioComposition: Sendable {
   init(step: WorkflowStepDefinition, text: String) throws {
     mode = step.videoMode
     allows3D = step.includes3D
-    seconds = step.durationSeconds ?? 10
-    guard (1...300).contains(seconds) else {
-      throw FilmStudioError.toolError("Choose a duration from 1 to 300 seconds.")
+    seconds = step.videoSeconds
+    guard VideoLength.validSeconds.contains(seconds) else {
+      throw FilmStudioError.toolError("Enter a valid duration in positive whole seconds.")
     }
     let settings = step.renderSettings ?? FilmRenderSettings()
     fps = settings.fps ?? 30
@@ -35,6 +35,25 @@ struct FilmStudioComposition: Sendable {
     instructions = step.instructions.trimmed
     script = text.trimmed.isEmpty ? instructions : text.trimmed
     guard !script.isEmpty else { throw FilmStudioError.toolError("Add text to the draft or video step.") }
+  }
+
+  /// Build a new composition from the saved project, keeping the original edit list outside the model's control.
+  init(translating original: FilmStudioClient.EditableComposition, reply: String?, script: String,
+       language: Language, visuals: [FilmStudioClip]) throws {
+    width = original.width
+    height = original.height
+    fps = original.fps
+    seconds = original.seconds
+    allows3D = original.source.contains("<ThreeCanvas")
+    mode = allows3D ? .combined : .remotion
+    self.script = script
+    instructions = "Translated into \(language.name)"
+    if let reply {
+      try applySource(reply, visuals: [])
+    } else {
+      authored = MotionSource.body(original.source)
+    }
+    cuts = try MotionCut.read(source: original.source, visuals: visuals, seconds: Double(seconds))
   }
 
   private var titles: [String] {
@@ -130,9 +149,12 @@ struct FilmStudioComposition: Sendable {
 
 extension FilmStudioComposition {
   /// Never cut off speech. The requested duration is a target when narration runs longer.
-  mutating func fit(narration duration: Double) {
-    guard duration.isFinite else { return }
-    seconds = min(300, max(seconds, Int((duration + 1).rounded(.up))))
+  mutating func fit(narration duration: Double) throws {
+    guard duration >= 0, let required = Int(exactly: (duration + 1).rounded(.up)),
+          VideoLength.validSeconds.contains(required) else {
+      throw FilmStudioError.toolError("Invalid narration duration.")
+    }
+    seconds = max(seconds, required)
   }
 
   /// Write the script and score before the picture, so the animation can follow real audio timing.
@@ -405,8 +427,33 @@ struct MotionCut: Codable, Sendable {
 
 /// Approximate cue times from the spoken script without requesting paid transcription.
 enum FilmCaptions {
+  /// Only cue text goes to the model. Keep numbering and timing from the source track.
+  struct Track {
+    private let cues: [[String]]
+    var lines: [String] { cues.map { $0.dropFirst(2).joined(separator: "\n") } }
+
+    init(_ srt: String) throws {
+      cues = srt.replacingOccurrences(of: "\r\n", with: "\n").trimmed.components(separatedBy: "\n\n")
+        .map { $0.components(separatedBy: "\n") }
+      guard !cues.isEmpty, cues.allSatisfy({ $0.count >= 3 && $0[1].contains(" --> ") }) else {
+        throw FilmStudioError.toolError("The source captions are incomplete. Regenerate captions before translating.")
+      }
+    }
+
+    func translated(_ lines: [String]?) throws -> String {
+      guard let lines, lines.count == cues.count, lines.allSatisfy({ !$0.trimmed.isEmpty }) else {
+        throw FilmStudioError.invalidComposition("The model must translate each caption exactly once.")
+      }
+      return zip(cues, lines).map { cue, line in
+        let text = line.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+          .filter { !$0.isEmpty }.joined(separator: "\n")
+        return "\(cue[0])\n\(cue[1])\n\(text)\n"
+      }.joined(separator: "\n")
+    }
+  }
+
   static func srt(script: String, duration: Double, trim: Double) throws -> String {
-    guard duration.isFinite, duration > 0, duration < 86400, trim > 0, !script.trimmed.isEmpty else {
+    guard duration.isFinite, duration > 0, duration <= Double(VideoLength.validSeconds.upperBound), trim > 0, !script.trimmed.isEmpty else {
       throw FilmStudioError.toolError("Add a script and a timed video to export captions.")
     }
     var lines = [String]()
@@ -424,7 +471,7 @@ enum FilmCaptions {
     let total = Double(lines.reduce(0) { $0 + $1.count })
     let limit = Int((min(duration, trim) * 1000).rounded())
     func time(_ ms: Int) -> String {
-      String(format: "%02d:%02d:%02d,%03d", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
+      String(format: "%02ld:%02ld:%02ld,%03ld", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
     }
     var consumed = 0, start = 0
     var cues = [String]()

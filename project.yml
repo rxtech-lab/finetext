@@ -125,7 +125,6 @@ targets:
         SUFeedURL: https://update.finetext.rxlab.app/appcast.xml
         PresetsURL: $(PRESETS_URL)
         OAuthBrokerBaseURL: $(OAUTH_BROKER_BASE_URL)
-        FlowcyBaseURL: $(FLOWCY_BASE_URL)
         FlowcyOAuthClientID: $(FLOWCY_OAUTH_CLIENT_ID)
         FlowcyPasskeysEnabled: $(FLOWCY_PASSKEYS_ENABLED)
         CFBundleURLTypes:

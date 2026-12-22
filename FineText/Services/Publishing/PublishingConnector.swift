@@ -66,6 +66,14 @@ struct BrowserSharePlan: Sendable, Equatable {
     case .x:
       let text = XPublishingConnector.composedText(for: composition)
       guard let url = XPublishingConnector.shareURL(for: composition) else { return nil }
+      if url == XPublishingConnector.composerURL {
+        return BrowserSharePlan(
+          platform: .x, url: url, composedText: text,
+          prefillsTextInURL: false, copiesTextToClipboard: true,
+          helperNote: "This caption is too long for a share link. FineText will copy it and open X. Paste with ⌘V before adding media.",
+          openedMessage: "Caption copied. Press ⌘V to paste it into X."
+        )
+      }
       return BrowserSharePlan(
         platform: .x,
         url: url,

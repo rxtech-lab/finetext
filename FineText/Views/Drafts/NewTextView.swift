@@ -56,9 +56,10 @@ struct NewTextView: View {
 
         Divider()
 
-        RichDraftEditorView(markdown: $draft.originalText) {
+        RichDraftEditorView(draft: draft) {
           studio.markDraftEdited(draft)
         }
+        .id(draft.id)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       .padding(.horizontal, 24)
@@ -217,8 +218,7 @@ struct NewTextView: View {
           .disabled(studio.isExecutingFlow)
         }
         Button("Inspect Flow Run") {
-          studio.selectedWorkflowID = run.workflowID
-          studio.selectedDestination = .flows
+          studio.openFlow(for: draft, workflowID: run.workflowID)
         }
       }
     }
@@ -229,8 +229,10 @@ struct NewTextView: View {
       HStack {
         Text("Flow").font(.headline)
         Spacer()
-        Button(studio.activeWorkflows.isEmpty ? "Browse Flows" : "Edit Flow") { studio.selectedDestination = .flows }
-          .buttonStyle(.borderless)
+        Button(studio.activeWorkflows.isEmpty ? "Browse Flows" : "Edit Flow") {
+          studio.openFlow(for: draft, workflowID: studio.selectedWorkflow?.id)
+        }
+        .buttonStyle(.borderless)
       }
 
       if studio.activeWorkflows.isEmpty {
