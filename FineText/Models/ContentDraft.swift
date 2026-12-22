@@ -1,11 +1,30 @@
 import Foundation
 import SwiftData
+import ImageIO
+import UniformTypeIdentifiers
 
 /// A content creation draft whose original text stays preserved independently of generated versions and edits.
 @Model final class ContentDraft {
   var id = UUID()
   var title = ""
   var originalText = ""
+  /// Binary property list keyed by Markdown reference ID. Image bytes stay out of text prompts.
+  @Attribute(.externalStorage) var inlineImagesData: Data?
+
+  var inlineImages: [String: Data] {
+    get {
+      guard let inlineImagesData else { return [:] }
+      return (try? PropertyListDecoder().decode([String: Data].self, from: inlineImagesData)) ?? [:]
+    }
+    set {
+      inlineImagesData = newValue.isEmpty ? nil : try? PropertyListEncoder().encode(newValue)
+    }
+  }
+
+  var textMarkdown: String {
+    DraftImageReference.removingImages(from: originalText)
+  }
+
   var createdAt = Date.now
   var updatedAt = Date.now
   var selectedWorkflowID: UUID?
@@ -28,7 +47,7 @@ import SwiftData
 
   /// Visible plain text derived from the draft's canonical Markdown source.
   var plainText: String {
-    DraftMarkdown.plainText(fromMarkdown: originalText)
+    DraftMarkdown.plainText(fromMarkdown: textMarkdown)
   }
 
   var displayTitle: String {
@@ -79,8 +98,31 @@ import SwiftData
 
     ## Original Text
 
-    \(originalText)
+    \(DraftImageReference.export(originalText, images: inlineImages))
     """
+  }
+}
+
+/// Reference-style Markdown keeps edits small even for large screenshots.
+enum DraftImageReference {
+  static let pattern = try! NSRegularExpression(pattern: #"!\[Image\]\[finetext-([0-9A-F-]{36})\]"#)
+
+  static func marker(_ id: String) -> String { "![Image][finetext-\(id)]" }
+
+  static func removingImages(from markdown: String) -> String {
+    guard markdown.contains("![Image][finetext-") else { return markdown }
+    return pattern.stringByReplacingMatches(in: markdown, range: NSRange(markdown.startIndex..., in: markdown), withTemplate: "")
+  }
+
+  static func export(_ markdown: String, images: [String: Data]) -> String {
+    var result = markdown
+    for (id, data) in images where markdown.contains(marker(id)) {
+      guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let type = CGImageSourceGetType(source),
+            let mime = UTType(type as String)?.preferredMIMEType else { continue }
+      result += "\n\n[finetext-\(id)]: data:\(mime);base64,\(data.base64EncodedString())"
+    }
+    return result
   }
 }
 

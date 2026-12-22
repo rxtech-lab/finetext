@@ -56,9 +56,10 @@ struct NewTextView: View {
 
         Divider()
 
-        RichDraftEditorView(markdown: $draft.originalText) {
+        RichDraftEditorView(draft: draft) {
           studio.markDraftEdited(draft)
         }
+        .id(draft.id)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       .padding(.horizontal, 24)

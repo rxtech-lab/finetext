@@ -2047,6 +2047,64 @@ actor SendCounter {
     print("PASS: persisted aliases, identity checks, per-account publishing, receipts and analytics")
   }
 
+  @MainActor private static func verifyDraftImages(_ png: Data, file: URL, directory: URL) throws {
+    _ = NSApplication.shared
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 400))
+    editor.isRichText = true
+    editor.importsGraphics = false
+    editor.textStorage!.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: "Before replace after"))
+    editor.setSelectedRange(NSRange(location: 7, length: 7))
+    board.setString("alternate clipboard text", forType: .string)
+    board.setData(png, forType: .png)
+    precondition(editor.pasteContents(of: board))
+    precondition(editor.string == "Before \u{FFFC} after" && editor.selectedRange().location == 8)
+    editor.setSelectedRange(NSRange(location: 7, length: 1))
+    precondition(editor.writeSelection(to: board, types: [.string]))
+    precondition(board.data(forType: .png) == png && board.data(forType: .tiff) != nil)
+    editor.selectAll(nil)
+    editor.toggleInlineStyle(\.isBold)
+    editor.applyBlockStyle(.blockquote)
+    editor.clearSelectionFormatting()
+    let saved = DraftEditorDocument(editor.textStorage!)
+    precondition(saved.images.count == 1 && saved.images.values.first == png)
+    precondition(editor.writeSelection(to: board, types: [.string]))
+    precondition(board.string(forType: .string) == "Before  after" && board.data(forType: .rtfd) != nil)
+    editor.string = ""
+    precondition(editor.pasteContents(of: board))
+    precondition(editor.string == "Before \u{FFFC} after")
+    precondition(DraftEditorDocument(editor.textStorage!).images == saved.images)
+    let store = directory.appending(path: "editor.store")
+    do {
+      let container = StudioPersistence.makeContainer(url: store)
+      precondition(container.health.isPersistent)
+      let draft = ContentDraft(originalText: saved.markdown)
+      draft.inlineImages = saved.images
+      container.container.mainContext.insert(draft)
+      try container.container.mainContext.save()
+    }
+    let reopened = StudioPersistence.makeContainer(url: store)
+    let draft = try reopened.container.mainContext.fetch(FetchDescriptor<ContentDraft>()).first!
+    precondition(draft.plainText == "Before  after" && draft.textMarkdown == draft.plainText)
+    precondition(draft.exportMarkdown().contains("data:image/png;base64," + png.base64EncodedString()))
+    let rendered = DraftEditorDocument(markdown: draft.originalText, images: draft.inlineImages).render()
+    precondition(rendered.string == editor.string && DraftEditorDocument(rendered).images == saved.images)
+    editor.setSelectedRange(NSRange(location: 7, length: 1))
+    editor.deleteBackward(nil)
+    precondition(DraftEditorDocument(editor.textStorage!).images.isEmpty)
+    board.clearContents()
+    board.writeObjects([file as NSURL])
+    precondition(editor.pasteContents(of: board))
+    precondition(DraftEditorDocument(editor.textStorage!).images.values.first == png)
+    board.clearContents()
+    board.setString("**bold**", forType: .string)
+    editor.selectAll(nil)
+    precondition(editor.pasteContents(of: board) && editor.string == "bold")
+    precondition(DraftMarkdown.markdown(from: editor.textStorage!) == "**bold**")
+    print("PASS: draft image paste, copy, mixed selections, formatting, persistence, export and deletion")
+  }
+
   @MainActor static func main() async throws {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
     try await verifyEmailStepAndOAuth(in: tempDir)
@@ -2324,6 +2382,7 @@ actor SendCounter {
     let pngBytes = rep.representation(using: .png, properties: [:])!
     let imgFile = mediaDir.appending(path: "clipboard-test.png")
     try pngBytes.write(to: imgFile)
+    try verifyDraftImages(pngBytes, file: imgFile, directory: tempDir)
     let imgAsset = MediaAsset(kind: .image, title: "Test PNG", relativeFilePath: "clipboard-test.png", mimeType: "image/png", source: .imported)
     precondition(MediaClipboard.copyAsset(imgAsset, in: mediaDir, to: testPasteboard))
     precondition(testPasteboard.data(forType: .png) != nil, "Copying an image must supply PNG bytes for web composers")

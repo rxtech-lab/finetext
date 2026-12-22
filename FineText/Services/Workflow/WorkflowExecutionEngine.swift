@@ -256,7 +256,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     guard baseIDs.isSubset(of: newIDs), allowingEdits || !newIDs.isSubset(of: oldIDs) else { return nil }
     if let source = old.first(where: { $0.kind == .originalText }),
        let result = run.result(for: source.id), result.state == .completed,
-       result.outputText != draft.originalText { return nil }
+       result.outputText != draft.textMarkdown { return nil }
 
     // Temporary branches have generated IDs. Keep the original definitions and platform selection.
     let temporary = old.filter { !baseIDs.contains($0.id) }

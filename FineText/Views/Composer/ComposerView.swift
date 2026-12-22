@@ -872,9 +872,9 @@ struct ComposerView: View {
     guard let draft = studio.activeDraft, studio.activeRun == nil else { return }
     let platforms: [PublishingPlatform] = [.x, .youtube, .tiktok]
     for platform in platforms {
-      let baseCaption = draft.originalText.trimmed.isEmpty
+      let baseCaption = draft.textMarkdown.trimmed.isEmpty
         ? "Today we're launching FineText flows across platforms."
-        : PlatformFormattingPolicy.normalizeOutput(draft.originalText, for: platform.textFormat)
+        : PlatformFormattingPolicy.normalizeOutput(draft.textMarkdown, for: platform.textFormat)
       let comp = PlatformComposition(
         draftID: draft.id,
         platform: platform,

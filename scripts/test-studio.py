@@ -56,6 +56,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Presets.swift',
         'FineText/Services/GrammarMarkup.swift',
         'FineText/Services/DraftMarkdown.swift',
+        'FineText/Views/Drafts/RichDraftEditorView.swift',
         'FineText/Models/ContentDraft.swift',
         'FineText/Models/Workflow.swift',
         'FineText/Models/WorkflowVersion.swift',

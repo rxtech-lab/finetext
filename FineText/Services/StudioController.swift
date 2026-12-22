@@ -533,7 +533,7 @@ extension Workspace {
     do {
       _ = try await workflowEngine.execute(
         run: run,
-        originalText: draft.originalText,
+        originalText: draft.textMarkdown,
         draftTitle: draft.title,
         storageHealth: storageHealth,
         scope: scope
