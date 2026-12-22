@@ -3,9 +3,13 @@ import SwiftUI
 
 @MainActor @Observable final class AppNavigation {
   static let shared = AppNavigation()
+  static let workspaceID = "main"
+  static let agentWindowID = "agent"
+  static let videoAgentWindowID = "video-agent"
   struct Request {
     let id = UUID()
-    let destination: DeepLink
+    /// A Dock reopen has no new destination. Keep the current workspace selection.
+    let destination: DeepLink?
   }
   var request: Request?
   var browseHuggingFace = false
@@ -27,14 +31,10 @@ import SwiftUI
       return
     }
     #endif
-    // Ensure the main workspace window opens cleanly on launch even if macOS window restoration had it closed.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-      let hasMainWindow = NSApp.windows.contains { $0.isVisible && $0.level == .normal && $0.frame.width >= 600 }
-      if !hasMainWindow {
-        let dest = Self.launchDestinationRaw()
-        AppNavigation.shared.request = .init(destination: .studio(dest))
-      }
-    }
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
   }
 
   func application(_ application: NSApplication, open urls: [URL]) {
@@ -45,18 +45,8 @@ import SwiftUI
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    if !flag {
-      AppNavigation.shared.request = .init(destination: .studio("newText"))
-    }
-    return true
-  }
-
-  private static func launchDestinationRaw() -> String {
-    let args = ProcessInfo.processInfo.arguments
-    if let idx = args.firstIndex(of: "-FineTextDestination"), idx + 1 < args.count {
-      return args[idx + 1]
-    }
-    return "newText"
+    AppNavigation.shared.request = .init(destination: nil)
+    return false
   }
 }
 
@@ -74,16 +64,20 @@ struct DeepLinkMenuLabel: View {
         guard let request = navigation.request else { return }
         navigation.request = nil
         switch request.destination {
+        case nil:
+          openWindow(id: AppNavigation.workspaceID)
         case .rewrite:
           workspace.route = nil
           workspace.tab = .rewrite
-          studio.selectedDestination = .newText
-          openWindow(id: "main")
+          studio.selectedDestination = .drafts
+          openWindow(id: AppNavigation.workspaceID)
+        case .agent:
+          openWindow(id: AppNavigation.agentWindowID)
         case .studio(let raw):
           if let dest = StudioDestination(rawValue: raw) {
             studio.selectedDestination = dest
           }
-          openWindow(id: "main")
+          openWindow(id: AppNavigation.workspaceID)
         case .settings(let tab):
           showSettings(tab)
         case .huggingFace:
@@ -95,7 +89,7 @@ struct DeepLinkMenuLabel: View {
   }
 
   private func showSettings(_ tab: SettingsTab) {
-    UserDefaults.standard.set(tab.rawValue, forKey: DefaultsKey.settingsTab)
+    DefaultsKey.store.set(tab.rawValue, forKey: DefaultsKey.settingsTab)
     openSettings()
   }
 }

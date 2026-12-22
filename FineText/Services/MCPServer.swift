@@ -60,7 +60,7 @@ import Observation
 
   var isEnabled: Bool {
     didSet {
-      UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey)
+      DefaultsKey.store.set(isEnabled, forKey: Self.enabledKey)
       isEnabled ? start() : stop()
     }
   }
@@ -70,9 +70,9 @@ import Observation
 
   init(tools: MCPTools) {
     self.tools = tools
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     defaults.register(defaults: [Self.enabledKey: true, Self.portKey: Self.defaultPort])
-    isEnabled = defaults.bool(forKey: Self.enabledKey)
+    isEnabled = FineTextSession.current == .normal && defaults.bool(forKey: Self.enabledKey)
     let saved = defaults.integer(forKey: Self.portKey)
     port = (1024...65535).contains(saved) ? saved : Self.defaultPort
     if isEnabled { start() }
@@ -81,7 +81,7 @@ import Observation
   func setPort(_ value: Int) {
     guard (1024...65535).contains(value), value != port else { return }
     port = value
-    UserDefaults.standard.set(value, forKey: Self.portKey)
+    DefaultsKey.store.set(value, forKey: Self.portKey)
     if isEnabled { start() }
   }
 

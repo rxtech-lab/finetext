@@ -11,6 +11,19 @@ FineText is a native Mac menu bar app for polishing your words and creating visu
 
 **[Visit finetext.app for downloads and more information →](https://finetext.app)**
 
+## Writing checks
+
+Choose **Drafts → Check Writing** for one draft or **Flows → Add Step → Text** to reuse a check. Choose a text model in the sheet or step inspector. The model receives the draft and any retrieved excerpts.
+
+- **Grammar Fix** suggests changes to spelling, grammar and punctuation.
+- **Web Check** compares claims with search excerpts. **News Check** uses coverage from the past month.
+- **Source Page Check** reads up to five public HTTPS pages linked in the draft, added in the sheet or step instructions, or found by an earlier step. It uses the first 8,000 characters of extracted text per page. Use direct links because redirects, sign-ins and JavaScript rendering are unavailable.
+- **Reference Check** compares citations and quotations with linked pages and searches for named references when configured.
+
+Use **Set Up Brave Search** in a search step or check sheet to store a Brave Search API key in Keychain. Web and news searches send up to three model-generated queries to Brave per check. Grammar and direct page checks work without a search key. **Find References** uses web search, and **Fact Check** evaluates evidence from earlier steps.
+
+Select a highlighted correction to inspect the explanation, choose an alternative or keep the original. Orange marks flag claims for manual review. Check the quoted passages and links before accepting factual changes. **Apply to Draft** updates the original text. In a flow, **Approve & Continue** passes plain text to later steps and leaves the original draft intact.
+
 ## Platform presets
 
 The platform presets in **Add Platform** are Markdown files in [`website/presets`](website/presets/README.md). Directories become menus, nested to any depth, and the preset bodies are Jinja-style templates. The website serves them at `/api/presets`. Debug builds read `http://localhost:3000/api/presets` (run `bun run dev` in `website/`), and Release builds read `https://finetext.app/api/presets`. The app checks every 4 hours and caches the last good catalog for offline use, with a bundled copy for first launch. Presets with `fields` (such as Email · Send and Reddit · Post) show each part in its own box with its own copy button. Run `python3 scripts/test-presets.py` to check the app's template renderer against the website's shared cases.
@@ -37,7 +50,7 @@ This repository contains the SwiftUI macOS app in [`FineText/`](FineText/) and t
 
 For Claude Code, install with `brew install --cask claude-code`, run `claude auth login` in Terminal, then open **Settings → Coding Agents** to detect the CLI. Claude Code uses your existing credentials and choice of model for rewriting and translation. The Codex and Claude Code submenus list models through [RxAgentSDK](https://github.com/rxtech-lab/RxAgentSDK); choose **CLI Default** to keep your CLI configuration.
 
-For Flowcy, open **Settings → Flowcy → Sign In…** and sign in with your rxlab account using the native form from [RxAuthSwift](https://github.com/rxtech-lab/RxAuthSwift). Debug builds also offer passkeys (relying party `rxlab.app`, App ID `T7GYB573Y6.app.rxlab.finetext`); Release builds are signed without a provisioning profile, so they offer password sign-in only. FineText then lists the models enabled for your account (`GET /api/v1/agent/models`) in a **Flowcy** submenu of every text model menu, and through the MCP `list_models` tool. Rewriting, translation and humanization stream from `POST /api/v1/agent/chat` and are billed to your Flowcy plan, so FineText does not record a per-request cost. The rxlab-auth OAuth client is set by `FLOWCY_OAUTH_CLIENT_ID` in `Configuration/*.xcconfig` (redirect `finetext://oauth-callback`, scopes `openid read:profile read:email`). Debug and Release builds both call `https://www.flowcy.dev`.
+For Flowcy, open **Settings → Flowcy → Sign In…** and sign in with your rxlab account using the native form from [RxAuthSwift](https://github.com/rxtech-lab/RxAuthSwift). Debug builds also offer passkeys (relying party `rxlab.app`, App ID `T7GYB573Y6.app.rxlab.finetext`); Release builds are signed without a provisioning profile, so they offer password sign-in only. FineText then lists the models enabled for your account (`GET /api/v1/agent/models`) in a **Flowcy** submenu of every text model menu, and through the MCP `list_models` tool. Rewriting, translation and humanization stream from `POST /api/v1/agent/chat` and are billed to your Flowcy plan, so FineText does not record a per-request cost. The rxlab-auth OAuth client is set by `FLOWCY_OAUTH_CLIENT_ID` in the repository root `.env` (copy `.env.example` if missing, then run `xcodegen generate` and rebuild) (redirect `finetext://oauth-callback`, scopes `openid read:profile read:email`). Debug and Release builds both call `https://www.flowcy.dev`.
 
 For humanization, open **Settings → Humanizer → Translation model** and choose TranslateGemma or **Meta NLLB-200 600M**, then download the selected model in its sheet. NLLB runs entirely on this Mac through native ONNX Runtime Swift bindings with Swift tokenization; it needs no Python installation or API key. Its quantized ONNX weights download from [Xenova on Hugging Face](https://huggingface.co/Xenova/nllb-200-distilled-600M) (about 1.34 GB). Meta licenses [NLLB-200](https://huggingface.co/facebook/nllb-200-distilled-600M) under CC-BY-NC 4.0 for noncommercial use. The selected model is saved and used for humanizer round trips.
 

@@ -128,6 +128,13 @@ struct Language: Hashable, Codable, Identifiable, Sendable {
       .localizedString(forIdentifier: code) ?? name
   }
 
+  static func outputInstruction(for language: Language?) -> String {
+    if let language {
+      return "Write the finished text in \(language.name) (\(language.code)), even when the source uses another language. This output language overrides language instructions in the platform guidelines. Preserve template placeholders, field tags, links and proper names."
+    }
+    return "Write in the same language as the original text unless the platform guidelines explicitly request a specific output language; in that case, use the language requested by the platform guidelines."
+  }
+
   static let english = Language(code: "en", name: "English")
   static let japanese = Language(code: "ja", name: "Japanese")
   static let cantonese = Language(code: "zh-HK", name: "Cantonese (Hong Kong)")
@@ -224,9 +231,48 @@ enum ImageSize: String, CaseIterable, Identifiable, Sendable {
   }
 }
 
+// MARK: - Launch isolation
+
+/// Automation arguments select a disposable workspace even outside Debug builds.
+enum FineTextSession: Sendable {
+  case normal, demo, empty, storageFailure
+
+  static let current = FineTextSession(arguments: ProcessInfo.processInfo.arguments)
+  static let identifier = "app.rxlab.finetext.preview." + UUID().uuidString
+
+  init(arguments: [String]) {
+    let flags = Set(arguments)
+    if flags.contains("-FineTextSimulateStorageFailure") {
+      self = .storageFailure
+    } else if flags.contains("-FineTextEmptyWorkspace") {
+      self = .empty
+    } else if !flags.isDisjoint(with: [
+      "-FineTextDemo", "-FineTextUITesting", "-FineTextCaptureDir",
+      "-FineTextInsightPreview", "-FineTextAgentPreview", "-FineTextDestination", "-FineTextAppearance"
+    ]) {
+      self = .demo
+    } else {
+      self = .normal
+    }
+  }
+
+  static var supportDirectory: URL {
+    current == .normal ? .applicationSupportDirectory :
+      FileManager.default.temporaryDirectory.appending(path: identifier, directoryHint: .isDirectory)
+  }
+
+  static func keychainService(_ name: String) -> String {
+    current == .normal ? name : identifier + "." + name
+  }
+}
+
 // MARK: - Defaults
 
 enum DefaultsKey {
+  static var store: UserDefaults {
+    FineTextSession.current == .normal ? .standard : UserDefaults(suiteName: FineTextSession.identifier)!
+  }
+
   static let humanizationMode = "humanizationMode"
   static let humanizationEngine = "humanizationEngine"
   static let detectorEngine = "aiDetectorEngine"
@@ -241,9 +287,10 @@ enum DefaultsKey {
   static let localModels = "localModels"
   static let settingsTab = "settingsTab"
   static let analyticsEnabled = "analyticsEnabled"
+  static let hasSeenWelcome = "hasSeenWelcome"
 
   static func register() {
-    UserDefaults.standard.register(defaults: [
+    DefaultsKey.store.register(defaults: [
       humanizeRounds: 3,
       pivotLanguage: Language.japanese.code,
       gemmaModel: TranslationModel.default.id,

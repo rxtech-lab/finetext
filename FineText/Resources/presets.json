@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "522452d6b70ef4b6",
+  "version": "7580bdeeaefb0e5f",
   "items": [
     {
       "type": "preset",
@@ -49,9 +49,10 @@
             "zh-TW": "長貼文"
           },
           "promptTitle": "X Long Post",
-          "template": "- A single long-form X post. It may exceed 300 words when needed to preserve the source's ideas and detail; do not apply the short-post character limit.\n- Lead with a clear hook, then develop the ideas in a logical order using short, readable paragraphs.\n- Preserve the author's meaning, facts, examples, and nuance. Do not pad the post to reach a word count or invent details.\n- Return one continuous post, not a thread. No thread numbering or artificial splits into short posts.\n- At most 1-2 relevant hashtags, only if they add value. No hashtag walls.\n",
+          "template": "- Write a single long-form X post of at most {{ character_limit }} characters. It may exceed 300 words when needed to preserve the source's ideas and detail.\n- Lead with a clear hook, then develop the ideas in a logical order using short, readable paragraphs.\n- Preserve the author's meaning, facts, examples, and nuance. Do not pad the post to reach a word count or invent details.\n- Return one continuous post, not a thread. No thread numbering or artificial splits into short posts.\n- At most 1-2 relevant hashtags, only if they add value. No hashtag walls.\n",
           "symbol": "xmark",
-          "tone": "witty"
+          "tone": "witty",
+          "characterLimit": 25000
         },
         {
           "type": "preset",
@@ -84,6 +85,42 @@
         }
       ],
       "symbol": "xmark"
+    },
+    {
+      "type": "preset",
+      "id": "threads",
+      "title": {
+        "en": "Threads"
+      },
+      "promptTitle": "Threads Post",
+      "template": "- Write one conversational Threads post of at most {{ character_limit }} characters.\n- Open with a specific observation and keep the paragraphs short.\n- Invite a reply only when the source raises a genuine question. Avoid hashtag lists and engagement bait.\n",
+      "symbol": "at",
+      "tone": "friendly",
+      "characterLimit": 500
+    },
+    {
+      "type": "preset",
+      "id": "instagram",
+      "title": {
+        "en": "Instagram"
+      },
+      "promptTitle": "Instagram Caption",
+      "template": "- Write an Instagram caption of at most {{ character_limit }} characters. Make the first line stand on its own before the caption is expanded.\n- Use short paragraphs and a few relevant hashtags only when helpful.\n- Describe visual details only if the source supplies them. Preserve credits and mentions.\n",
+      "symbol": "camera.aperture",
+      "tone": "friendly",
+      "characterLimit": 2200
+    },
+    {
+      "type": "preset",
+      "id": "facebook",
+      "title": {
+        "en": "Facebook"
+      },
+      "promptTitle": "Facebook Post",
+      "template": "- Write a Facebook post with a clear opening and short, readable paragraphs.\n- Give readers enough context to understand the update without opening a link. Keep any event details, dates and links accurate.\n- Keep the post within {{ character_limit }} characters. Avoid requests for likes or shares.\n",
+      "symbol": "person.2.square.stack",
+      "tone": "informative",
+      "characterLimit": 63206
     },
     {
       "type": "menu",
@@ -249,6 +286,18 @@
         }
       ],
       "symbol": "play.rectangle"
+    },
+    {
+      "type": "preset",
+      "id": "tiktok",
+      "title": {
+        "en": "TikTok"
+      },
+      "promptTitle": "TikTok Caption",
+      "template": "- Write a short TikTok caption. Put the main idea in the first line and keep the whole caption within {{ character_limit }} characters.\n- Use natural search terms from the source and only directly relevant hashtags.\n- Return only the caption. Omit script directions and avoid inventing video details or trends.\n",
+      "symbol": "music.note",
+      "tone": "concise",
+      "characterLimit": 2200
     },
     {
       "type": "menu",

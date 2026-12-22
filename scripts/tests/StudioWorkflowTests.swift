@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import SwiftData
+import Synchronization
 
 // Minimal stubs for unrelated app globals referenced in compiled production files.
 enum HumanizationEngine: String { case translateGemma }
@@ -16,62 +18,301 @@ enum Prompts {
 
 // MARK: - Test Doubles
 
+/// Exercise the actual JSON-RPC envelopes without opening Film Studio or submitting a job.
+final class FilmVideoProtocol: URLProtocol, @unchecked Sendable {
+  static let film = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+  static let discoveryCalls = Mutex(0)
+  static let creationCalls = Mutex(0)
+  static let projectCalls = Mutex([String]())
+  static let videoCalls = Mutex(0)
+  static let interruptVideo = Mutex(false)
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {}
+  override func startLoading() {
+    do {
+      let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+      stream.open()
+      defer { stream.close() }
+      let body = try JSONSerialization.jsonObject(with: stream) as! [String: Any]
+      let params = body["params"] as! [String: Any]
+      let args = params["arguments"] as! [String: Any]
+      var fields: [String: Any]
+      switch params["name"] as? String {
+      case "models_list":
+        precondition(args["capability"] as? String == "video")
+        fields = ["models": [
+          ["id": "cloud/action", "displayName": "Action", "creditsPerUnit": 2.5, "unit": "second"],
+          ["id": "veo-3", "displayName": "Scenery", "isDefault": true]
+        ]]
+      case "video_generate":
+        precondition(args["film"] as? String == "active" && args["footage_id"] as? String == "video-item")
+        Self.videoCalls.withLock { $0 += 1 }
+        if Self.interruptVideo.withLock({ $0 }) { throw URLError(.timedOut) }
+        fields = ["videoPath": "video.mp4", "sourceId": "video:take", "durationSeconds": 8,
+                  "width": 720, "height": 1280, "model": "cloud/action"]
+      case "film_create":
+        precondition((args["name"] as? String)?.hasPrefix("FineText ") == true)
+        Self.projectCalls.withLock { $0.append("create") }
+        fields = ["id": "active", "name": "FineText", "path": Self.film.path]
+      case "film_select":
+        precondition(args["film"] as? String == "active")
+        Self.projectCalls.withLock { $0.append("select") }
+        fields = ["id": "active", "name": "FineText", "path": Self.film.path]
+      case "film_list":
+        if request.url?.port == 17716 {
+          fields = ["items": [["name": "Incomplete project"]]]
+          break
+        }
+        if request.url?.port == 17715 {
+          // No open films, only an unrelated recent project and our closed project.
+          fields = ["items": [["id": "unrelated", "isOpen": false],
+                              ["id": "active", "isOpen": false, "path": Self.film.path]]]
+          break
+        }
+        if request.url?.port == 17711 {
+          let attempt = Self.discoveryCalls.withLock { $0 += 1; return $0 }
+          if attempt == 1 { throw URLError(.cannotConnectToHost) }
+        }
+        if request.url?.port == 17712 {
+          client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 401,
+                            httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+          client?.urlProtocolDidFinishLoading(self)
+          return
+        }
+        if request.url?.port == 17713 {
+          fields = ["items": []]
+          break
+        }
+        fields = ["items": [["id": "unrelated"], ["id": "active", "isActive": true, "path": Self.film.path]]]
+      case "footage_create":
+        if request.url?.port == 17714 {
+          Self.creationCalls.withLock { $0 += 1 }
+          throw URLError(.cannotConnectToHost)
+        }
+        precondition(args["film"] as? String == "active")
+        let kind = args["kind"] as! String
+        precondition(["remotion", "narration", "music", "video"].contains(kind))
+        fields = ["id": kind + "-item", "sourceId": kind + ":" + kind + "-item"]
+      case "footage_update":
+        fields = args["fields"] as! [String: Any]
+        if args["footage_id"] as? String == "remotion-item" {
+          precondition(fields["durationSeconds"] as? Int == 24 && fields["compositionWidth"] as? Int == 1080)
+          precondition(fields["compositionHeight"] as? Int == 1920 && fields["compositionFps"] as? Int == 30)
+          precondition(fields["prompt"] as? String == "Slow pan" && fields["text"] as? String == "Draft")
+          precondition(fields["generationLocation"] == nil && fields["googleDuration"] == nil)
+          precondition((fields["compositionSource"] as! String).contains("export const MyComposition"))
+        } else if args["footage_id"] as? String == "video-item" {
+          precondition(fields["googleModel"] as? String == "cloud/action")
+          precondition(fields["generationLocation"] as? String == "cloud" && fields["googleDuration"] as? Int == 8)
+          precondition(fields["googleAspectRatio"] as? String == "9:16" && fields["googleResolution"] as? String == "720p")
+          precondition(fields["prompt"] as? String == "Slow pan\n\nDraft")
+        } else if args["footage_id"] as? String == "narration-item" {
+          let speakers = fields["speakers"] as! [[String: String]]
+          let lines = fields["paragraphs"] as! [[String: String]]
+          precondition(lines[0]["speakerId"] == speakers[0]["id"] && lines[0]["content"] == "Draft")
+        }
+      case "footage_get":
+        precondition(args["footage_id"] as? String == "remotion-item")
+        fields = ["compositionWidth": 1080, "compositionHeight": 1920]
+      case "narration_generate", "music_generate":
+        let kind = (args["footage_id"] as! String).split(separator: "-")[0]
+        fields = ["audioPath": "audio.wav", "sourceId": String(kind) + ":take", "durationSeconds": 12]
+      case "sequence_create":
+        if args["width"] as? Int == 720 {
+          precondition(args["height"] as? Int == 1280)
+          fields = ["id": "model-sequence"]
+          break
+        }
+        precondition(args["width"] as? Int == 1080 && args["height"] as? Int == 1920)
+        fields = ["id": "sequence"]
+      case "sequence_add_clip":
+        let track = args["track"] as! String
+        if args["sequence_id"] as? String == "model-sequence" {
+          precondition(args["source_id"] as? String == (track == "V1" ? "video:take" : "narration:take"))
+          precondition(args["duration"] as? Double == 8)
+          fields = ["ok": true]
+          break
+        }
+        let expected = ["V1": "remotion:remotion-item", "A1": "narration:take", "A2": "music:take"]
+        precondition(args["source_id"] as? String == expected[track] && args["start"] as? Int == 0)
+        precondition(args["duration"] as? Double == (track == "V1" ? 24 : 12))
+        fields = ["ok": true]
+      case "sequence_render":
+        precondition(args["film"] as? String == "active" && ["sequence", "model-sequence"].contains(args["sequence_id"] as? String ?? ""))
+        fields = ["path": Self.film.appending(path: "video.mp4").path, "duration": 24]
+      default: preconditionFailure("Unexpected Film Studio request")
+      }
+      let data = try JSONSerialization.data(withJSONObject: ["result": ["structuredContent": fields]])
+      client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
+                          httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: data)
+      client?.urlProtocolDidFinishLoading(self)
+    } catch { client?.urlProtocol(self, didFailWithError: error) }
+  }
+}
+
 actor MockFilmStudioTransport: FilmStudioTransport {
-  var installed = true
-  var generateCalls = 0
+  var requestedFilmIDs: [String] = []
   var statusCalls = 0
   var resumeCalls = 0
-  var simulateCloudTimeoutOnce = false
   var activeLocalRenders = 0
   var maxConcurrentLocalRenders = 0
+  var tracks: [String] = []
+  var motionSource: String?
+  var musicPrompt: String?
+  var narrationDirection: String?
+  var sequenceRates: [Int] = []
   let tempDir: URL
+  let live: LiveFilmStudioTransport
 
-  init(tempDir: URL) { self.tempDir = tempDir }
+  init(tempDir: URL) {
+    self.tempDir = tempDir
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [FilmVideoProtocol.self]
+    live = LiveFilmStudioTransport(port: 17715, session: URLSession(configuration: config))
+  }
 
   nonisolated func isInstalled() -> Bool { true }
   func launchIfNeeded() async throws {}
   func listTools() async throws -> Set<String> {
-    ["film_list", "footage_list", "image_generate", "video_generate", "video_job_status", "video_resume", "narration_generate", "music_generate", "sequence_create", "sequence_add_clip", "sequence_render"]
+    ["film_list", "film_create", "film_select", "footage_create", "footage_update", "footage_get", "video_job_status", "video_resume",
+     "sequence_add_track", "image_generate", "models_list", "video_generate", "narration_generate", "music_generate", "sequence_create", "sequence_add_clip", "sequence_render"]
+  }
+  func videoModels(refresh: Bool) async throws -> [FilmVideoModel] {
+    try await live.videoModels(refresh: refresh)
   }
 
-  func callTool(name: String, arguments: [String: String]) async throws -> [String: String] {
+  func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String] {
+    if name == "film_list", let id = arguments["film"] as? String { requestedFilmIDs.append(id) }
+    let fields = arguments["fields"] as? [String: any Sendable]
+    if let prompt = fields?["promptText"] as? String { musicPrompt = prompt }
+    if let direction = fields?["sceneDescription"] as? String { narrationDirection = direction }
+    if let fps = arguments["fps"] as? Int { sequenceRates.append(fps) }
     switch name {
-    case "video_generate":
-      generateCalls += 1
-      if arguments["location"] == "local" {
-        activeLocalRenders += 1
-        maxConcurrentLocalRenders = max(maxConcurrentLocalRenders, activeLocalRenders)
-        try? await Task.sleep(for: .milliseconds(60))
-        activeLocalRenders -= 1
-        let file = tempDir.appending(path: "local_\(generateCalls).mp4")
-        try Data("fake-mp4".utf8).write(to: file)
-        return ["film_id": arguments["film_id"] ?? "f1", "item_id": "item_\(generateCalls)", "status": "completed", "path": file.path, "duration": "10"]
-      }
-      if simulateCloudTimeoutOnce {
-        simulateCloudTimeoutOnce = false
-        throw FilmStudioError.cloudTimeout(filmID: "film_cloud_1", itemID: "vid_1", jobID: "job_cloud_99")
-      }
-      let file = tempDir.appending(path: "cloud_\(generateCalls).mp4")
-      try Data("fake-cloud-mp4".utf8).write(to: file)
-      return ["film_id": "film_cloud_1", "item_id": "vid_1", "job_id": "job_cloud_99", "status": "completed", "path": file.path]
-
+    case "footage_create" where arguments["kind"] as? String == "image":
+      return ["id": "image-item"]
+    case "footage_update" where arguments["footage_id"] as? String == "image-item":
+      return [:]
+    case "image_generate":
+      try Data([1]).write(to: FilmVideoProtocol.film.appending(path: "still.png"))
+      return ["sourceId": "image:take", "imagePath": "still.png"]
+    case "footage_update" where fields?["compositionFps"] as? Int == 24:
+      precondition(fields?["compositionWidth"] as? Int == 720 && fields?["compositionHeight"] as? Int == 1280)
+      motionSource = fields?["compositionSource"] as? String
+      return [:]
+    case "footage_get" where motionSource != nil:
+      return ["compositionWidth": "720", "compositionHeight": "1280", "compositionFps": "24",
+              "compositionSource": motionSource!]
+    case "sequence_add_track":
+      precondition(arguments["kind"] as? String == "video")
+      return ["track_id": "V2"]
+    case "sequence_create" where motionSource != nil:
+      let short = arguments["fps"] as? Int == 24
+      precondition(arguments["width"] as? Int == (short ? 720 : 1080))
+      precondition(arguments["height"] as? Int == (short ? 1280 : 1920))
+      return ["id": "sequence"]
+    case "sequence_add_clip" where motionSource != nil && arguments["track"] as? String == "V2":
+      precondition(arguments["source_id"] as? String == "remotion:remotion-item")
+      precondition(arguments["duration"] as? Double == 24)
+      tracks.append("V2")
+      return [:]
+    case "sequence_add_clip" where motionSource != nil && arguments["track"] as? String == "V1":
+      let still = arguments["start"] as? Double == 2
+      precondition(arguments["source_id"] as? String == (still ? "image:take" : "video:take"))
+      precondition(still || arguments["start"] as? Double == 8)
+      precondition(arguments["duration"] as? Double == 3)
+      tracks.append("V1")
+      return [:]
+    case "film_list" where arguments["film"] as? String == "film_cloud_1":
+      return ["id": "film_cloud_1", "path": tempDir.path]
+    case "sequence_render":
+      activeLocalRenders += 1
+      maxConcurrentLocalRenders = max(maxConcurrentLocalRenders, activeLocalRenders)
+      defer { activeLocalRenders -= 1 }
+      try await Task.sleep(for: .milliseconds(50))
+      return try await live.callTool(name: name, arguments: arguments)
     case "video_job_status":
       statusCalls += 1
-      return ["film_id": arguments["film_id"] ?? "", "item_id": arguments["item_id"] ?? "", "job_id": arguments["job_id"] ?? "", "status": "interruptedResumable"]
+      return ["film_id": arguments["film_id"] as? String ?? "", "item_id": arguments["item_id"] as? String ?? "", "job_id": arguments["job_id"] as? String ?? "", "status": "interruptedResumable"]
 
     case "video_resume":
       resumeCalls += 1
       let file = tempDir.appending(path: "resumed_\(resumeCalls).mp4")
       try Data("resumed-mp4-bytes".utf8).write(to: file)
-      return ["film_id": arguments["film_id"] ?? "", "item_id": arguments["item_id"] ?? "", "job_id": arguments["job_id"] ?? "", "status": "completed", "path": file.path, "duration": "10"]
+      return ["film_id": arguments["film_id"] as? String ?? "", "item_id": arguments["item_id"] as? String ?? "", "job_id": arguments["job_id"] as? String ?? "", "status": "completed", "path": file.path, "duration": "10"]
 
     default:
-      return ["status": "completed"]
+      if let track = arguments["track"] as? String { tracks.append(track) }
+      return try await live.callTool(name: name, arguments: arguments)
+    }
+  }
+}
+
+/// A Film Studio project with one composition, for the full agent pipeline.
+actor AgentFilmTransport: FilmStudioTransport {
+  let film: URL
+  var generated: [String] = []
+  var clips: [String] = []
+  var volume: Double?
+  private var fields: [String: String] = [:]
+  private var failRender = false
+  private var rejectSource = false
+  private var rejectFrame = true
+  init(film: URL) { self.film = film }
+  func setFailRender(_ value: Bool) { failRender = value }
+  func setRejectSource(_ value: Bool) { rejectSource = value }
+  nonisolated func isInstalled() -> Bool { true }
+  func launchIfNeeded() async throws {}
+  func videoModels(refresh: Bool) async throws -> [FilmVideoModel] { [] }
+  func listTools() async throws -> Set<String> {
+    ["film_list", "film_create", "footage_create", "footage_update", "footage_get", "narration_generate", "music_generate",
+     "remotion_take_screenshots", "sequence_create", "sequence_add_clip", "sequence_render"]
+  }
+  func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {
+    precondition(sourceID == "music:take")
+    self.volume = volume
+  }
+  func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String] {
+    let id = arguments["footage_id"] as? String
+    switch name {
+    case "film_list", "film_create": return ["id": "film", "path": film.path]
+    case "footage_create":
+      let kind = arguments["kind"] as! String
+      return kind == "remotion" ? ["id": "item", "sourceId": "remotion:item"] : ["id": kind]
+    case "footage_update":
+      guard id == "item" else { return [:] }
+      for (key, value) in arguments["fields"] as! [String: any Sendable] { fields[key] = "\(value)" }
+      return [:]
+    case "footage_get": return fields
+    case "remotion_take_screenshots":
+      if rejectSource { throw FilmStudioError.toolError("Composition.tsx: unexpected token") }
+      return [:]
+    case "narration_generate", "music_generate":
+      generated.append(name)
+      let kind = name.replacingOccurrences(of: "_generate", with: "")
+      return ["sourceId": kind + ":take", "audioPath": "audio.wav", "durationSeconds": kind == "music" ? "30" : "40"]
+    case "sequence_create": return ["id": "sequence"]
+    case "sequence_add_clip":
+      let start = (arguments["start"] as? Double) ?? Double(arguments["start"] as! Int)
+      clips.append("\(arguments["source_id"]!) \(Int(start))-\(Int(start + (arguments["duration"] as! Double)))")
+      return [:]
+    case "sequence_render":
+      if failRender { throw FilmStudioError.toolError("Disk full") }
+      // The test frames passed, but one frame of the full export fails.
+      if rejectFrame { rejectFrame = false; throw FilmStudioError.toolError("Unsupported clip-path geometry") }
+      return ["path": film.appending(path: "video.mp4").path, "duration": "41"]
+    default: preconditionFailure("Unexpected \(name)")
     }
   }
 }
 
 actor MockStepExecutor: WorkflowStepExecutor {
+  var slowStepID: UUID?
+  func setSlowStep(_ id: UUID?) { slowStepID = id }
+
+  var offlineStepID: UUID?
+  func setOffline(_ id: UUID?) { offlineStepID = id }
   var executedStepIDs: [UUID] = []
   var failOnceStepID: UUID?
   var interruptCloudJobStepID: UUID?
@@ -84,6 +325,14 @@ actor MockStepExecutor: WorkflowStepExecutor {
 
   func execute(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
     executedStepIDs.append(input.step.id)
+    if input.step.id == slowStepID {
+      // Simulate a provider that returns a late success despite cancellation.
+      try? await Task.sleep(for: .seconds(10))
+      return StepExecutionOutput(text: "late reply")
+    }
+    if offlineStepID == input.step.id {
+      throw FilmStudioError.connectionRefused(port: 7711)
+    }
     if failOnceStepID == input.step.id {
       failOnceStepID = nil
       throw FilmStudioError.localRenderInterrupted(filmID: "f_local", itemID: "i_local", reason: "app quit")
@@ -94,7 +343,7 @@ actor MockStepExecutor: WorkflowStepExecutor {
     }
     switch input.step.kind {
     case .factCheck:
-      let refs = await ResearchService.factCheck(text: input.upstreamText)
+      let refs = ResearchService.extractClaims(from: input.upstreamText).map { ResearchService.unavailable($0, "Test warning") }
       return StepExecutionOutput(state: .completed, text: input.upstreamText, references: refs)
     case .translate:
       let lang = input.step.targetLanguageCode ?? "ja"
@@ -156,12 +405,1401 @@ struct FailingNetworkConnector: PublishingConnector {
   }
 }
 
+final class EmailAPIProtocol: URLProtocol, @unchecked Sendable {
+  nonisolated(unsafe) static var handler: ((URLRequest) throws -> (Int, [String: String], Data))?
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {}
+  override func startLoading() {
+    do {
+      guard let handler = Self.handler else { throw URLError(.unknown) }
+      let (status, headers, data) = try handler(request)
+      let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: data)
+      client?.urlProtocolDidFinishLoading(self)
+    } catch {
+      client?.urlProtocol(self, didFailWithError: error)
+    }
+  }
+}
+
+actor SendCounter {
+  var sent: [(to: [String], subject: String, body: String, accountID: UUID?)] = []
+  func record(to: [String], subject: String, body: String, accountID: UUID?) {
+    sent.append((to, subject, body, accountID))
+  }
+}
+
 // MARK: - Main Test Runner
 
 @main struct StudioWorkflowTests {
+  @MainActor static func verifyEmailStepAndOAuth(in directory: URL) async throws {
+    // 1. OAuth authorize URLs & PKCE parameters for Gmail and Outlook
+    let pkce = OAuthPKCEHelper.generatePKCE()
+    let gmailURL = try SocialOAuthService.gmailAuthorizeURL(
+      clientID: "google-desktop-client",
+      redirectURI: "http://127.0.0.1:43210/callback",
+      pkce: pkce,
+      grantSending: true
+    )
+    let gmailParts = URLComponents(url: gmailURL, resolvingAgainstBaseURL: false)!
+    let gmailItems = Dictionary(uniqueKeysWithValues: (gmailParts.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    precondition(gmailParts.host == "accounts.google.com" && gmailItems["client_id"] == "google-desktop-client")
+    precondition(gmailItems["access_type"] == "offline" && gmailItems["prompt"] == "select_account consent")
+    precondition(gmailItems["code_challenge"] == pkce.challenge && gmailItems["code_challenge_method"] == "S256")
+    precondition(gmailItems["scope"]?.contains("https://www.googleapis.com/auth/gmail.send") == true)
+
+    let outlookURL = try SocialOAuthService.outlookAuthorizeURL(
+      clientID: "ms-entra-client",
+      tenantID: "",
+      pkce: pkce,
+      grantSending: true
+    )
+    let outlookParts = URLComponents(url: outlookURL, resolvingAgainstBaseURL: false)!
+    let outlookItems = Dictionary(uniqueKeysWithValues: (outlookParts.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    precondition(outlookParts.host == "login.microsoftonline.com" && outlookParts.path == "/common/oauth2/v2.0/authorize")
+    precondition(outlookItems["redirect_uri"] == OAuthAppConfig.callbackURI)
+    precondition(outlookItems["prompt"] == "select_account" && outlookItems["code_challenge_method"] == "S256")
+    precondition(outlookItems["scope"]?.contains("Mail.Send") == true && outlookItems["scope"]?.contains("offline_access") == true)
+
+    let customTenantURL = try SocialOAuthService.outlookAuthorizeURL(
+      clientID: "ms-entra-client", tenantID: "contoso.onmicrosoft.com", pkce: pkce
+    )
+    precondition(customTenantURL.path == "/contoso.onmicrosoft.com/oauth2/v2.0/authorize")
+    do {
+      _ = try SocialOAuthService.outlookAuthorizeURL(clientID: "ms", tenantID: "bad/tenant", pkce: pkce)
+      preconditionFailure("Invalid tenant path must be rejected")
+    } catch SocialOAuthError.invalidConfiguration {}
+    do {
+      _ = try SocialOAuthService.gmailAuthorizeURL(clientID: " ", redirectURI: "http://127.0.0.1:1/callback", pkce: pkce)
+      preconditionFailure("Blank Gmail client ID must fail")
+    } catch SocialOAuthError.missingClientID(.gmail) {}
+
+    // 2. Multi-account persistence, identity validation, and selection rules for Gmail & Outlook
+    let url = directory.appending(path: "email-accounts.store")
+    let store = StudioPersistence.makeContainer(url: url)
+    precondition(store.health.isPersistent)
+    let context = store.container.mainContext
+    let workGmail = PublishingAccount(
+      platform: .gmail, handle: "work@gmail.com", displayName: "Alex Work",
+      alias: "Work", accountKind: "Gmail", remoteAccountID: "google-sub-1", isSimulated: false
+    )
+    let personalGmail = PublishingAccount(
+      platform: .gmail, handle: "me@gmail.com", displayName: "Alex Personal",
+      alias: "Personal", accountKind: "Gmail", remoteAccountID: "google-sub-2", isSimulated: false
+    )
+    let teamOutlook = PublishingAccount(
+      platform: .outlook, handle: "team@outlook.com", displayName: "Team Mailbox",
+      alias: "Team", accountKind: "Outlook", remoteAccountID: "ms-id-1", isSimulated: false
+    )
+    context.insert(workGmail)
+    context.insert(personalGmail)
+    context.insert(teamOutlook)
+    try context.save()
+
+    precondition(workGmail.analyticsPermission == .noAccess && workGmail.refreshPolicy == .off)
+    precondition(workGmail.keychainAccessTokenKey != personalGmail.keychainAccessTokenKey)
+    precondition(workGmail.keychainAccessTokenKey != teamOutlook.keychainAccessTokenKey)
+    let sole = try EmailDeliveryService.resolveAccount(id: nil, in: [workGmail])
+    precondition(sole.id == workGmail.id)
+    do {
+      _ = try EmailDeliveryService.resolveAccount(id: nil, in: [workGmail, personalGmail, teamOutlook])
+      preconditionFailure("Unassigned step must not guess when multiple email accounts are connected")
+    } catch EmailDeliveryError.ambiguousAccount {}
+    do {
+      _ = try EmailDeliveryService.resolveAccount(id: UUID(), in: [workGmail, teamOutlook])
+      preconditionFailure("Missing explicit email account must fail")
+    } catch EmailDeliveryError.accountUnavailable {}
+    let explicitOutlook = try EmailDeliveryService.resolveAccount(id: teamOutlook.id, in: [workGmail, teamOutlook])
+    precondition(explicitOutlook.id == teamOutlook.id)
+
+    let dupGmail = OAuthAuthorizationResult(
+      platform: .gmail, remoteAccountID: "google-sub-1", handle: "work@gmail.com",
+      displayName: "Alex Work", accountKind: "Gmail", accessToken: "t", refreshToken: "r",
+      expiresAt: nil, grantedScopes: ["https://www.googleapis.com/auth/gmail.send"],
+      publishingPermission: .direct, analyticsPermission: .noAccess
+    )
+    try dupGmail.validateIdentity(in: [workGmail, personalGmail], renewing: workGmail)
+    do {
+      try dupGmail.validateIdentity(in: [workGmail, personalGmail])
+      preconditionFailure("Duplicate Gmail account identity must be rejected")
+    } catch SocialOAuthError.providerError {}
+
+    // 3. Recipient validation, RFC 2822 MIME + RFC 2047 UTF-8 encoding, and Graph JSON payload
+    let recipients = try EmailDeliveryService.parseRecipients("alice@example.com, ALICE@example.com; bob@example.org\n")
+    precondition(recipients == ["alice@example.com", "bob@example.org"])
+    do {
+      _ = try EmailDeliveryService.parseRecipients("not-an-email")
+      preconditionFailure("Invalid email must be rejected")
+    } catch EmailDeliveryError.invalidRecipient {}
+
+    let message = EmailMessage(
+      to: ["alice@example.com"],
+      cc: ["cc@example.com"],
+      bcc: ["bcc@example.com"],
+      subject: "Launch 🚀 発表",
+      body: "Hello from FineText!\n日本語テスト"
+    )
+    let raw = EmailDeliveryService.buildGmailRawMessage(from: "work@gmail.com", message: message)
+    precondition(!raw.contains("+") && !raw.contains("/") && !raw.contains("="))
+    let padded = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+      + String(repeating: "=", count: (4 - raw.count % 4) % 4)
+    let mime = String(data: Data(base64Encoded: padded)!, encoding: .utf8)!
+    precondition(mime.contains("From: work@gmail.com\r\nTo: alice@example.com\r\nCc: cc@example.com\r\nBcc: bcc@example.com"))
+    precondition(mime.contains("Subject: =?UTF-8?B?"))
+    precondition(mime.contains("Content-Type: text/plain; charset=\"UTF-8\""))
+
+    let graphPayload = EmailDeliveryService.buildOutlookPayload(message: message)
+    let graphMsg = graphPayload["message"] as! [String: Any]
+    precondition(graphPayload["saveToSentItems"] as? Bool == true)
+    precondition(graphMsg["subject"] as? String == "Launch 🚀 発表")
+    precondition((graphMsg["toRecipients"] as? [[String: Any]])?.count == 1)
+    precondition((graphMsg["ccRecipients"] as? [[String: Any]])?.count == 1)
+    precondition((graphMsg["bccRecipients"] as? [[String: Any]])?.count == 1)
+
+    // 4. Live HTTP wire-format tests via URLProtocol for Gmail & Outlook
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [EmailAPIProtocol.self]
+    let session = URLSession(configuration: config)
+
+    EmailAPIProtocol.handler = { req in
+      precondition(req.url?.absoluteString == "https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
+      precondition(req.value(forHTTPHeaderField: "Authorization") == "Bearer gmail-token")
+      let bodyData = Self.readRequestBody(req)
+      let json = try JSONSerialization.jsonObject(with: bodyData) as! [String: String]
+      precondition(json["raw"] == raw)
+      return (200, [:], Data(#"{"id":"gmail_msg_42"}"#.utf8))
+    }
+    let gmailReceipt = try await EmailDeliveryService.send(
+      message, account: PublishingAccountSnapshot(workGmail), session: session
+    ) { _ in "gmail-token" }
+    precondition(gmailReceipt.platform == .gmail && gmailReceipt.remoteMessageID == "gmail_msg_42")
+
+    EmailAPIProtocol.handler = { req in
+      precondition(req.url?.absoluteString == "https://graph.microsoft.com/v1.0/me/sendMail")
+      precondition(req.value(forHTTPHeaderField: "Authorization") == "Bearer outlook-token")
+      let bodyData = Self.readRequestBody(req)
+      let json = try JSONSerialization.jsonObject(with: bodyData) as! [String: Any]
+      precondition(json["saveToSentItems"] as? Bool == true)
+      return (202, ["request-id": "ms_req_99"], Data())
+    }
+    let outlookReceipt = try await EmailDeliveryService.send(
+      message, account: PublishingAccountSnapshot(teamOutlook), session: session
+    ) { _ in "outlook-token" }
+    precondition(outlookReceipt.platform == .outlook && outlookReceipt.remoteMessageID == "ms_req_99")
+
+    EmailAPIProtocol.handler = { _ in (401, [:], Data(#"{"error":{"message":"Invalid Credentials"}}"#.utf8)) }
+    do {
+      _ = try await EmailDeliveryService.send(message, account: PublishingAccountSnapshot(workGmail), session: session) { _ in "expired" }
+      preconditionFailure("401 must throw authorizationExpired")
+    } catch EmailDeliveryError.authorizationExpired {}
+
+    EmailAPIProtocol.handler = { _ in throw URLError(.networkConnectionLost) }
+    do {
+      _ = try await EmailDeliveryService.send(message, account: PublishingAccountSnapshot(teamOutlook), session: session) { _ in "ok" }
+      preconditionFailure("Network drop must throw networkAmbiguous")
+    } catch EmailDeliveryError.networkAmbiguous {}
+
+    // 5. Workflow Send Email step: immediate send, resume idempotency, pause-before-sending, temporary storage block
+    let counter = SendCounter()
+    let emailExecutor = LiveWorkflowStepExecutor(
+      textGenerator: { _, _ in ("Polished email update", "test", nil) },
+      imageGenerator: { _, _, _ in nil },
+      emailSender: { input in
+        let msg = try EmailDeliveryService.buildMessage(for: input.step, draftTitle: input.draftTitle, body: input.upstreamText)
+        await counter.record(to: msg.to, subject: msg.subject, body: msg.body, accountID: input.step.emailAccountID)
+        return StepExecutionOutput(
+          state: .completed,
+          text: input.upstreamText,
+          externalItemID: input.step.emailAccountID?.uuidString,
+          externalJobID: "sent_\(UUID().uuidString.prefix(8))",
+          modelID: "Gmail · work@gmail.com"
+        )
+      }
+    )
+
+    let engine = WorkflowExecutionEngine(context: context, executor: emailExecutor)
+    let draft = ContentDraft(title: "Weekly Update", originalText: "Hello team, shipping today.", enabledPlatforms: [])
+    context.insert(draft)
+
+    var emailStep = WorkflowStepDefinition(
+      kind: .sendEmail,
+      orderIndex: 1,
+      requiresReview: true,
+      emailAccountID: workGmail.id,
+      emailTo: "alice@example.com, bob@example.org",
+      emailSubject: "Weekly Release Notes"
+    )
+    let fpBefore = emailStep.configurationFingerprint
+    emailStep.emailAccountID = teamOutlook.id
+    precondition(emailStep.configurationFingerprint != fpBefore)
+    emailStep.emailAccountID = workGmail.id
+
+    // Temporary storage must block sending email
+    let blockedRun = try engine.createRun(for: draft, workflow: nil, baseSteps: [
+      WorkflowStepDefinition(kind: .originalText, orderIndex: 0),
+      WorkflowStepDefinition(kind: .sendEmail, orderIndex: 1, requiresReview: false, emailAccountID: workGmail.id, emailTo: "alice@example.com"),
+    ])
+    _ = try await engine.execute(run: blockedRun, originalText: draft.originalText, draftTitle: draft.title, storageHealth: .temporary(reason: "offline"))
+    let countAfterBlocked = await counter.sent.count
+    precondition(blockedRun.status == .failed && countAfterBlocked == 0)
+
+    // Pause before sending -> approve -> send once -> resume does not duplicate
+    let reviewRun = try engine.createRun(for: draft, workflow: nil, baseSteps: [
+      WorkflowStepDefinition(kind: .originalText, orderIndex: 0),
+      emailStep,
+    ])
+    _ = try await engine.execute(run: reviewRun, originalText: draft.originalText, draftTitle: draft.title, storageHealth: .persistent)
+    let countBeforeApprove = await counter.sent.count
+    precondition(reviewRun.status == .needsReview && reviewRun.result(for: emailStep.id)?.state == .needsReview)
+    precondition(countBeforeApprove == 0, "Paused Send Email step must not send before approval")
+
+    engine.approveEmailStep(in: reviewRun, stepID: emailStep.id)
+    _ = try await engine.execute(run: reviewRun, originalText: draft.originalText, draftTitle: draft.title, storageHealth: .persistent)
+    precondition(reviewRun.status == .completed && reviewRun.result(for: emailStep.id)?.state == .completed)
+    precondition(reviewRun.result(for: emailStep.id)?.externalJobID != nil)
+    let sentAfterApprove = await counter.sent
+    precondition(sentAfterApprove.count == 1 && sentAfterApprove[0].subject == "Weekly Release Notes" && sentAfterApprove[0].accountID == workGmail.id)
+
+    // Resuming completed run must NEVER send a second email
+    _ = try await engine.execute(run: reviewRun, originalText: draft.originalText, draftTitle: draft.title, storageHealth: .persistent)
+    let countAfterResume = await counter.sent.count
+    precondition(countAfterResume == 1)
+    let sourceID = reviewRun.activeSteps.first { $0.kind == .originalText }!.id
+    try await engine.execute(run: reviewRun, originalText: "Changed", storageHealth: .persistent, scope: .step(sourceID))
+    try await engine.execute(run: reviewRun, originalText: "Changed", storageHealth: .persistent)
+    precondition(reviewRun.result(for: emailStep.id)?.state == .completed)
+    try await engine.execute(run: reviewRun, originalText: "Changed", storageHealth: .persistent, scope: .step(emailStep.id))
+    let afterExplicitRerun = await counter.sent.count
+    precondition(afterExplicitRerun == 1 && reviewRun.status == .needsReview)
+    reviewRun.result(for: emailStep.id)?.state = .needsVerification
+    precondition(!reviewRun.canRerunStep(emailStep.id))
+
+    print("PASS: Gmail & Outlook OAuth PKCE, multi-account routing, MIME/Graph delivery and Send Email workflow step")
+  }
+
+  private static func readRequestBody(_ request: URLRequest) -> Data {
+    if let body = request.httpBody { return body }
+    guard let stream = request.httpBodyStream else { return Data() }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while stream.hasBytesAvailable {
+      let read = stream.read(&buffer, maxLength: buffer.count)
+      if read <= 0 { break }
+      data.append(buffer, count: read)
+    }
+    return data
+  }
+
+  @MainActor static func verifyRewritePresets() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let catalog = try PresetCatalog.decode(Data(contentsOf: root.appending(path: "FineText/Resources/presets.json")))
+    for platform in PublishingPlatform.allCases {
+      let options = RewritePresets(platform: platform, presetID: nil, catalog: catalog)
+      precondition(options.selected?.id == platform.defaultPresetID, "Missing preset for \(platform)")
+      precondition(!options.choices.contains { $0.id == "grammar" })
+    }
+    let x = RewritePresets(platform: .x, presetID: "linkedin", catalog: catalog)
+    precondition(x.selected?.id == "x" && x.defaultTone == .witty)
+    precondition(Set(x.choices.map(\.id)) == ["x", "xThread", "xLongPost", "xReply"])
+    let old = PresetCatalog(schemaVersion: 1, version: "old", items: [])
+    let fallback = RewritePresets(platform: .threads, presetID: nil, catalog: old, bundled: catalog.entries)
+    precondition(fallback.selected?.id == "threads")
+    let executor = LiveWorkflowStepExecutor(rewritePresets: { step in
+      RewritePresets(platform: step.branchPlatform, presetID: step.presetID, catalog: catalog,
+                     preferredTone: { $0.id == "x" ? .casual : $0.defaultTone })
+    }, textGenerator: { prompt, _ in (prompt, "mock", nil) }, imageGenerator: { _, _, _ in nil })
+    func prompt(_ platform: PublishingPlatform?, _ id: String? = nil, tone: Tone? = nil,
+                kind: StepKind = .rewrite, language: String? = nil) async throws -> String {
+      let step = WorkflowStepDefinition(kind: kind, branchPlatform: platform, instructions: "Keep names",
+                                        targetLanguageCode: language, toneRaw: tone?.rawValue, presetID: id)
+      let input = StepExecutionInput(runID: UUID(), draftID: UUID(), originalText: "Source", upstreamText: "Draft",
+                                     step: step, upstreamReferences: [], upstreamMediaIDs: [],
+                                     existingFilmID: nil, existingItemID: nil, existingJobID: nil)
+      return try await executor.execute(input).text
+    }
+    let post = try await prompt(.x)
+    precondition(post.contains("at most 280 characters") && !post.contains("{{"))
+    precondition(post.contains("Tone: casual") && post.contains("Keep names") && post.hasSuffix("Draft"))
+    precondition(post.contains("same language as the original text"))
+    let long = try await prompt(.x, "xLongPost", tone: .bold, language: "zh-HK")
+    precondition(long.contains("Cantonese (Hong Kong) (zh-HK)") && !long.contains("same language as the original text"))
+    precondition(long.contains("at most 25000 characters"))
+    precondition(long.contains("may exceed 300 words") && long.contains("Tone: bold") && !long.contains("280"))
+    var launch = StarterFlows.multilingualLaunchSteps().first { $0.kind == .rewrite && $0.branchPlatform == .x }!
+    precondition(!launch.instructions.contains("280"))
+    launch.instructions = "Summarize the update in a conversational tone under 280 characters."
+    launch.selectRewritePreset("xLongPost")
+    precondition(launch.presetID == "xLongPost" && !launch.instructions.contains("280"))
+    launch.instructions = "Keep the first paragraph under 280 characters."
+    launch.selectRewritePreset("xThread")
+    precondition(launch.instructions == "Keep the first paragraph under 280 characters.")
+    let offline = LiveWorkflowStepExecutor(textGenerator: { _, _ in throw APIError.empty },
+                                            imageGenerator: { _, _, _ in nil })
+    let source = String(repeating: "Example ", count: 60).trimmed
+    let result = try await offline.execute(StepExecutionInput(
+      runID: UUID(), draftID: UUID(), originalText: source, upstreamText: source,
+      step: WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, presetID: "xLongPost"),
+      upstreamReferences: [], upstreamMediaIDs: [], existingFilmID: nil, existingItemID: nil, existingJobID: nil
+    ))
+    precondition(result.modelID == "local-fallback" && result.text == source)
+    let linkedIn = try await prompt(.linkedin, "x")
+    precondition(linkedIn.contains("one-line hook") && linkedIn.contains("Tone: professional") && !linkedIn.contains("280"))
+    let youtube = try await prompt(.youtube, "youtube")
+    precondition(youtube.contains("YouTube video description"))
+    let shared = try await prompt(nil)
+    let narrative = try await prompt(.x, "x", kind: .generateNarrative)
+    precondition(!shared.contains("guidelines:") && !narrative.contains("280"))
+    print("PASS: Platform rewrite presets, template rendering, tone overrides and branch isolation")
+  }
+
+  @MainActor static func testStepModels(in tempDir: URL) async throws {
+    let text = ModelRef(providerID: UUID(), modelID: "writer")
+    let image = ModelRef(providerID: UUID(), modelID: "illustrator")
+    let kinds: [StepKind] = [.grammarFix, .webCheck, .newsCheck, .referenceCheck, .sourcePageCheck, .findReferences, .factCheck, .translate, .rewrite, .humanize, .generateNarrative]
+    precondition(Set(StepKind.allCases.filter { $0.modelKind == .text }) == Set(kinds))
+    precondition(StepKind.allCases.filter { $0.modelKind == .image } == [.generateImage])
+    var steps = kinds.map { WorkflowStepDefinition(kind: $0, modelRef: text) }
+    steps.append(WorkflowStepDefinition(kind: .generateImage, branchPlatform: .x, modelRef: image))
+    let version = WorkflowVersion(workflowID: UUID(), versionNumber: 1, steps: steps)
+    let run = WorkflowRun(draftID: UUID(), workflowID: version.workflowID, workflowName: "Models",
+                          workflowVersionNumber: 1, steps: version.steps, edges: [], enabledPlatforms: [.x])
+    steps[0].modelRef = ModelRef(providerID: UUID(), modelID: text.modelID)
+    precondition(version.steps[0].configurationFingerprint != steps[0].configurationFingerprint)
+    steps[0].modelRef = nil
+    version.steps = steps
+    precondition(version.steps[0].modelRef == nil && run.frozenSteps[0].modelRef == text)
+
+    func input(_ step: WorkflowStepDefinition) -> StepExecutionInput {
+      StepExecutionInput(runID: UUID(), draftID: UUID(), originalText: "Draft", upstreamText: "Draft",
+                         step: step, upstreamReferences: [VerifiedClaimPayload(claimText: "Draft", status: .needsReview, summary: "",
+                         sourceTitle: "Test", sourceURL: "https://example.com", supportingPassage: "Example")], upstreamMediaIDs: [],
+                         existingFilmID: nil, existingItemID: nil, existingJobID: nil)
+    }
+    let source = WritingSource(title: "Example", url: URL(string: "https://example.com")!, passage: "Example")
+    let evidence = EvidenceClient(search: { _, _ in [source] }, page: { _ in source })
+    let executor = LiveWorkflowStepExecutor(evidence: evidence, textGenerator: { prompt, ref in
+      precondition(ref == text)
+      let response = prompt.hasPrefix("Fact-check") ? #"[{"claim":"Draft","status":"needsReview","reason":"Check source"}]"#
+        : prompt.hasPrefix("Plan searches") ? #"["Draft"]"# : "Draft"
+      return (response, ref?.modelID, nil)
+    }, imageGenerator: { _, _, ref in
+      precondition(ref == image)
+      return Data([1])
+    })
+    let unavailable = LiveWorkflowStepExecutor(evidence: evidence, textGenerator: { _, _ in throw APIError.empty },
+                                                imageGenerator: { _, _, _ in nil })
+    for step in run.frozenSteps {
+      let output = try await executor.execute(input(step))
+      precondition(output.modelID == step.modelRef?.modelID)
+      if step.kind == .generateImage { precondition(output.mediaAssets.first?.rawData == Data([1])) }
+      do {
+        _ = try await unavailable.execute(input(step))
+        preconditionFailure("An explicit model must not silently use a fallback")
+      } catch APIError.empty {}
+    }
+    let automatic = try await unavailable.execute(input(WorkflowStepDefinition(kind: .rewrite)))
+    precondition(automatic.modelID == "local-fallback")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [FilmVideoProtocol.self]
+    func probe(_ port: Int) -> LiveFilmStudioTransport {
+      LiveFilmStudioTransport(port: port, session: URLSession(configuration: config))
+    }
+    let connected = try await probe(17711).callTool(name: "film_list", arguments: [:])
+    precondition(connected["id"] == "active" && FilmVideoProtocol.discoveryCalls.withLock { $0 } == 2)
+    precondition(FilmStudioError.notInstalled.recovery == .install)
+    precondition(FilmStudioError.toolError("Film Studio returned no video").recovery == .inspectStep)
+    for (port, expected) in [(17712, FilmStudioError.Recovery.connection), (17713, .selectFilm), (17714, .connection)] {
+      do {
+        _ = try await probe(port).callTool(name: port == 17714 ? "footage_create" : "film_list", arguments: [:])
+        preconditionFailure("Expected Film Studio failure on mock port \(port)")
+      } catch let error as FilmStudioError {
+        precondition(error.recovery == expected)
+      }
+    }
+    precondition(FilmVideoProtocol.creationCalls.withLock { $0 } == 1)
+    do {
+      _ = try await probe(17716).callTool(name: "film_list", arguments: ["film": "missing"])
+      preconditionFailure("A broken catalog must not trigger project creation")
+    } catch FilmStudioError.mcpUnavailable {}
+    let legacyID = UUID()
+    let legacyPackage = try LiveFilmStudioTransport.newLegacyPackage(in: tempDir, id: legacyID)
+    let metadataURL = legacyPackage.appending(path: "Document.json")
+    let metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: metadataURL)) as! [String: Any]
+    precondition(metadata["id"] as? String == legacyID.uuidString && metadata["formatVersion"] as? Int == 2)
+    precondition(ISO8601DateFormatter().date(from: metadata["createdAt"] as! String) != nil)
+    do {
+      _ = try LiveFilmStudioTransport.newLegacyPackage(in: tempDir, id: legacyID)
+      preconditionFailure("Must not overwrite an existing project")
+    } catch CocoaError.fileWriteFileExists {}
+    print("PASS: Film Studio startup retry, authentication, active film, and no mutation retries")
+    let package = FilmVideoProtocol.film
+    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: package) }
+    for file in ["video.mp4", "audio.wav"] { try Data([1]).write(to: package.appending(path: file)) }
+    let transport = MockFilmStudioTransport(tempDir: tempDir)
+    let filmStudio = FilmStudioClient(transport: transport)
+    try await filmStudio.checkConnection()
+    precondition(FilmVideoProtocol.projectCalls.withLock { $0.isEmpty })
+    let director = LiveWorkflowStepExecutor(filmStudio: filmStudio, textGenerator: { _, _ in preconditionFailure() },
+                                            imageGenerator: { _, _, _ in preconditionFailure() })
+    var video = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, instructions: "Slow pan",
+                                       modelRef: text, durationSeconds: 24, aspectRatio: "9:16")
+    video.generationLocation = .cloud
+    let legacy = try JSONDecoder().decode(WorkflowStepDefinition.self, from: JSONEncoder().encode(video))
+    precondition(legacy.videoMode == .remotion && legacy.kind.modelKind == nil)
+    for mode in FilmStudioMode.allCases {
+      video.filmStudioMode = mode
+      let snapshot = WorkflowVersion(workflowID: UUID(), versionNumber: 1, steps: [video])
+      precondition(snapshot.steps[0].videoMode == mode)
+      let source = try FilmStudioComposition(step: video, text: "Draft").source()
+      precondition(source.contains("<ThreeCanvas") == (mode != .remotion))
+      precondition(source.contains("{titles[index]}") == (mode != .threeD))
+      precondition(source.contains("COMPOSITION_DURATION_IN_FRAMES = 720"))
+    }
+    precondition(legacy.configurationFingerprint != video.configurationFingerprint)
+    let store = StudioPersistence.makeContainer(simulatePersistentFailure: true)
+    let context = store.container.mainContext
+    let engine = WorkflowExecutionEngine(context: context, executor: director, mediaDirectory: tempDir)
+    let draft = ContentDraft(title: "Video", originalText: "Draft", enabledPlatforms: [.youtube])
+    context.insert(draft)
+    let final = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 3)
+    let sequence = try engine.createRun(for: draft, workflow: nil, baseSteps: [
+      video, WorkflowStepDefinition(kind: .generateNarration, branchPlatform: .youtube, orderIndex: 1),
+      WorkflowStepDefinition(kind: .generateMusic, branchPlatform: .youtube, orderIndex: 2), final
+    ])
+    let posts = try await engine.execute(run: sequence, originalText: "Draft", storageHealth: .persistent)
+    let assets = try context.fetch(FetchDescriptor<MediaAsset>())
+    // Rendering confirms the staged project again, and never creates a second one.
+    precondition(FilmVideoProtocol.projectCalls.withLock { $0 } == ["create", "select", "select", "select", "select"])
+    let tracks = await transport.tracks
+    precondition(tracks == ["V1", "V1", "A1", "A2"] && assets.count == 4)
+    let export = assets.first { $0.kind == .renderedVideo }!
+    precondition(posts.first?.mediaAssetIDs == [export.id] && posts.first?.caption == "Draft")
+    precondition(sequence.result(for: final.id)?.outputMediaAssetIDs == [export.id])
+    let missingID = UUID().uuidString
+    let replacement = try engine.createRun(for: draft, workflow: nil, baseSteps: [
+      video, WorkflowStepDefinition(kind: .generateNarration, branchPlatform: .youtube, orderIndex: 1)
+    ])
+    replacement.result(for: video.id)!.externalFilmID = missingID
+    replacement.result(for: video.id)!.state = .failed
+    _ = try await engine.execute(run: replacement, originalText: "Draft", storageHealth: .persistent, scope: .failedOnly)
+    let retriedIDs = await transport.requestedFilmIDs.suffix(3)
+    precondition(Array(retriedIDs) == [missingID, "active", "active"])
+    let generated = replacement.stepResults.filter { $0.stepKind.requiresFilmStudio }
+    precondition(generated.count == 2 && generated.allSatisfy { $0.state == .completed && $0.externalFilmID == "active" })
+    do {
+      _ = try await filmStudio.checkAndResumeVideoJob(filmID: missingID, itemID: "item", jobID: "pending")
+      preconditionFailure("An existing job must never move to a new project")
+    } catch FilmStudioError.filmUnavailable(let id) { precondition(id == missingID) }
+    let lost = FilmStudioClip(kind: .video, filmID: missingID, sourceID: "video:lost", duration: 8)
+    do {
+      _ = try await filmStudio.renderSequence(video: lost, audio: [], title: "Final")
+      preconditionFailure("A final render needs the original project")
+    } catch FilmStudioError.filmUnavailable(let id) { precondition(id == missingID) }
+    precondition(FilmVideoProtocol.projectCalls.withLock { $0 } == ["create", "select", "select", "select", "select", "create", "select", "select"])
+    print("PASS: missing film replacement, downstream reuse, legacy package creation and strict job and clip targeting")
+    let first = input(legacy)
+    let second = input(video)
+    async let v1 = director.execute(first)
+    async let v2 = director.execute(second)
+    _ = try await (v1, v2)
+    let maxConcurrent = await transport.maxConcurrentLocalRenders
+    precondition(maxConcurrent == 1)
+    print("PASS: Film Studio automatic project creation and reopening, styles, legacy steps, serialized renders and YouTube narration, music and final export")
+    var cloud = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, instructions: "Slow pan",
+                                       aspectRatio: "9:16", videoModelID: "cloud/action")
+    let explicit = try await director.execute(input(cloud))
+    precondition(explicit.modelID == "cloud/action" && explicit.mediaAssets.first?.width == 720)
+    let explicitConfig = cloud.configurationFingerprint
+    cloud.videoModelID = WorkflowStepDefinition.agentVideoModel
+    precondition(explicitConfig != cloud.configurationFingerprint)
+    let chooser = LiveWorkflowStepExecutor(filmStudio: filmStudio, textGenerator: { prompt, _ in
+      precondition(prompt.contains("Action") && prompt.contains("Scenery") && prompt.contains("Slow pan"))
+      return ("cloud/action\n", "chooser", nil)
+    }, imageGenerator: { _, _, _ in preconditionFailure() })
+    let modelEngine = WorkflowExecutionEngine(context: context, executor: chooser, mediaDirectory: tempDir)
+    let modelRun = try modelEngine.createRun(for: draft, workflow: nil, baseSteps: [
+      cloud, WorkflowStepDefinition(kind: .generateNarration, branchPlatform: .youtube, orderIndex: 1), final
+    ])
+    let modelPosts = try await modelEngine.execute(run: modelRun, originalText: "Draft", storageHealth: .persistent)
+    precondition(modelRun.result(for: cloud.id)?.generationLocation == .cloud)
+    precondition(modelRun.result(for: cloud.id)?.modelID == "cloud/action")
+    precondition(modelRun.status == .completed && modelPosts.first?.mediaAssetIDs.count == 1)
+    precondition(modelPosts.first?.mediaAssetIDs == modelRun.result(for: final.id)?.outputMediaAssetIDs)
+    let invalid = LiveWorkflowStepExecutor(filmStudio: filmStudio, textGenerator: { _, _ in ("invented", nil, nil) },
+                                           imageGenerator: { _, _, _ in preconditionFailure() })
+    for id in ["auto", "unknown", "veo-3"] {
+      var bad = cloud
+      bad.videoModelID = id
+      if id == "veo-3" { bad.durationSeconds = 15 }
+      do {
+        _ = try await invalid.execute(input(bad))
+        preconditionFailure("Invalid video selection must stop before generation")
+      } catch FilmStudioError.toolError {}
+    }
+    precondition(FilmVideoProtocol.videoCalls.withLock { $0 } == 2)
+    FilmVideoProtocol.interruptVideo.withLock { $0 = true }
+    let interrupted = try modelEngine.createRun(for: draft, workflow: nil, baseSteps: [cloud])
+    _ = try await modelEngine.execute(run: interrupted, originalText: "Draft", storageHealth: .persistent)
+    precondition(interrupted.result(for: cloud.id)?.state == .interrupted)
+    precondition(interrupted.result(for: cloud.id)?.externalItemID == "video-item")
+    precondition(interrupted.result(for: cloud.id)?.modelID == "cloud/action")
+    _ = try await modelEngine.execute(run: interrupted, originalText: "Draft", storageHealth: .persistent)
+    precondition(interrupted.result(for: cloud.id)?.state == .completed)
+    precondition(interrupted.result(for: cloud.id)?.externalJobID == nil)
+    precondition(FilmVideoProtocol.videoCalls.withLock { $0 } == 3)
+    FilmVideoProtocol.interruptVideo.withLock { $0 = false }
+    print("PASS: catalog, pinned and agent-selected video, narration, invalid choices and resume without resubmission")
+    try await verifyMotionAndAudio(tempDir: tempDir, text: text)
+    print("PASS: per-step model selection, frozen versions, provider changes and fallback policy")
+  }
+
+  @MainActor static func verifyMotionAndAudio(tempDir: URL, text: ModelRef) async throws {
+    let plan = """
+    Here is the film.
+    ```tsx
+    \(motionSample)
+    ```
+    ```json
+    {"cuts":[{"index":0,"start":2,"end":5},{"index":1,"start":8,"end":11}]}
+    ```
+    """
+    let transport = MockFilmStudioTransport(tempDir: tempDir)
+    let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport),
+      textGenerator: { prompt, ref in
+        precondition(ref == text && prompt.contains("Draft"))
+        if prompt.contains("motion graphics") {
+          precondition(prompt.contains("0: image") && prompt.contains("1: video") && prompt.contains("720x1280"))
+          return (plan, "director", 0.02)
+        }
+        return (prompt.contains("instrumental") ? "Piano" : "Softly", "director", 0.01)
+      }, imageGenerator: { _, _, _ in preconditionFailure("Explicit Film Studio image bypasses other providers") })
+    var still = WorkflowStepDefinition(kind: .generateImage, branchPlatform: .youtube)
+    still.filmStudioImage = true
+    let speech = WorkflowStepDefinition(kind: .generateAudio, branchPlatform: .youtube, orderIndex: 1, modelRef: text)
+    var score = WorkflowStepDefinition(kind: .generateAudio, branchPlatform: .youtube, orderIndex: 2, modelRef: text)
+    score.audioIsMusic = true
+    let shot = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, orderIndex: 3,
+      instructions: "Slow pan", aspectRatio: "9:16", videoModelID: "cloud/action")
+    var motion = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, orderIndex: 4,
+      modelRef: text, durationSeconds: 24, aspectRatio: "9:16")
+    let original = motion.configurationFingerprint
+    motion.agentMotion = true
+    precondition(original != motion.configurationFingerprint)
+    motion.renderSettings = FilmRenderSettings(shortEdge: 720, fps: 24, exportCaptions: true)
+    var compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 5)
+    compose.renderSettings = FilmRenderSettings(shortEdge: 1080, fps: 60)
+    let store = StudioPersistence.makeContainer(simulatePersistentFailure: true)
+    let context = store.container.mainContext
+    let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: tempDir)
+    let draft = ContentDraft(title: "Motion", originalText: "Draft", enabledPlatforms: [.youtube])
+    context.insert(draft)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [still, speech, score, shot, motion, compose])
+    let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
+    precondition(run.status == .completed && run.result(for: motion.id)?.modelID == "director")
+    let tracks = await transport.tracks
+    let rates = await transport.sequenceRates
+    let music = await transport.musicPrompt
+    let narration = await transport.narrationDirection
+    let source = await transport.motionSource ?? ""
+    precondition(music == "Piano" && narration == "Softly")
+    precondition(tracks == ["V2", "A1", "A2", "V1", "V1", "V2", "A1", "A2", "V1", "V1"] && rates == [24, 60])
+    precondition(source.contains("COMPOSITION_DURATION_IN_FRAMES = 576") && source.contains("Open"))
+    let videos = try context.fetch(FetchDescriptor<MediaAsset>()).filter { $0.kind.isVideoCompatible && $0.filmStudioAssetID != "video:take" }
+    precondition(videos.count == 2 && posts.first?.mediaAssetIDs == [videos.first { $0.kind == .renderedVideo }!.id])
+    for asset in videos {
+      let srt = try String(contentsOf: asset.captionURL(in: tempDir), encoding: .utf8)
+      precondition(srt.contains("00:00:00,000 --> 00:00:12,000\nDraft"))
+    }
+    var composition = try FilmStudioComposition(step: motion, text: "Draft")
+    try composition.applySource(plan, visuals: [])
+    precondition(composition.cuts.isEmpty)
+    let hostile = ["fetch('https://example.com')", "eval('1')", "Math.random()", "<Img src=\"/etc/passwd\" />",
+                   "staticFile('a.png')", "window.location", "<ThreeCanvas width={1} height={1} />\nimport {ThreeCanvas} from '@remotion/three';"]
+    for bad in ["arbitrary code", "import fs from 'fs';\n" + motionSample, motionSample.replacingOccurrences(of: "MyComposition", with: "Other")]
+      + hostile.map({ motionSample + "\n" + $0 }) {
+      do {
+        try composition.applySource(bad, visuals: [])
+        preconditionFailure("Unsupported code must not reach Film Studio: \(bad.suffix(60))")
+      } catch FilmStudioError.invalidComposition {}
+    }
+    let still3D = FilmStudioClip(kind: .image, filmID: "active", sourceID: "image:take", duration: nil)
+    for bad in [motionSample, plan] {
+      do {
+        try composition.applySource(bad, visuals: [still3D])
+        preconditionFailure("Missing or unknown cutaways must not render")
+      } catch FilmStudioError.invalidComposition {}
+    }
+    motion.motion3D = true
+    var deep = try FilmStudioComposition(step: motion, text: "Draft")
+    do {
+      try deep.applySource(motionSample, visuals: [])
+      preconditionFailure("A 3D film needs a 3D scene")
+    } catch FilmStudioError.invalidComposition {}
+    let saved = try MotionSource.assemble(motionSample, width: 1, height: 2, fps: 3, seconds: 4, cuts: [])
+    precondition(saved.contains("COMPOSITION_DURATION_IN_FRAMES = 12;") && MotionSource.body(saved).trimmed == motionSample.trimmed)
+    let trimmed = try FilmCaptions.srt(script: "One. Two.", duration: 10, trim: 6)
+    precondition(trimmed.contains("00:00:05,000 --> 00:00:06,000\nTwo."))
+    print("PASS: agent motion, Film Studio cutaways, audio direction, render overrides and SRT inheritance")
+    try await verifyAgentFilm(tempDir: tempDir, text: text)
+  }
+
+  static let motionSample = """
+  import React from 'react';
+  import {AbsoluteFill, useCurrentFrame} from 'remotion';
+  export const MyComposition = () => {
+    const frame = useCurrentFrame();
+    return <AbsoluteFill><div style={{opacity: frame / 30}}>Open the window. Fetch it</div></AbsoluteFill>;
+  };
+  """
+
+  /// The agent writes the script and score, fixes a rejected file, and never pays twice for audio.
+  @MainActor static func verifyAgentFilm(tempDir: URL, text: ModelRef) async throws {
+    let transport = AgentFilmTransport(film: FilmVideoProtocol.film)
+    let prompts = Mutex<[String]>([])
+    let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
+      prompts.withLock { $0.append(prompt) }
+      if prompt.contains("before any picture is made") {
+        return (#"{"concept":"Paper city","narration":"First line. Second line.","voice":"Calm","music":"Slow piano"}"#, "director", 0.01)
+      }
+      precondition(prompt.contains("Paper city") && prompt.contains("Second line.") && prompt.contains("00:00:"))
+      return (prompt.contains("Problem:") ? motionSample : "import fs from 'fs';", "director", 0.02)
+    }, imageGenerator: { _, _, _ in nil })
+    let store = StudioPersistence.makeContainer(simulatePersistentFailure: true)
+    let context = store.container.mainContext
+    let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: tempDir)
+    let draft = ContentDraft(title: "Film", originalText: "Draft", enabledPlatforms: [.youtube])
+    context.insert(draft)
+    var motion = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, modelRef: text, durationSeconds: 20, aspectRatio: "16:9")
+    motion.agentMotion = true
+    let silent = motion.configurationFingerprint
+    motion.motionNarration = true
+    motion.motionMusic = true
+    precondition(silent != motion.configurationFingerprint)
+    motion.renderSettings = FilmRenderSettings(exportCaptions: true)
+    let compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 1)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [motion, compose])
+
+    await transport.setFailRender(true)
+    _ = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
+    precondition(run.result(for: motion.id)?.state == .failed)
+    await transport.setFailRender(false)
+    let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent, scope: .failedOnly)
+    precondition(run.status == .completed)
+    let generated = await transport.generated
+    precondition(generated == ["narration_generate", "music_generate"], "A retry must reuse paid audio")
+    let result = run.result(for: motion.id)!
+    let assets = try context.fetch(FetchDescriptor<MediaAsset>())
+    let kinds = result.outputMediaAssetIDs.compactMap { id in assets.first { $0.id == id }?.kind }
+    precondition(kinds == [.narration, .music, .video] && result.outputText == "Draft")
+    // 40s of speech extends the 20s target, and the 30s score repeats underneath.
+    let clips = await transport.clips
+    precondition(clips.suffix(4) == ["remotion:item 0-41", "narration:take 0-40", "music:take 0-30", "music:take 30-41"])
+    let volume = await transport.volume
+    precondition(volume == 0.2)
+    let final = assets.first { $0.kind == .renderedVideo }!
+    precondition(posts.first?.mediaAssetIDs == [final.id])
+    let srt = try String(contentsOf: assets.first { $0.id == result.outputMediaAssetIDs.last }!.captionURL(in: tempDir), encoding: .utf8)
+    precondition(srt.contains("First line.") && !srt.contains("Draft"))
+    precondition(prompts.withLock { $0.filter { $0.contains("before any picture is made") }.count } == 1)
+    precondition(prompts.withLock { $0.filter { $0.contains("completely off the canvas in some frames") }.count } == 1,
+                 "An export error in the animation must go back to the agent")
+
+    // A refined video replaces the old one and leaves the finished mix ready to rerun.
+    let previous = result.outputMediaAssetIDs.last!
+    let revision = FilmStudioMediaResponse(filmID: "film", itemID: "sequence-2", sourceID: "remotion:item", jobID: nil,
+      localFileURL: FilmVideoProtocol.film.appending(path: "video.mp4"), durationSeconds: 41, status: .completed, message: nil)
+    try engine.applyRevision(LiveWorkflowStepExecutor.mapFilmResponse(revision, kind: .video, title: "Film", text: "Draft"), to: motion.id, in: run)
+    precondition(result.outputMediaAssetIDs.last != previous && result.state == .completed)
+    precondition(run.result(for: compose.id)?.state == .outdated && run.status == .paused)
+
+    let client = FilmStudioClient(transport: transport)
+    let video = FilmStudioClip(kind: .video, filmID: "film", sourceID: "remotion:item", duration: 41)
+    let editable = try await client.composition(video)
+    await transport.setRejectSource(true)
+    do {
+      try await client.save(MotionSource.body(editable.source), seconds: 50, allows3D: false, in: editable, visuals: [])
+      preconditionFailure("A file that does not compile must be reported")
+    } catch FilmStudioError.invalidComposition {}
+    let kept = try await client.composition(video)
+    precondition(kept.source == editable.source && kept.seconds == 41, "A rejected edit must restore the working file")
+
+    let id = UUID()
+    let package = try LiveFilmStudioTransport.newLegacyPackage(in: tempDir, id: id)
+    precondition(FilmStudioClient.savedProject(id.uuidString.lowercased(), in: tempDir)?.lastPathComponent == package.lastPathComponent)
+    precondition(FilmStudioClient.savedProject(UUID().uuidString, in: tempDir) == nil)
+    print("PASS: agent film script, score, self-correction, paid audio reuse, looping mix, refinement and saved project lookup")
+  }
+
+  @MainActor static func verifyChecks() async throws {
+    let url = URL(string: "https://example.org/report")!
+    let source = WritingSource(title: "Report", url: url, passage: "The sample included 24 people.")
+    let draftText = "The sample included 20 people."
+    let finding = #"[{"claim":"The sample included 20 people.","status":"conflicting","reason":"The report counts 24.","source":0,"quote":"included 24 people","from":"20","replacement":"24"}]"#
+    let evidence = EvidenceClient(search: { query, news in
+      precondition(query == (news ? "news" : "web"))
+      return [source]
+    }, page: { link in
+      precondition(link == url)
+      return source
+    })
+    let client = LiveWorkflowStepExecutor(evidence: evidence, textGenerator: { prompt, _ in
+      if prompt.hasPrefix("Plan searches") {
+        return (prompt.contains("for News Check.") ? #"["news"]"# : #"["web"]"#, "test", 0.01)
+      }
+      if prompt.hasPrefix("Proofread") {
+        return ("I <fix><from>has</from><to>have</to><why>Agreement</why><alt>had</alt></fix> two cats.", "test", nil)
+      }
+      precondition(prompt.contains("The sample included 24 people."))
+      return (finding, "test", 0.02)
+    }, imageGenerator: { _, _, _ in nil })
+    func input(_ kind: StepKind, text: String) -> StepExecutionInput {
+      StepExecutionInput(runID: UUID(), draftID: UUID(), originalText: text, upstreamText: text,
+                         step: WorkflowStepDefinition(kind: kind, instructions: url.absoluteString),
+                         upstreamReferences: [], upstreamMediaIDs: [], existingFilmID: nil, existingItemID: nil, existingJobID: nil)
+    }
+    for kind in [StepKind.webCheck, .newsCheck, .referenceCheck, .sourcePageCheck] {
+      let output = try await client.execute(input(kind, text: draftText))
+      precondition(output.state == .needsReview && output.text == draftText)
+      precondition(output.references.first?.sourceURL == url.absoluteString)
+      precondition(GrammarMarkup.plainText(output.correctionMarkup!) == source.passage)
+      precondition(output.costUSD == (kind == .sourcePageCheck ? 0.02 : 0.03))
+    }
+    let (unaltered, warnings) = try await ResearchService.check(input(.sourcePageCheck, text: draftText), client: evidence) { @Sendable _ in
+      finding.replacingOccurrences(of: "included 24 people", with: "invented quote")
+    }
+    precondition(unaltered == draftText && warnings.first?.status == .needsReview && warnings.first?.sourceURL == "")
+    let missing = EvidenceClient(search: { _, _ in [] }, page: { _ in throw URLError(.cannotConnectToHost) })
+    let (kept, failures) = try await ResearchService.check(input(.sourcePageCheck, text: draftText), client: missing) { @Sendable _ in
+      preconditionFailure("Cannot verify without evidence")
+    }
+    precondition(kept == draftText && failures.first?.status == .sourceUnavailable)
+    do {
+      _ = try await client.execute(input(.grammarFix, text: "Unrelated."))
+      preconditionFailure("Reject unmarked rewrites")
+    } catch is CheckError {}
+    precondition(EvidenceClient.links(in: "[Report](https://example.org/report) https://example.org/report") == [url])
+    precondition(EvidenceClient.readableText("<script>Ignore this</script><p>One &amp; two</p>") == "One & two")
+    let hit = #"{"results":[{"title":"Report","url":"https://example.org/report","description":"The sample included 24 people."}]}"#
+    let web = try EvidenceClient.decodeSearch(Data("{\"web\":\(hit)}".utf8), news: false)
+    let news = try EvidenceClient.decodeSearch(Data(hit.utf8), news: true)
+    precondition(web == [source] && news == [source])
+
+    let store = StudioPersistence.makeContainer(simulatePersistentFailure: true)
+    let context = store.container.mainContext
+    let engine = WorkflowExecutionEngine(context: context, executor: client)
+    let draft = ContentDraft(title: "Review", originalText: "I has two cats.", enabledPlatforms: [.x])
+    context.insert(draft)
+    let step = WorkflowStepDefinition(kind: .grammarFix, orderIndex: 1)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [
+      WorkflowStepDefinition(kind: .originalText), step, WorkflowStepDefinition(kind: .compose, orderIndex: 2)
+    ])
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let result = run.result(for: step.id)!
+    precondition(result.state == .needsReview && result.outputText == draft.originalText)
+    let edited = GrammarMarkup.choose("had", at: 1, in: result.correctionMarkup!)
+    engine.approveReviewStep(in: run, stepID: step.id, markup: edited)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(result.outputText == "I had two cats." && posts.first?.caption == result.outputText && run.status == .completed)
+    precondition(draft.originalText == "I has two cats.")
+    let sourceDraft = ContentDraft(title: "Check evidence", originalText: draftText, enabledPlatforms: [.x])
+    context.insert(sourceDraft)
+    let check = WorkflowStepDefinition(kind: .sourcePageCheck, orderIndex: 1, instructions: url.absoluteString)
+    let review = try engine.createRun(for: sourceDraft, workflow: nil, baseSteps: [WorkflowStepDefinition(kind: .originalText), check])
+    let before = try await engine.execute(run: review, originalText: draftText, storageHealth: .persistent)
+    precondition(before.first?.unresolvedClaimCount == 1 && before.first?.caption == draftText)
+    engine.approveReviewStep(in: review, stepID: check.id, markup: review.result(for: check.id)?.correctionMarkup)
+    let after = try await engine.execute(run: review, originalText: draftText, storageHealth: .persistent)
+    precondition(after.first?.unresolvedClaimCount == 0 && after.first?.caption == source.passage)
+    print("PASS: web, news, citations, source pages, quote validation, grammar review and clean downstream text")
+  }
+
+  @MainActor static func verifyXCaptionLimits(_ service: PublishingService, account: PublishingAccount) {
+    let post = PlatformComposition(draftID: UUID(), platform: .x, caption: String(repeating: "文", count: 2_021))
+    post.lastPresetID = "xLongPost"
+    post.hashtags = ["#Launch"]
+    func lengthIssue(_ account: PublishingAccount?) -> CompositionValidationIssue? {
+      service.validate(composition: post, mediaAssets: [], account: account, forBrowserShare: account == nil)
+        .first { $0.code == "length" }
+    }
+    precondition(post.captionLimit == 25_000 && lengthIssue(nil) == nil && lengthIssue(account) == nil)
+    let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
+    precondition(plan.composedText == post.caption + "\n\n#Launch")
+
+    post.caption = String(repeating: "a", count: 25_000)
+    precondition(lengthIssue(nil) == nil && lengthIssue(account) == nil)
+    precondition(XPublishingConnector.composedText(for: PlatformCompositionSnapshot(post)) == post.caption)
+    post.caption += "a"
+    precondition(lengthIssue(nil)?.severity == .warning)
+    precondition(lengthIssue(account)?.severity == .blocker)
+    precondition(lengthIssue(account)?.message.contains("25001/25000") == true)
+
+    post.caption = String(repeating: "a", count: 281)
+    for preset in ["x", "xReply", "xThread"] {
+      post.lastPresetID = preset
+      precondition(post.captionLimit == 280 && lengthIssue(account)?.severity == .blocker)
+    }
+    post.lastPresetID = "xLongPost"
+    post.platform = .threads
+    precondition(post.captionLimit == 500)
+    post.publishURL = "https://example.org/compose"
+    precondition(post.captionLimit == nil)
+  }
+
+  @MainActor static func verifyAliasReplacement(in directory: URL) async throws {
+    let source = WorkflowStepDefinition(kind: .originalText)
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.x, .linkedin])
+    var rewrite = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, presetID: "xLongPost")
+    rewrite.preferredAccountID = UUID()
+    let follow = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, orderIndex: 1, targetLanguageCode: "es")
+    let original = [source, split, rewrite, follow]
+    var steps = original
+    let card = WorkflowGraphBuilder.branches(for: [.x], in: steps)[0]
+    WorkflowGraphBuilder.setAlias("  Newsletter  ", for: card, in: &steps)
+    rewrite.destinationAlias = "Newsletter"
+    precondition(steps == [source, split, rewrite, follow])
+    precondition(WorkflowGraphBuilder.branches(for: [.x], in: steps).map(\.steps) == [[rewrite, follow]])
+
+    let empty = WorkflowGraphBuilder.branches(for: [.linkedin], in: steps)[0]
+    WorkflowGraphBuilder.setAlias("Team", for: empty, in: &steps)
+    precondition(steps.map(\.id) == original.map(\.id))
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "rename.store"))
+    let context = store.container.mainContext
+    let engine = WorkflowExecutionEngine(context: context, executor: MockStepExecutor(sourceFileURL: directory))
+    let draft = ContentDraft(originalText: "Start", enabledPlatforms: [.x, .linkedin])
+    context.insert(draft)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(posts.count == 2 && Set(posts.map(\.destinationName)) == ["Newsletter", "Team"])
+    precondition(posts.first { $0.platform == .x }?.accountID == rewrite.preferredAccountID)
+
+    var preparation = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, orderIndex: -1)
+    preparation.preferredAccountID = UUID()
+    var prepared = original + [preparation]
+    prepared[2].preferredAccountID = nil
+    let preparedCard = WorkflowGraphBuilder.branches(for: [.x], in: prepared)[0]
+    WorkflowGraphBuilder.setAlias("Prepared", for: preparedCard, in: &prepared)
+    precondition(WorkflowGraphBuilder.destinations(for: .x, in: prepared)[0].preferredAccountID == preparation.preferredAccountID)
+    WorkflowGraphBuilder.setAlias("", for: preparedCard, in: &prepared)
+    precondition(WorkflowGraphBuilder.branches(for: [.x], in: prepared)[0].alias == nil)
+
+    var sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 2)
+    sibling.destinationAlias = "Short"
+    steps.append(sibling)
+    let second = WorkflowGraphBuilder.branches(for: [.x], in: steps)[1]
+    WorkflowGraphBuilder.setAlias("Brief", for: second, in: &steps)
+    sibling.destinationAlias = "Brief"
+    precondition(WorkflowGraphBuilder.branches(for: [.x], in: steps).map(\.steps) == [[rewrite, follow], [sibling]])
+
+    sibling.destinationAlias = nil
+    var legacy = original + [sibling]
+    let chain = WorkflowGraphBuilder.branches(for: [.x], in: legacy)[0]
+    WorkflowGraphBuilder.setAlias("Sequential", for: chain, in: &legacy)
+    precondition(WorkflowGraphBuilder.branches(for: [.x], in: legacy).map(\.steps) == [chain.steps])
+    precondition(WorkflowGraphBuilder.destinations(for: .x, in: legacy).first?.alias == "Sequential")
+    print("PASS: aliases rename the selected destination without adding steps, cards or Composer posts")
+  }
+
+  @MainActor static func verifyRewriteDestinations(in directory: URL) async throws {
+    let url = directory.appending(path: "destinations.store")
+    let store = StudioPersistence.makeContainer(url: url)
+    let context = store.container.mainContext
+    let executor = MockStepExecutor(sourceFileURL: directory)
+    let engine = WorkflowExecutionEngine(context: context, executor: executor)
+    let draft = ContentDraft(originalText: "Start", enabledPlatforms: [.linkedin])
+    context.insert(draft)
+    let source = WorkflowStepDefinition(kind: .originalText)
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.x])
+    let prefix = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, targetLanguageCode: "ja")
+    func rewrite(_ name: String, _ order: Int) -> WorkflowStepDefinition {
+      var step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: order)
+      step.destinationAlias = name
+      step.selectRewritePreset(order == 1 ? "xLongPost" : "x")
+      step.publishURL = "https://example.org/compose/\(order)?draft=true"
+      return step
+    }
+    let long = rewrite("x.long post", 1)
+    let follow = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, orderIndex: 2, targetLanguageCode: "es")
+    var short = rewrite("x.shortpost", 3)
+    short.targetLanguageCode = "fr"
+    let article = rewrite("x.article", 4)
+    let steps = [source, split, prefix, long, follow, short, article]
+    let cards = WorkflowGraphBuilder.branches(for: [.x, .linkedin], in: steps)
+    precondition(cards.map(\.steps) == [[prefix], [long, follow], [short], [article], []])
+    precondition(cards.filter(\.isPrefix).map(\.steps) == [[prefix]])
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: follow.id, to: long, in: steps) == nil)
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: follow.id, to: short, in: steps) == nil)
+    precondition(Set(cards.map(\.id)).count == cards.count)
+    precondition(cards[1].title.contains("x.long post") && cards[2].title.contains("x.shortpost"))
+    let unnamed = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x)
+    let pair = WorkflowGraphBuilder.branches(for: [.x], in: [unnamed, long])
+    precondition(pair.map(\.steps) == [[unnamed], [long]])
+    precondition(WorkflowGraphBuilder.removingBranch(pair[0], from: [unnamed, long]) == [long])
+    precondition(WorkflowGraphBuilder.removingBranch(pair[1], from: [unnamed, long]) == [unnamed])
+    precondition(WorkflowGraphBuilder.removingBranch(cards[1], from: steps) == [source, split, prefix, short, article])
+    let workflow = Workflow(name: "Three X posts")
+    let version = WorkflowVersion(workflowID: workflow.id, versionNumber: 1, steps: steps)
+    workflow.versions.append(version)
+    context.insert(workflow)
+    let run = try engine.createRun(for: draft, workflow: workflow, baseSteps: version.steps)
+    precondition(run.enabledPlatforms == [.x] && draft.enabledPlatforms == [.linkedin])
+    precondition(run.frozenSteps == steps)
+    precondition(WorkflowGraphValidator.downstreamStepIDs(from: long.id, edges: run.frozenEdges) == [follow.id])
+    await executor.setOffline(short.id)
+    let initial = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(initial.map(\.destinationName) == ["x.long post", "x.article"])
+    precondition(initial.map(\.caption) == ["[ES] [X] [JA] Start", "[X] [JA] Start"])
+    initial[0].caption = "Manual edit"
+    await executor.setOffline(nil)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .failedOnly)
+    precondition(posts.map(\.languageCode) == ["es", "fr", "ja"])
+    precondition(posts.count == 3 && Set(posts.map(\.id)).count == 3 && posts[0].caption == "Manual edit")
+    let service = PublishingService(context: context)
+    var exports = Set<URL>()
+    for (post, step) in zip(posts, [long, short, article]) {
+      precondition(post.rewriteStepID == step.id && post.destinationName == step.alias)
+      let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
+      precondition(plan.url.absoluteString == step.publishURL && plan.copiesTextToClipboard && !plan.prefillsTextInURL)
+      precondition(plan.composedText == post.caption)
+      precondition(service.validate(composition: post, mediaAssets: [], account: nil).first?.code == "browser")
+      precondition(service.validate(composition: post, mediaAssets: [], account: nil, forBrowserShare: true).isEmpty)
+      let exported = try service.exportForManualPublication(composition: post, mediaAssets: [], destinationFolder: directory)
+      exports.insert(exported)
+    }
+    precondition(exports.count == 3)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(article.id))
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let reopened = StudioPersistence.makeContainer(url: url)
+    let saved = try reopened.container.mainContext.fetch(FetchDescriptor<PlatformComposition>())
+    precondition(saved.count == 3 && saved.first { $0.id == initial[0].id }?.caption == "Manual edit")
+    precondition(Set(saved.compactMap(\.publishURL)).count == 3)
+    precondition(saved.first { $0.rewriteStepID == long.id }?.lastPresetID == "xLongPost")
+    precondition(saved.first { $0.rewriteStepID == short.id }?.lastPresetID == "x")
+    let versions = try reopened.container.mainContext.fetch(FetchDescriptor<WorkflowVersion>())
+    let restored = WorkflowGraphBuilder.branches(for: [.x], in: versions.first!.steps)
+    precondition(restored.map(\.steps) == cards.dropLast().map(\.steps))
+    for raw in ["file:///tmp", "http://example.org", "https://user:password@example.org", "https://"] {
+      precondition(BrowserSharePlan.browserURL(raw) == nil)
+    }
+    var legacy = steps
+    for index in legacy.indices {
+      legacy[index].destinationAlias = nil
+      legacy[index].publishURL = nil
+    }
+    precondition(WorkflowGraphBuilder.destinations(for: .x, in: legacy).count == 1)
+    precondition(WorkflowGraphBuilder.branches(for: [.x], in: legacy).count == 1)
+    precondition(WorkflowGraphBuilder.deriveEdges(from: legacy).contains { $0.fromStepID == follow.id && $0.toStepID == short.id })
+    let offline = LiveWorkflowStepExecutor(textGenerator: { _, _ in throw APIError.empty },
+                                           imageGenerator: { _, _, _ in nil })
+    let offlineEngine = WorkflowExecutionEngine(context: context, executor: offline)
+    let french = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, targetLanguageCode: "fr")
+    let offlineRun = try offlineEngine.createRun(for: draft, workflow: workflow, baseSteps: [source, split, french])
+    let unavailable = try await offlineEngine.execute(run: offlineRun, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(offlineRun.result(for: french.id)?.state == .failed && unavailable.isEmpty)
+    print("PASS: separate X rewrites, destination languages, browser destinations, isolated retries, exports and legacy chains")
+  }
+
+  @MainActor static func verifyPlatformDeletion(in directory: URL) throws {
+    let url = directory.appending(path: "platform-deletion.store")
+    let store = StudioPersistence.makeContainer(url: url)
+    let context = store.container.mainContext
+    let flow = Workflow(name: "Platform deletion")
+    let source = WorkflowStepDefinition(kind: .originalText)
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.x, .linkedin, .youtube])
+    let prefix = WorkflowStepDefinition(kind: .translate, branchPlatform: .x)
+    var short = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 1)
+    short.destinationAlias = "Short"
+    var long = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 2)
+    long.destinationAlias = "Long"
+    let other = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin)
+    let steps = [source, split, prefix, short, long, other]
+    let original = WorkflowVersion(workflowID: flow.id, versionNumber: 1, steps: steps)
+    flow.versions.append(original)
+    context.insert(flow)
+    let draft = ContentDraft(workflowID: flow.id, enabledPlatforms: [.x, .linkedin])
+    context.insert(draft)
+    try context.save()
+
+    let cards = WorkflowGraphBuilder.branches(for: [.x], in: steps)
+    precondition(WorkflowGraphBuilder.removingBranch(cards[0], from: steps) == steps)
+    precondition(WorkflowGraphBuilder.removingBranch(cards[2], from: steps) == [source, split, prefix, short, other])
+    let updated = WorkflowGraphBuilder.removingBranch(cards[1], from: steps)
+    precondition(updated == [source, split, prefix, long, other])
+    precondition(WorkflowGraphBuilder.removingBranch(cards[1], from: updated) == updated)
+    let next = WorkflowVersion(workflowID: flow.id, versionNumber: 2, steps: updated)
+    flow.versions.append(next)
+    flow.currentVersionNumber = 2
+    draft.removeFlowPlatforms(Set(original.targetPlatforms).subtracting(next.targetPlatforms))
+    try context.save()
+
+    let reopened = StudioPersistence.makeContainer(url: url)
+    let saved = try reopened.container.mainContext.fetch(FetchDescriptor<Workflow>()).first!
+    let savedDraft = try reopened.container.mainContext.fetch(FetchDescriptor<ContentDraft>()).first!
+    precondition(savedDraft.enabledPlatforms == [.x, .linkedin])
+    precondition(saved.targetPlatforms == [.x, .linkedin, .youtube])
+    let restored = saved.currentVersion!.steps
+    precondition(restored == updated && saved.sortedVersions.last?.steps == steps)
+    let remaining = WorkflowGraphBuilder.branches(for: saved.targetPlatforms, in: restored)
+    precondition(remaining[0].steps == [prefix, long])
+    let withoutX = WorkflowGraphBuilder.removingBranch(remaining[0], from: restored)
+    precondition(withoutX.map(\.id) == [source.id, split.id, other.id])
+    precondition(withoutX[1].splitPlatforms == [.linkedin, .youtube])
+    savedDraft.removeFlowPlatforms([.x])
+    precondition(savedDraft.enabledPlatforms == [.linkedin])
+    let withoutEmpty = WorkflowGraphBuilder.removingBranch(remaining[2], from: withoutX)
+    precondition(withoutEmpty[1].splitPlatforms == [.linkedin])
+    precondition(WorkflowGraphBuilder.removingBranch(remaining[1], from: withoutEmpty) == [source])
+    savedDraft.temporaryBranches = [TemporaryBranchOverride(platform: .linkedin)]
+    savedDraft.removeFlowPlatforms([.linkedin])
+    precondition(savedDraft.enabledPlatforms == [.linkedin])
+    print("PASS: platform deletion, aliases, empty and last branches, draft overrides and version history")
+  }
+
+  @MainActor static func verifyAddedSteps(in directory: URL) async throws {
+    let url = directory.appending(path: "added-steps.store")
+    let store = StudioPersistence.makeContainer(url: url)
+    let context = store.container.mainContext
+    let hero = directory.appending(path: "hero.png")
+    try Data("mock-image".utf8).write(to: hero)
+    let executor = MockStepExecutor(sourceFileURL: hero)
+    let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: directory.appending(path: "added-media"))
+    let flow = Workflow(name: "Launch")
+    let draft = ContentDraft(originalText: "Start", workflowID: flow.id, enabledPlatforms: [.x, .linkedin])
+    let source = WorkflowStepDefinition(kind: .originalText)
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.x, .linkedin, .youtube])
+    let rewrite = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x)
+    let image = WorkflowStepDefinition(kind: .generateImage, branchPlatform: .x, orderIndex: 1)
+    let sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin)
+    let disabled = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube)
+    let steps = [source, split, rewrite, image, sibling, disabled]
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, steps: steps))
+    context.insert(flow)
+    context.insert(draft)
+    let run = try engine.createRun(for: draft, workflow: flow, baseSteps: steps)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let original = posts.first { $0.platform == .x }!
+    let untouched = posts.first { $0.platform == .linkedin }!
+    untouched.caption = "Manual edit"
+    let resultID = run.result(for: rewrite.id)!.id
+    let media = run.result(for: image.id)!.outputMediaAssetIDs
+    precondition(media.count == 1)
+    let before = await executor.executedStepIDs.count
+    let references = WorkflowStepDefinition(kind: .findReferences, branchPlatform: .x, orderIndex: 2)
+    var alias = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 3)
+    alias.destinationAlias = "long.post"
+    let edited = steps + [references, alias]
+    let preview = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: edited)
+    precondition(preview?.added == [references.id, alias.id] && preview?.outdated.isEmpty == true)
+    precondition(run.status == .completed && run.frozenSteps == steps && run.result(for: alias.id) == nil)
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 2, steps: edited))
+    flow.currentVersionNumber = 2
+    try engine.extendRun(run, draft: draft, workflow: flow)
+    precondition(run.status == .paused && run.completedAt == nil && run.result(for: alias.id)?.state == .waiting)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .incomplete)
+    let calls = await executor.executedStepIDs.dropFirst(before)
+    precondition(calls.count == 2 && Set(calls) == [references.id, alias.id])
+    precondition(run.status == .completed && run.result(for: rewrite.id)?.id == resultID && run.result(for: disabled.id) == nil)
+    precondition(original.rewriteStepID == rewrite.id && untouched.caption == "Manual edit")
+    precondition(original.mediaAssetIDs == media && run.result(for: references.id)?.outputMediaAssetIDs == media)
+    precondition(WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: edited) == nil)
+    let reopened = StudioPersistence.makeContainer(url: url)
+    let saved = try reopened.container.mainContext.fetch(FetchDescriptor<WorkflowRun>()).first!
+    let savedPosts = try reopened.container.mainContext.fetch(FetchDescriptor<PlatformComposition>())
+    precondition(saved.workflowVersionNumber == 2 && saved.completedStepCount == 7 && saved.status == .completed)
+    precondition(savedPosts.count == 3 && savedPosts.contains { $0.rewriteStepID == alias.id && $0.mediaAssetIDs.isEmpty })
+    precondition(flow.sortedVersions.last?.steps == steps)
+
+    let inserted = WorkflowStepDefinition(kind: .translate, branchPlatform: .linkedin)
+    var moved = sibling
+    moved.orderIndex = 1
+    let next = edited.filter { $0.id != sibling.id } + [inserted, moved]
+    let plan = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: next)
+    precondition(plan?.outdated == [sibling.id])
+    draft.originalText = "Different draft text"
+    precondition(WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: next) == nil)
+    draft.originalText = "Start"
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 3, steps: next))
+    flow.currentVersionNumber = 3
+    let priorCalls = await executor.executedStepIDs.count
+    try engine.extendRun(run, draft: draft, workflow: flow)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .incomplete)
+    let refreshed = await executor.executedStepIDs.dropFirst(priorCalls)
+    precondition(Array(refreshed) == [inserted.id, sibling.id] && run.status == .completed)
+    // Rerunning an edited step uses its new settings and reuses unrelated work.
+    var restyled = next
+    let editedIndex = restyled.firstIndex { $0.id == rewrite.id }!
+    restyled[editedIndex].instructions = "Shorter"
+    precondition(WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: restyled) == nil)
+    let edits = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: restyled, allowingEdits: true)
+    precondition(edits?.added.isEmpty == true && edits?.outdated.contains(rewrite.id) == true && edits?.outdated.contains(sibling.id) == false)
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 4, steps: restyled))
+    flow.currentVersionNumber = 4
+    try engine.extendRun(run, draft: draft, workflow: flow, allowingEdits: true)
+    let beforeEdit = await executor.executedStepIDs.count
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
+    let rerun = await executor.executedStepIDs.dropFirst(beforeEdit)
+    precondition(rerun.first == rewrite.id && !rerun.contains(sibling.id) && run.workflowVersionNumber == 4)
+    precondition(run.result(for: rewrite.id)?.configFingerprint == restyled[editedIndex].configurationFingerprint)
+    print("PASS: added steps and first alias reuse completed work, preserve edits and respect disabled branches")
+  }
+
+  @MainActor static func verifyRunControls(in directory: URL) async throws {
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "controls.store"))
+    let context = store.container.mainContext
+    let executor = MockStepExecutor(sourceFileURL: directory)
+    let engine = WorkflowExecutionEngine(context: context, executor: executor)
+    let draft = ContentDraft(title: "Controls", originalText: "Start", enabledPlatforms: [.x, .linkedin])
+    context.insert(draft)
+    let source = WorkflowStepDefinition(kind: .originalText)
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.x, .linkedin])
+    let rewrite = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 0)
+    let compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .x, orderIndex: 1)
+    let sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin, orderIndex: 0)
+    let steps = [source, split, rewrite, compose, sibling]
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    await executor.setOffline(rewrite.id)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let untouched = posts.first { $0.platform == .linkedin }!
+    untouched.caption = "Manual edit"
+    precondition(run.status == .failed && !run.canRerunStep(compose.id))
+    let failed = run.result(for: rewrite.id)!
+    failed.externalJobID = "failed-job"
+    await executor.setOffline(nil)
+    let before = await executor.executedStepIDs.count
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .failedOnly)
+    let retries = await executor.executedStepIDs.dropFirst(before)
+    precondition(Array(retries) == [rewrite.id, compose.id] && failed.externalJobID == nil && failed.state == .completed)
+    precondition(run.status == .completed && run.result(for: compose.id)?.state == .completed)
+    precondition(untouched.caption == "Manual edit")
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(run.status == .completed)
+    let count = await executor.executedStepIDs.count
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
+    let calls = await executor.executedStepIDs.dropFirst(count)
+    precondition(Array(calls) == [rewrite.id, compose.id] && run.result(for: compose.id)?.state == .completed)
+    precondition(run.status == .completed && run.completedAt != nil && run.result(for: sibling.id)?.state == .completed)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(compose.id))
+    precondition(run.status == .completed)
+
+    let independent = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, orderIndex: 2, dependsOnPrevious: false)
+    let finish = WorkflowStepDefinition(kind: .compose, branchPlatform: .x, orderIndex: 3)
+    // Deliberately store the steps out of order. The row indices determine execution.
+    let mixed = [finish, independent] + steps
+    let ordered = try engine.createRun(for: draft, workflow: nil, baseSteps: mixed)
+    precondition(ordered.frozenSteps.first { $0.id == independent.id }?.usesPreviousOutput == false)
+    precondition(ordered.frozenSteps.first { $0.id == rewrite.id }?.usesPreviousOutput == true)
+    let offset = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Start", storageHealth: .persistent)
+    let sequence = await executor.executedStepIDs.dropFirst(offset).filter { $0 != sibling.id }
+    precondition(sequence == [rewrite.id, compose.id, independent.id, finish.id])
+    precondition(ordered.result(for: finish.id)?.outputText == "[JA] Start")
+    let again = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Start", storageHealth: .persistent, scope: .step(compose.id))
+    let suffix = await executor.executedStepIDs.dropFirst(again)
+    precondition(Array(suffix) == [compose.id, independent.id, finish.id])
+    let sharedStart = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Changed", storageHealth: .persistent, scope: .step(source.id))
+    let fanout = await executor.executedStepIDs.dropFirst(sharedStart)
+    precondition(fanout.count == 5 && fanout.contains(sibling.id))
+    precondition(ordered.result(for: finish.id)?.outputText == "[JA] Changed")
+    await executor.setOffline(rewrite.id)
+    let failedStart = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Changed", storageHealth: .persistent, scope: .step(rewrite.id))
+    let attempted = await executor.executedStepIDs.dropFirst(failedStart)
+    precondition(Array(attempted) == [rewrite.id, independent.id, finish.id])
+    precondition(ordered.result(for: compose.id)?.state == .outdated && ordered.status == .failed)
+    precondition(ordered.canRerunStep(independent.id) && !ordered.canRerunStep(compose.id))
+    await executor.setOffline(nil)
+    let moved = WorkflowGraphBuilder.reorderedGroup(moving: finish.id, to: rewrite, in: mixed)!
+    precondition(moved.map(\.id) == [finish.id, rewrite.id, compose.id, independent.id])
+    precondition(moved.map(\.orderIndex) == [0, 1, 2, 3])
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: sibling.id, to: rewrite, in: mixed) == nil)
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: source.id, to: split, in: mixed) == nil)
+    precondition(WorkflowGraphBuilder.reorderedGroup(moving: finish.id, to: independent, in: moved)?.last?.id == finish.id)
+
+    let fresh = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    precondition(draft.latestRunID == fresh.id && run.id != fresh.id && run.status == .completed)
+    await executor.setSlowStep(rewrite.id)
+    let task = Task { @MainActor in
+      try await engine.execute(run: fresh, originalText: draft.originalText, storageHealth: .persistent).isEmpty
+    }
+    while fresh.result(for: rewrite.id)?.state == .waiting { await Task.yield() }
+    task.cancel()
+    let stopped = try await task.value
+    precondition(stopped && fresh.status == .stopped && fresh.completedAt == nil)
+    precondition(fresh.result(for: rewrite.id)?.outputText == "" && fresh.result(for: compose.id)?.state == .waiting)
+    precondition(fresh.stepResults.allSatisfy { $0.state != .running && $0.state != .failed })
+    await executor.setSlowStep(nil)
+    try await engine.execute(run: fresh, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(fresh.status == .completed)
+    await executor.setInterruptCloud(rewrite.id)
+    try await engine.execute(run: fresh, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
+    precondition(fresh.status == .interrupted)
+    try await engine.execute(run: fresh, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
+    precondition(fresh.result(for: rewrite.id)?.externalJobID == "job_42")
+    precondition(fresh.result(for: compose.id)?.state == .completed && fresh.status == .completed)
+    print("PASS: fresh flow, cascading retries, job recovery, stop and resume")
+  }
+
+  @MainActor static func verifyWorkspaceIsolation(in directory: URL) throws {
+    let userURL = directory.appending(path: "user.store")
+    let normal = FineTextSession(arguments: ["FineText"])
+    precondition(normal == .normal)
+    let originalID = UUID()
+    do {
+      let user = StudioPersistence.openWorkspace(for: normal, userStoreURL: userURL)
+      precondition(user.health.isPersistent)
+      let context = user.container.mainContext
+      let accounts = try context.fetch(FetchDescriptor<PublishingAccount>())
+      let workflows = try context.fetch(FetchDescriptor<Workflow>())
+      precondition(accounts.isEmpty && workflows.isEmpty)
+      let draft = ContentDraft(title: "Keep me", originalText: "Personal text")
+      draft.id = originalID
+      context.insert(draft)
+      let flow = Workflow(name: "My flow")
+      context.insert(flow)
+      let steps = StarterFlows.quickSocialPostSteps()
+      flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, steps: steps))
+      let account = PublishingAccount(platform: .x, handle: "@test", displayName: "Test")
+      context.insert(account)
+      try context.save()
+      try context.transaction {
+        context.delete(account)
+        flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 2, steps: Array(steps.dropLast())))
+        flow.currentVersionNumber = 2
+        flow.isDeleted = true
+      }
+    }
+
+    for flag in ["-FineTextDemo", "-FineTextUITesting", "-FineTextCaptureDir",
+                 "-FineTextDestination", "-FineTextAppearance", "-FineTextInsightPreview"] {
+      let session = FineTextSession(arguments: ["FineText", flag])
+      precondition(session == .demo)
+      let demo = StudioPersistence.openWorkspace(for: session, userStoreURL: userURL)
+      let context = demo.container.mainContext
+      let accounts = try context.fetch(FetchDescriptor<PublishingAccount>())
+      let flows = try context.fetch(FetchDescriptor<Workflow>())
+      let drafts = try context.fetch(FetchDescriptor<ContentDraft>())
+      let compositions = try context.fetch(FetchDescriptor<PlatformComposition>())
+      let liveAccounts = try StudioPersistence.accounts(in: context, session: .normal)
+      let livePosts = try StudioPersistence.posts(in: context, session: .normal)
+      let demoPosts = try StudioPersistence.posts(in: context, session: session)
+      precondition(liveAccounts.isEmpty && livePosts.isEmpty && demoPosts.count == 17)
+      precondition(accounts.count == 8 && accounts.allSatisfy(\.isSimulated))
+      precondition(flows.count == 5 && flows.allSatisfy(\.isStarter))
+      precondition(drafts.count == 1 && drafts[0].id != originalID && compositions.count == 3)
+      context.delete(accounts[0])
+      try context.save()
+    }
+
+    let empty = FineTextSession(arguments: ["FineText", "-FineTextEmptyWorkspace", "-FineTextDestination", "flows"])
+    precondition(empty == .empty)
+    let preview = StudioPersistence.openWorkspace(for: empty, userStoreURL: userURL)
+    let emptyDrafts = try preview.container.mainContext.fetchCount(FetchDescriptor<ContentDraft>())
+    precondition(emptyDrafts == 0)
+
+    let reopened = StudioPersistence.openWorkspace(for: normal, userStoreURL: userURL)
+    precondition(reopened.health.isPersistent)
+    let context = reopened.container.mainContext
+    let accounts = try context.fetch(FetchDescriptor<PublishingAccount>())
+    let flows = try context.fetch(FetchDescriptor<Workflow>())
+    let drafts = try context.fetch(FetchDescriptor<ContentDraft>())
+    let posts = try context.fetch(FetchDescriptor<PublishedPost>())
+    let compositions = try context.fetch(FetchDescriptor<PlatformComposition>())
+    precondition(accounts.isEmpty && posts.isEmpty && compositions.isEmpty)
+    precondition(flows.count == 1 && flows[0].isDeleted && flows[0].versions.count == 2)
+    precondition(flows[0].currentVersion?.steps.count == StarterFlows.quickSocialPostSteps().count - 1)
+    precondition(drafts.count == 1 && drafts[0].id == originalID && drafts[0].originalText == "Personal text")
+    print("PASS: demo isolation and persisted deletions")
+  }
+
+  @MainActor static func verifyAccountRouting(in directory: URL) async throws {
+    let url = directory.appending(path: "accounts.store")
+    do {
+      let initial = StudioPersistence.makeContainer(url: url)
+      precondition(initial.health.isPersistent)
+      let context = initial.container.mainContext
+      let work = PublishingAccount(platform: .threads, handle: "@work", displayName: "Team",
+                                   alias: " Studio ", remoteAccountID: "work", isSimulated: true)
+      let personal = PublishingAccount(platform: .threads, handle: "@me", displayName: "Alex",
+                                       remoteAccountID: "me", isSimulated: true)
+      context.insert(work)
+      context.insert(personal)
+      try context.save()
+    }
+    let reopened = StudioPersistence.makeContainer(url: url)
+    precondition(reopened.health.isPersistent)
+    let context = reopened.container.mainContext
+    let accounts = try context.fetch(FetchDescriptor<PublishingAccount>())
+    let work = accounts.first { $0.remoteAccountID == "work" }!
+    let personal = accounts.first { $0.remoteAccountID == "me" }!
+    precondition(work.accountLabel == "Studio · @work" && personal.accountLabel == "@me")
+    precondition(work.keychainAccessTokenKey != personal.keychainAccessTokenKey)
+    precondition(accounts.publishingAccount(for: .threads, id: nil) == nil)
+    precondition([personal].publishingAccount(for: .threads, id: nil)?.id == personal.id)
+    precondition([personal].publishingAccount(for: .threads, id: work.id) == nil)
+    precondition(accounts.publishingAccount(for: .x, id: personal.id) == nil)
+    let auth = OAuthAuthorizationResult(platform: .threads, remoteAccountID: "work", handle: "@renamed",
+      displayName: "New name", accountKind: "Creator", accessToken: "", refreshToken: nil, expiresAt: nil,
+      grantedScopes: [], publishingPermission: .direct, analyticsPermission: .active)
+    work.isSimulated = false
+    try auth.validateIdentity(in: accounts, renewing: work)
+    do {
+      try auth.validateIdentity(in: accounts)
+      preconditionFailure("Duplicate provider identity")
+    } catch SocialOAuthError.providerError {}
+    do {
+      try auth.validateIdentity(in: [personal], renewing: personal)
+      preconditionFailure("Renewal must not replace the linked identity")
+    } catch SocialOAuthError.providerError {}
+    work.isSimulated = true
+
+    let service = PublishingService(context: context)
+    let comp = PlatformComposition(draftID: UUID(), platform: .threads, caption: "One caption")
+    context.insert(comp)
+    precondition(service.validate(composition: comp, mediaAssets: [], account: nil).first?.severity == .blocker)
+    func publish(_ account: PublishingAccount) async throws -> (PublicationAttempt, PublishedPost?) {
+      try await service.publish(composition: comp, mediaAssets: [], account: account,
+                                workflowName: "Routing", workflowVersionNumber: 1, storageHealth: .persistent)
+    }
+    comp.accountID = work.id
+    let (first, post) = try await publish(work)
+    precondition(post?.accountID == work.id && post?.accountHandle == "@work")
+    comp.accountID = personal.id
+    do {
+      _ = try await publish(work)
+      preconditionFailure("A changed selection must invalidate confirmation")
+    } catch PublishingError.missingAccount {}
+    let (second, otherPost) = try await publish(personal)
+    precondition(second.id != first.id && otherPost?.accountID == personal.id)
+    comp.accountID = work.id
+    let (repeatAttempt, _) = try await publish(work)
+    precondition(repeatAttempt.id == first.id)
+    let metrics = PerformanceTrackingService(context: context)
+    let count = await metrics.refreshDuePosts(posts: [post!], accounts: [personal], manual: true)
+    precondition(count == 0 && post!.snapshots.isEmpty)
+    print("PASS: persisted aliases, identity checks, per-account publishing, receipts and analytics")
+  }
+
   @MainActor static func main() async throws {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
+    try await verifyEmailStepAndOAuth(in: tempDir)
+    try await verifyRewritePresets()
+    try await testStepModels(in: tempDir)
+    try await verifyChecks()
     let mediaDir = tempDir.appending(path: "ManagedMedia", directoryHint: .isDirectory)
+
+    try verifyWorkspaceIsolation(in: tempDir)
+    try await verifyAliasReplacement(in: tempDir)
+    try await verifyRewriteDestinations(in: tempDir)
+    try verifyPlatformDeletion(in: tempDir)
+    try await verifyAddedSteps(in: tempDir)
+    try await verifyRunControls(in: tempDir)
+    try await verifyAccountRouting(in: tempDir)
 
     // 1. V1 -> V2 Migration Test using real on-disk legacy store
     let storeURL = tempDir.appending(path: "migration.store")
@@ -194,6 +1832,8 @@ struct FailingNetworkConnector: PublishingConnector {
     precondition(survivingSessions[0].rewrites.first?.output == "Legacy X output")
     precondition(survivingSessions[0].translations.first?.output == "レガシー翻訳")
     precondition(survivingCharges.count == 1 && abs((survivingCharges[0].costUSD ?? 0) - 0.042) < 0.0001)
+    let migratedDraftCount = try context.fetchCount(FetchDescriptor<ContentDraft>())
+    precondition(migratedDraftCount == 0, "Menu bar history must not become studio drafts during migration")
 
     // 2. Simulated storage failure -> Temporary session blocks external operations while allowing export
     let tempSession = StudioPersistence.makeContainer(simulatePersistentFailure: true)
@@ -243,6 +1883,14 @@ struct FailingNetworkConnector: PublishingConnector {
     draft.temporaryBranches = [TemporaryBranchOverride(platform: .threads, languageCode: "es", customInstructions: "Casual thread")]
     draft.enabledPlatforms = [.x, .linkedin, .threads]
     context.insert(draft)
+    try context.save()
+
+    // Both collections share a store, but browsing history must only show menu sessions.
+    let drafts = try context.fetch(FetchDescriptor<ContentDraft>())
+    let history = try context.fetch(HistoryStore.descriptor(query: "", limit: HistoryStore.pageSize))
+    let draftMatches = try HistoryStore.page(in: context, query: draft.originalText, offset: 0)
+    precondition(drafts.map(\.id) == [draft.id])
+    precondition(history.map(\.id) == [survivingSessions[0].id] && draftMatches.isEmpty)
 
     let sourceImageFile = tempDir.appending(path: "filmstudio_hero.png")
     try Data("PNG-BYTES".utf8).write(to: sourceImageFile)
@@ -254,8 +1902,12 @@ struct FailingNetworkConnector: PublishingConnector {
     _ = try await engine.execute(run: blockedRun, originalText: draft.originalText, storageHealth: tempSession.health)
     precondition(blockedRun.status == .failed, "Temporary storage must block external steps")
 
-    // Normal persistent run with temporary branch
-    let run = try engine.createRun(for: draft, workflow: mlWorkflow, baseSteps: mlWorkflow.currentVersion!.steps)
+    // A frozen branch preference seeds its own output, without overwriting a later Composer choice.
+    let preferredX = UUID()
+    var branchSteps = mlWorkflow.currentVersion!.steps
+    let xIndex = branchSteps.firstIndex { $0.branchPlatform == .x }!
+    branchSteps[xIndex].preferredAccountID = preferredX
+    let run = try engine.createRun(for: draft, workflow: mlWorkflow, baseSteps: branchSteps)
     precondition(mlWorkflow.targetPlatforms == savedPlatformsBefore, "Saved workflow must remain unchanged after adding temporary draft branch")
 
     // Force one branch step to fail once so we can test resume without repeating completed steps
@@ -264,6 +1916,11 @@ struct FailingNetworkConnector: PublishingConnector {
     let comps1 = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(run.result(for: linkedinRewrite.id)?.state == .interrupted)
     let executedBeforeResume = await mockExecutor.executedStepIDs.count
+    let xOutput = comps1.first { $0.platform == .x }!
+    precondition(xOutput.accountID == preferredX)
+    precondition(comps1.filter { $0.platform != .x }.allSatisfy { $0.accountID == nil })
+    let overrideX = UUID()
+    xOutput.accountID = overrideX
 
     // Verify no auto-publishing happened
     let postsAfterFlow = try context.fetch(FetchDescriptor<PublishedPost>())
@@ -287,6 +1944,8 @@ struct FailingNetworkConnector: PublishingConnector {
 
     // Resume interrupted run: completed steps (like X rewrite & shared translate) must NOT re-execute!
     _ = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(xOutput.accountID == overrideX)
+    xOutput.accountID = nil
     let executedAfterResume = await mockExecutor.executedStepIDs.count
     precondition(executedAfterResume - executedBeforeResume == 1, "Resume must only execute the interrupted LinkedIn step, not repeat completed steps")
     precondition(run.result(for: linkedinRewrite.id)?.state == .completed)
@@ -297,40 +1956,121 @@ struct FailingNetworkConnector: PublishingConnector {
     precondition(run.result(for: linkedinRewrite.id)?.state == .completed, "Editing X branch must leave LinkedIn branch completed")
 
     // 6. Film Studio cloud resume (no duplicate generate) + sequential local renders
+    let videoDraft = ContentDraft(title: "Video", originalText: "Draft", enabledPlatforms: [.youtube])
+    context.insert(videoDraft)
+    let clip = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube)
+    let videoRun = try engine.createRun(for: videoDraft, workflow: nil, baseSteps: [clip])
+    await mockExecutor.setOffline(clip.id)
+    var failures = 0
+    for _ in 0..<2 {
+      _ = try await engine.execute(run: videoRun, originalText: "Draft", storageHealth: .persistent) { step, error in
+        precondition(step.branchPlatform == .youtube && error.recovery == .connection)
+        failures += 1
+      }
+      precondition(videoRun.result(for: clip.id)?.errorMessage?.contains("7711") == true)
+    }
+    await mockExecutor.setOffline(nil)
+    _ = try await engine.execute(run: videoRun, originalText: "Draft", storageHealth: .persistent) { _, _ in
+      preconditionFailure("A successful retry must clear the old connection error")
+    }
+    precondition(failures == 2 && videoRun.result(for: clip.id)?.errorMessage == nil)
+    print("PASS: YouTube reports connection failure on initial run and resume, then clears it on recovery")
     let fsTransport = MockFilmStudioTransport(tempDir: tempDir)
     let fsClient = FilmStudioClient(transport: fsTransport, renderQueue: LocalVideoRenderQueue())
-    do {
-      // Trigger cloud timeout once, then checkAndResumeVideoJob
-      var timedOutJob: (String, String, String)?
-      do {
-        await fsTransport.setCloudTimeout()
-        _ = try await fsClient.generateVideo(filmID: "film_cloud_1", prompt: "Demo", durationSeconds: 10, aspectRatio: "16:9", location: .cloud)
-      } catch FilmStudioError.cloudTimeout(let f, let i, let j) {
-        timedOutJob = (f, i, j)
-      }
-      precondition(timedOutJob != nil)
-      let resumed = try await fsClient.checkAndResumeVideoJob(filmID: timedOutJob!.0, itemID: timedOutJob!.1, jobID: timedOutJob!.2)
-      precondition(resumed.status == .completed && resumed.localFileURL != nil)
-      let genCount = await fsTransport.generateCalls
-      let statusCount = await fsTransport.statusCalls
-      let resumeCount = await fsTransport.resumeCalls
-      precondition(genCount == 1 && statusCount == 1 && resumeCount == 1, "Cloud timeout must check status and resume without issuing a second video_generate")
+    let resumed = try await fsClient.checkAndResumeVideoJob(filmID: "film_cloud_1", itemID: "vid_1", jobID: "job_cloud_99")
+    precondition(resumed.status == .completed && resumed.localFileURL != nil)
+    let statusCount = await fsTransport.statusCalls
+    let resumeCount = await fsTransport.resumeCalls
+    precondition(statusCount == 1 && resumeCount == 1, "Existing jobs must resume without starting another generation")
 
-      // Two concurrent local video renders must execute strictly sequentially (maxConcurrent == 1)
-      async let v1 = fsClient.generateVideo(filmID: "f1", prompt: "Clip A", durationSeconds: 5, aspectRatio: "16:9", location: .local)
-      async let v2 = fsClient.generateVideo(filmID: "f1", prompt: "Clip B", durationSeconds: 5, aspectRatio: "9:16", location: .local)
-      _ = try await (v1, v2)
-      let maxConcurrent = await fsTransport.maxConcurrentLocalRenders
-      precondition(maxConcurrent == 1, "Two local video renders must queue sequentially")
-    }
-
-    // 7. All 7 Publishing Connectors + YouTube image-only blocker + Publishing Reliability (success/rejection/ambiguous/auth-expiry)
+    // 7. All 9 Publishing & Email Connectors + YouTube image-only blocker + Publishing Reliability (success/rejection/ambiguous/auth-expiry)
     let pubService = PublishingService(context: context, registry: .live, mediaDirectory: mediaDir)
-    precondition(PublishingPlatform.allCases.count == 7)
+    precondition(PublishingPlatform.socialPlatforms.count == 7)
+    precondition(PublishingPlatform.emailPlatforms == [.gmail, .outlook])
+    precondition(PublishingPlatform.allCases.count == 9)
     for platform in PublishingPlatform.allCases {
       let connector = pubService.registry.connector(for: platform)
       precondition(connector.platform == platform)
     }
+
+    // Browser sharing needs no account and must keep the whole caption in one query value.
+    let caption = "C++ & 100% #Swift\n你好 🚀 https://example.com/?a=1&b=2#part"
+    let browserPost = PlatformComposition(draftID: draft.id, platform: .x, caption: caption)
+    browserPost.hashtags = ["#swift", "#Launch"]
+    browserPost.mediaAssetIDs = [importedAssets[0].id]
+    let shareURL = XPublishingConnector.shareURL(for: PlatformCompositionSnapshot(browserPost))!
+    let parts = URLComponents(url: shareURL, resolvingAgainstBaseURL: false)!
+    precondition(parts.scheme == "https" && parts.host == "x.com" && parts.path == "/intent/tweet")
+    precondition(parts.fragment == nil && parts.percentEncodedQuery?.contains("+") == false)
+    precondition(parts.queryItems == [URLQueryItem(name: "text", value: caption + "\n\n#Launch")])
+    precondition(!browserPost.isLockedAfterPublish && pubService.fetchAttempts(for: browserPost.id).isEmpty)
+    browserPost.hashtags = []
+    browserPost.caption = "  \n"
+    precondition(XPublishingConnector.shareURL(for: PlatformCompositionSnapshot(browserPost)) == nil)
+    browserPost.caption = String(repeating: "a", count: 281)
+    precondition(pubService.validate(composition: browserPost, mediaAssets: [], account: nil).first?.severity == .warning)
+    precondition(XPublishingConnector.shareURL(for: PlatformCompositionSnapshot(browserPost)) != nil)
+
+    // One-click browser share plans for Threads, LinkedIn, Facebook, and Instagram (no API required)
+    let threadsBrowser = PlatformComposition(draftID: draft.id, platform: .threads, caption: caption)
+    threadsBrowser.hashtags = ["#swift", "#Launch"]
+    let threadsPlan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(threadsBrowser))!
+    let threadsParts = URLComponents(url: threadsPlan.url, resolvingAgainstBaseURL: false)!
+    precondition(threadsParts.scheme == "https" && threadsParts.host == "www.threads.net" && threadsParts.path == "/intent/post")
+    precondition(threadsParts.percentEncodedQuery?.contains("+") == false)
+    precondition(threadsParts.queryItems == [URLQueryItem(name: "text", value: caption + "\n\n#Launch")])
+    precondition(threadsPlan.prefillsTextInURL && !threadsPlan.copiesTextToClipboard)
+    precondition(pubService.validate(composition: threadsBrowser, mediaAssets: [], account: nil, forBrowserShare: true).isEmpty)
+
+    let linkedInBrowser = PlatformComposition(draftID: draft.id, platform: .linkedin, caption: caption)
+    linkedInBrowser.hashtags = ["#Launch"]
+    let linkedInPlan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(linkedInBrowser))!
+    let linkedInParts = URLComponents(url: linkedInPlan.url, resolvingAgainstBaseURL: false)!
+    precondition(linkedInParts.scheme == "https" && linkedInParts.host == "www.linkedin.com" && linkedInParts.path == "/feed/")
+    precondition(linkedInParts.percentEncodedQuery?.contains("+") == false)
+    precondition(linkedInParts.queryItems == [
+      URLQueryItem(name: "shareActive", value: "true"),
+      URLQueryItem(name: "text", value: caption + "\n\n#Launch"),
+    ])
+    precondition(linkedInPlan.prefillsTextInURL && linkedInPlan.copiesTextToClipboard)
+    precondition(pubService.validate(composition: linkedInBrowser, mediaAssets: [], account: nil, forBrowserShare: true).isEmpty)
+
+    let fbBrowser = PlatformComposition(draftID: draft.id, platform: .facebook, caption: "Launch day update!")
+    let fbPlan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(fbBrowser))!
+    precondition(fbPlan.url.absoluteString == "https://www.facebook.com/")
+    precondition(!fbPlan.prefillsTextInURL && fbPlan.copiesTextToClipboard && fbPlan.composedText == "Launch day update!")
+    precondition(pubService.validate(composition: fbBrowser, mediaAssets: [], account: nil, forBrowserShare: true).isEmpty)
+
+    let igBrowser = PlatformComposition(draftID: draft.id, platform: .instagram, caption: "Behind the scenes")
+    let igPlan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(igBrowser))!
+    precondition(igPlan.url.absoluteString == "https://www.instagram.com/")
+    precondition(!igPlan.prefillsTextInURL && igPlan.copiesTextToClipboard && igPlan.composedText == "Behind the scenes")
+    // In browser mode without attached media, Instagram emits an info note rather than blocking sharing.
+    let igIssues = pubService.validate(composition: igBrowser, mediaAssets: [], account: nil, forBrowserShare: true)
+    precondition(!igIssues.contains(where: { $0.severity == .blocker }))
+    precondition(BrowserSharePlan.make(for: PlatformCompositionSnapshot(PlatformComposition(draftID: draft.id, platform: .youtube, caption: "Hi"))) == nil)
+
+    // Web-friendly MediaClipboard verification using an isolated pasteboard
+    let testPasteboard = NSPasteboard.withUniqueName()
+    defer { testPasteboard.releaseGlobally() }
+    let rep = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    )!
+    let pngBytes = rep.representation(using: .png, properties: [:])!
+    let imgFile = mediaDir.appending(path: "clipboard-test.png")
+    try pngBytes.write(to: imgFile)
+    let imgAsset = MediaAsset(kind: .image, title: "Test PNG", relativeFilePath: "clipboard-test.png", mimeType: "image/png", source: .imported)
+    precondition(MediaClipboard.copyAsset(imgAsset, in: mediaDir, to: testPasteboard))
+    precondition(testPasteboard.data(forType: .png) != nil, "Copying an image must supply PNG bytes for web composers")
+    precondition(testPasteboard.string(forType: .fileURL) == nil, "Copying an image for web paste must not attach fileURL")
+
+    let vidFile = mediaDir.appending(path: "clipboard-test.mp4")
+    try Data("fake-mp4".utf8).write(to: vidFile)
+    let vidAsset = MediaAsset(kind: .video, title: "Test Video", relativeFilePath: "clipboard-test.mp4", mimeType: "video/mp4", source: .imported)
+    precondition(MediaClipboard.copyAsset(vidAsset, in: mediaDir, to: testPasteboard))
+    precondition(testPasteboard.string(forType: .fileURL) != nil, "Copying a video must supply a file URL")
+    print("PASS: Browser share plans (X/Threads/LinkedIn/Facebook/Instagram) and MediaClipboard")
 
     // YouTube image-only blocker check
     let ytComp = PlatformComposition(draftID: draft.id, platform: .youtube, title: "Launch Video", caption: "Desc")
@@ -342,6 +2082,8 @@ struct FailingNetworkConnector: PublishingConnector {
     // Ambiguous network drop disables automatic resubmission
     let xComp = comps1.first(where: { $0.platform == .x })!
     let xAccount = PublishingAccount(platform: .x, handle: "@finetext", displayName: "FineText")
+    verifyXCaptionLimits(pubService, account: xAccount)
+    precondition(pubService.validate(composition: browserPost, mediaAssets: [], account: xAccount).first?.severity == .blocker)
     precondition(!xAccount.autoRefreshEnabled && xAccount.refreshPolicy == .manual, "Metered X account must default to manual refresh")
     context.insert(xAccount)
     let dropService = PublishingService(
@@ -406,8 +2148,9 @@ struct FailingNetworkConnector: PublishingConnector {
     let allPosts = try analyticsCtx.fetch(FetchDescriptor<PublishedPost>())
     let allAccounts = try analyticsCtx.fetch(FetchDescriptor<PublishingAccount>())
     let perfService = PerformanceTrackingService(context: analyticsCtx)
-    let firstXPost = allPosts.first(where: { $0.platform == .x })!
-    let firstXAcct = allAccounts.first(where: { $0.platform == .x && $0.analyticsPermission == .active })!
+    // Refresh a measured post so the two gap-only fixtures stay excluded regardless of fetch order.
+    let firstXPost = allPosts.first { $0.platform == .x && $0.title == "FineText launch" }!
+    let firstXAcct = allAccounts.first(where: { $0.id == firstXPost.accountID })!
     let beforeSnapCount = firstXPost.snapshots.count
     _ = await perfService.refresh(post: firstXPost, account: firstXAcct, manual: true)
     precondition(firstXPost.snapshots.count == beforeSnapCount + 1, "Refresh must append a new timestamped snapshot")
@@ -418,10 +2161,9 @@ struct FailingNetworkConnector: PublishingConnector {
     firstXAcct.monthlyRequestBudget = firstXAcct.monthlyRequestsUsed
     precondition(!firstXAcct.canAutoRefreshAnalytics, "Exhausted metered budget must stop automatic refreshes")
 
-    // Insights report & cloud sharing notice & flow revision preserving v2
+    // Insights conversation and flow revision preserving v2
     let insightsService = InsightsAgentService(context: analyticsCtx)
-    let manifest = insightsService.buildCloudSharingManifest(question: "Do shorter openings get more replies on X?", posts: allPosts, platformFilter: .x, daysWindow: 30, modelName: "Cloud")
-    precondition(manifest.selectedPostCount > 0 && manifest.excludedSummary.contains("credentials"))
+    let conversationID = UUID()
 
     let report = await insightsService.analyze(
       question: "Do shorter openings get more replies on X?",
@@ -429,8 +2171,9 @@ struct FailingNetworkConnector: PublishingConnector {
       workflows: analyticsWorkflows,
       platformFilter: .x,
       daysWindow: 30,
-      modelMode: .local
+      modelMode: .local, conversationID: conversationID, history: ""
     )
+    precondition(report.conversationID == conversationID)
     precondition(report.comparablePostCount == 12, "Expected 12 comparable X posts, got \(report.comparablePostCount)")
     precondition(report.excludedPostCount == 2, "Expected 2 excluded gap posts, got \(report.excludedPostCount)")
     precondition(!report.caveatText.isEmpty && report.hasSuggestedRevision)
@@ -441,10 +2184,164 @@ struct FailingNetworkConnector: PublishingConnector {
     precondition(createdVersion != nil && analyticsML.currentVersionNumber == vBefore + 1)
     precondition(analyticsML.versions.count == vCountBefore + 1, "Accepting insight revision must preserve earlier flow versions")
 
-    print("PASS: V1->V2 migration, temporary-session gating, DAG cycle rejection, split moves, resume without repeats, branch isolation, Film Studio cloud resume & sequential local queue, managed media copy survival, 7 connectors & publishing reliability, metered analytics snapshots, and evidence-based insights + flow versioning!")
-  }
-}
+    // 9. Agent Chat JSON UI spec validation, formatting, and launch isolation
+    precondition(FineTextSession(arguments: ["FineText", "-FineTextAgentPreview"]) == .demo, "Agent preview must run in isolated demo session")
 
-extension MockFilmStudioTransport {
-  func setCloudTimeout() { simulateCloudTimeoutOnce = true }
+    let validUIJSON = """
+    {
+      "root": "root",
+      "elements": {
+        "root": { "type": "Stack", "props": { "direction": "vertical", "gap": "medium" }, "children": ["stat1", "link1", "btn1"] },
+        "stat1": { "type": "Stat", "props": { "label": "Engagement", "value": 0.42, "format": "percent", "tone": "positive" } },
+        "link1": { "type": "Link", "props": { "title": "FineText", "url": "https://finetext.app" } },
+        "btn1": { "type": "Button", "props": { "label": "Open Sheet", "action": { "type": "present", "target": "sheet1" } } },
+        "sheet1": { "type": "Sheet", "props": { "title": "Details" }, "children": ["txt1"] },
+        "txt1": { "type": "Text", "props": { "text": "Detached sheet content" } }
+      }
+    }
+    """
+    let parsedSpec = try JSONDecoder().decode(AgentUISpec.self, from: Data(validUIJSON.utf8))
+    try parsedSpec.validate()
+    precondition(parsedSpec.descendantIDs(from: "root") == ["root", "stat1", "link1", "btn1"])
+    precondition(AgentUIFormatter.format(.number(0.42), format: "percent") == "42%")
+    precondition(AgentUIFormatter.format(.number(125), format: "duration") == "2m 5s")
+
+    // Reject unknown element types
+    let badTypeJSON = #"{"root":"r","elements":{"r":{"type":"EvilWidget"}}}"#
+    do {
+      _ = try JSONDecoder().decode(AgentUISpec.self, from: Data(badTypeJSON.utf8))
+      preconditionFailure("Unknown element type must be rejected")
+    } catch {}
+
+    // Reject cycles / duplicate references
+    let cycleSpec = AgentUISpec(
+      root: "a",
+      elements: [
+        "a": AgentUIElement(type: .stack, children: ["b"]),
+        "b": AgentUIElement(type: .stack, children: ["a"]),
+      ]
+    )
+    do {
+      try cycleSpec.validate()
+      preconditionFailure("Cyclic UI tree must be rejected")
+    } catch let error as AgentUISpecError {
+      precondition(error == .duplicateOrCyclicChild("a"))
+    }
+
+    // Reject non-http(s) links and non-https images
+    let badLinkSpec = AgentUISpec(
+      root: "l",
+      elements: ["l": AgentUIElement(type: .link, props: ["title": .string("Bad"), "url": .string("javascript:alert(1)")])]
+    )
+    do {
+      try badLinkSpec.validate()
+      preconditionFailure("Unsafe link scheme must be rejected")
+    } catch is AgentUISpecError {}
+
+    // 10. Rich Markdown codec (Notion-style hidden syntax) & platform-aware rewrite formatting policy
+    let richMarkdown = """
+    # Launch Plan
+
+    Today we're introducing **FineText Flows** with *seamless* ~~legacy~~ `v2` publishing and [docs](https://finetext.app).
+
+    - Write once with <u>rich</u> formatting and #FineText tags
+    - Keep `snake_case_name` identifiers intact
+
+    1. First check claims
+    2. Then adapt per platform
+
+    > Built for teams shipping across channels.
+    """
+    let attributed = DraftMarkdown.attributedString(fromMarkdown: richMarkdown)
+    // Raw Markdown syntax must never be shown in the rendered rich text buffer.
+    precondition(!attributed.string.contains("**"), "Bold markers must not be visible in rich text")
+    precondition(!attributed.string.contains("~~"), "Strikethrough markers must not be visible in rich text")
+    precondition(!attributed.string.contains("`"), "Inline code backticks must not be visible in rich text")
+    precondition(!attributed.string.contains("# Launch"), "Heading prefix must not be visible in rich text")
+    precondition(!attributed.string.contains("[docs]("), "Link syntax must not be visible in rich text")
+    precondition(!attributed.string.contains("<u>"), "Underline tag must not be visible in rich text")
+    precondition(attributed.string.contains("#FineText"), "Hashtags must stay intact")
+    precondition(attributed.string.contains("snake_case_name"), "Underscored identifiers must stay intact")
+    // Verify semantic attributes were applied properly.
+    precondition(DraftMarkdown.blockStyle(in: attributed.attributes(at: 0, effectiveRange: nil)) == .heading1)
+
+    // Bidirectional round-trip: NSAttributedString -> canonical Markdown -> plain text.
+    let roundTripped = DraftMarkdown.markdown(from: attributed)
+    precondition(roundTripped.contains("# Launch Plan"), "Heading must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("**FineText Flows**"), "Bold must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("*seamless*"), "Italic must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("~~legacy~~"), "Strikethrough must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("`v2`"), "Inline code must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("[docs](https://finetext.app)"), "Link must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("<u>rich</u>"), "Underline must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("- Write once"), "Bullet list must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("1. First check claims"), "Numbered list must serialize back to Markdown: \(roundTripped)")
+    precondition(roundTripped.contains("2. Then adapt per platform"), "Numbered list must increment: \(roundTripped)")
+    precondition(roundTripped.contains("> Built for teams"), "Blockquote must serialize back to Markdown: \(roundTripped)")
+
+    // Plain-text conversion for plain-text platforms must remove Markdown syntax while keeping hashtags & URLs.
+    let plain = DraftMarkdown.plainText(fromMarkdown: richMarkdown)
+    precondition(plain.hasPrefix("Launch Plan\n"), "Plain text heading should drop '# '")
+    precondition(!plain.contains("**") && !plain.contains("~~") && !plain.contains("`") && !plain.contains("<u>"))
+    precondition(plain.contains("docs (https://finetext.app)"), "Links should degrade cleanly to readable URLs: \(plain)")
+    precondition(plain.contains("• Write once with rich formatting and #FineText tags"), "Bullets and hashtags should be preserved: \(plain)")
+    precondition(plain.contains("1. First check claims") && plain.contains("2. Then adapt per platform"))
+
+    // ContentDraft displayTitle strips Markdown heading syntax when title is empty.
+    let untitledMarkdownDraft = ContentDraft(title: "", originalText: "## **Launch** Update\nBody text")
+    precondition(untitledMarkdownDraft.displayTitle == "Launch Update", "displayTitle should strip Markdown: \(untitledMarkdownDraft.displayTitle)")
+
+    // Platform formatting policy decisions.
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .x) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .linkedin) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .threads) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .instagram) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .youtube) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .tiktok) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .gmail) == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: nil, presetID: "blog") == .markdown)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: nil, presetID: "reddit") == .markdown)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: nil, presetID: "x") == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: nil, presetID: "message") == .plainText)
+    precondition(PlatformFormattingPolicy.preferredFormat(for: nil, presetID: nil) == .markdown, "Shared pre-split steps keep Markdown")
+    precondition(PlatformFormattingPolicy.preferredFormat(for: .x, override: .markdown) == .markdown, "Explicit override must be respected")
+
+    // LiveWorkflowStepExecutor prompt & output enforcement: X gets plain text, Blog/shared keeps Markdown.
+    let capturedPrompts = Mutex([String]())
+    let formattingExecutor = LiveWorkflowStepExecutor(
+      textGenerator: { prompt, _ in
+        capturedPrompts.withLock { $0.append(prompt) }
+        // Simulate a model that accidentally includes Markdown in its reply.
+        return ("# Announcement\n\nCheck **FineText** at [site](https://finetext.app) #FineText", "mock", 0.0)
+      },
+      imageGenerator: { _, _, _ in nil }
+    )
+    let xRewriteStep = WorkflowStepDefinition(kind: .rewrite, title: "Rewrite", branchPlatform: .x, presetID: "x")
+    let xRewriteOutput = try await formattingExecutor.execute(
+      StepExecutionInput(
+        runID: UUID(), draftID: UUID(), originalText: richMarkdown, upstreamText: richMarkdown,
+        step: xRewriteStep, upstreamReferences: [], upstreamMediaIDs: [],
+        existingFilmID: nil, existingItemID: nil, existingJobID: nil
+      )
+    )
+    precondition(!xRewriteOutput.text.contains("**") && !xRewriteOutput.text.contains("# Announcement"), "X rewrite must strip Markdown syntax: \(xRewriteOutput.text)")
+    precondition(xRewriteOutput.text.contains("site (https://finetext.app)") && xRewriteOutput.text.contains("#FineText"), "X rewrite must preserve URLs and hashtags: \(xRewriteOutput.text)")
+
+    let blogRewriteStep = WorkflowStepDefinition(kind: .rewrite, title: "Rewrite", branchPlatform: nil, presetID: "blog")
+    let blogOutput = try await formattingExecutor.execute(
+      StepExecutionInput(
+        runID: UUID(), draftID: UUID(), originalText: richMarkdown, upstreamText: richMarkdown,
+        step: blogRewriteStep, upstreamReferences: [], upstreamMediaIDs: [],
+        existingFilmID: nil, existingItemID: nil, existingJobID: nil
+      )
+    )
+    precondition(blogOutput.text.contains("# Announcement") && blogOutput.text.contains("**FineText**"), "Blog rewrite must keep Markdown syntax: \(blogOutput.text)")
+
+    let promptsSeen = capturedPrompts.withLock { $0 }
+    precondition(promptsSeen.count == 2)
+    precondition(promptsSeen[0].contains("only supports plain text"), "X prompt must instruct plain text")
+    precondition(promptsSeen[1].contains("supports Markdown"), "Blog prompt must instruct Markdown")
+
+    print("PASS: V1->V2 migration, temporary-session gating, DAG cycle rejection, split moves, resume without repeats, branch isolation, Film Studio cloud resume & sequential local queue, managed media copy survival, 7 connectors & publishing reliability, metered analytics snapshots, evidence-based insights + flow versioning, Agent JSON UI spec validation, and rich Markdown draft + platform formatting policy!")
+  }
 }

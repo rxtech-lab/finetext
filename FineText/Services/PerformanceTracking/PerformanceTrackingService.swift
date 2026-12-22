@@ -28,10 +28,11 @@ import SwiftData
     account: PublishingAccount?,
     manual: Bool = false
   ) async -> MetricSnapshot? {
+    guard post.modelContext != nil else { return nil }
     let now = Date.now
     post.lastRefreshAttemptedAt = now
 
-    guard let account else {
+    guard let account, account.platform == post.platform, account.id == post.accountID else {
       post.analyticsState = .unavailable
       try? context.save()
       return nil
@@ -66,6 +67,10 @@ import SwiftData
     }
 
     let hoursSincePublish = max(0.1, now.timeIntervalSince(post.publishedAt) / 3600)
+    if !account.isSimulated {
+      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
+      guard post.modelContext != nil else { return nil }
+    }
     let connector = registry.connector(for: post.platform)
 
     do {
@@ -79,6 +84,7 @@ import SwiftData
         account.monthlyRequestsUsed += 1
       }
 
+      guard post.modelContext != nil else { return nil }
       post.remoteStatus = outcome.remoteStatus
       post.analyticsState = outcome.analyticsState
 
@@ -98,6 +104,7 @@ import SwiftData
       try? context.save()
       return snapshot
     } catch {
+      guard post.modelContext != nil else { return nil }
       // Preserve a gap record if an observation window was missed while attempted timestamp still advances.
       let gap = MetricSnapshot(
         postID: post.id,
@@ -115,8 +122,8 @@ import SwiftData
   func refreshDuePosts(posts: [PublishedPost], accounts: [PublishingAccount], manual: Bool = false) async -> Int {
     let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
     var refreshedCount = 0
-    for post in posts {
-      let account = post.accountID.flatMap { accountByID[$0] } ?? accounts.first { $0.platform == post.platform }
+    for post in posts where post.modelContext != nil {
+      let account = post.accountID.flatMap { accountByID[$0] }
       if !manual {
         guard let account, account.canAutoRefreshAnalytics else { continue }
         if let next = post.nextRefreshAt, next > .now { continue }
@@ -128,44 +135,49 @@ import SwiftData
     return refreshedCount
   }
 
-  /// Seeds illustrative accounts and multi-day performance history on first run so Published, Accounts, and Insights are ready to explore.
+  /// Seeds illustrative accounts and multi-day performance history for demo sessions.
   static func seedDemoDataIfNeeded(in context: ModelContext) {
     let existingAccounts = (try? context.fetch(FetchDescriptor<PublishingAccount>())) ?? []
     guard existingAccounts.isEmpty else { return }
 
     let xAccount = PublishingAccount(
       platform: .x, handle: "@finetext", displayName: "FineText", accountKind: "Brand",
-      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .interval6h
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .interval6h, isSimulated: true
+    )
+    xAccount.alias = "Brand"
+    let personalX = PublishingAccount(
+      platform: .x, handle: "@alexwrites", displayName: "Alex Chen", alias: "Personal",
+      accountKind: "Creator", isSimulated: true
     )
     xAccount.monthlyRequestBudget = 500
     xAccount.monthlyRequestsUsed = 84
 
     let threadsAccount = PublishingAccount(
       platform: .threads, handle: "@finetext", displayName: "FineText", accountKind: "Creator",
-      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto, isSimulated: true
     )
     let instagramAccount = PublishingAccount(
       platform: .instagram, handle: "@finetext Pro", displayName: "FineText Studio", accountKind: "Professional",
-      publishingPermission: .direct, analyticsPermission: .expired, refreshPolicy: .off
+      publishingPermission: .direct, analyticsPermission: .expired, refreshPolicy: .off, isSimulated: true
     )
     let facebookAccount = PublishingAccount(
       platform: .facebook, handle: "FineText Page", displayName: "FineText Page", accountKind: "Managed Page",
-      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto, isSimulated: true
     )
     let linkedinAccount = PublishingAccount(
       platform: .linkedin, handle: "Alex Chen", displayName: "Alex Chen", accountKind: "Member",
-      publishingPermission: .direct, analyticsPermission: .noAccess, refreshPolicy: .off
+      publishingPermission: .direct, analyticsPermission: .noAccess, refreshPolicy: .off, isSimulated: true
     )
     let youtubeAccount = PublishingAccount(
       platform: .youtube, handle: "FineText TV", displayName: "FineText TV", accountKind: "Channel",
-      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto
+      publishingPermission: .direct, analyticsPermission: .active, refreshPolicy: .auto, isSimulated: true
     )
     let tiktokAccount = PublishingAccount(
       platform: .tiktok, handle: "@finetext", displayName: "FineText", accountKind: "Creator",
-      publishingPermission: .exportOnly, analyticsPermission: .pending, refreshPolicy: .off
+      publishingPermission: .exportOnly, analyticsPermission: .pending, refreshPolicy: .off, isSimulated: true
     )
 
-    let allAccounts = [xAccount, threadsAccount, instagramAccount, facebookAccount, linkedinAccount, youtubeAccount, tiktokAccount]
+    let allAccounts = [xAccount, personalX, threadsAccount, instagramAccount, facebookAccount, linkedinAccount, youtubeAccount, tiktokAccount]
     allAccounts.forEach { context.insert($0) }
 
     // Seed illustrative PublishedPosts across X (short vs long openings for Insights), LinkedIn, Instagram, YouTube

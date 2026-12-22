@@ -1,10 +1,14 @@
 name: FineText
 options:
+  preGenCommand: python3 scripts/oauth-config.py
   developmentLanguage: en
   bundleIdPrefix: app.rxlab
   deploymentTarget:
     macOS: '26.0'
 packages:
+  MotionSwift:
+    url: https://github.com/rxtech-lab/MotionSwift.git
+    exactVersion: 1.5.0
   ONNXRuntime:
     # Microsoft's SwiftPM repo is unavailable. This 1.24.2 mirror changes only
     # the two archive URLs and preserves Microsoft's SHA-256 checksums.
@@ -12,7 +16,7 @@ packages:
     revision: 50aa7115831d0beff2053b52e6fb1da36e9bbccb
   RxAgentSDK:
     url: https://github.com/rxtech-lab/RxAgentSDK
-    revision: 5f2eba0a2f55d1a4181f4a82a6046f3a8445310a
+    revision: 024f6a92cb1b46de332ac8c59a76ac9f92ca1325
   RxAuthSwift:
     url: https://github.com/rxtech-lab/RxAuthSwift
     from: 1.3.2
@@ -58,9 +62,15 @@ targets:
         excludes:
           - "**/__pycache__"
           - "**/*.pyc"
+          - Resources/Welcome
+      - path: FineText/Resources/Welcome
+        type: folder
+        buildPhase: resources
       - path: AppIcon.icon
         buildPhase: resources
     dependencies:
+      - package: MotionSwift
+        product: MotionSwiftUI
       - package: ONNXRuntime
         product: onnxruntime
       - package: RxAgentSDK
@@ -85,6 +95,19 @@ targets:
         product: FirebaseAnalytics
       - package: Firebase
         product: FirebaseCore
+    postBuildScripts:
+      # The welcome project runs in JavaScriptCore with the portable compiler.
+      - name: Exclude unused MotionSwift command-line toolchains
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/MotionSwift_MotionCompiler.bundle/Contents/Resources/Resources/Toolchains/esbuild-darwin-arm64-0.28.1.tgz
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/MotionSwift_MotionCompiler.bundle/Contents/Resources/Resources/Toolchains/esbuild-darwin-x64-0.28.1.tgz
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/MotionSwift_MotionCompiler.bundle/Contents/Resources/Resources/Toolchains/typescript-typescript-darwin-arm64-7.0.2.tgz
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/MotionSwift_MotionCompiler.bundle/Contents/Resources/Resources/Toolchains/typescript-typescript-darwin-x64-7.0.2.tgz
+        script: |
+          set -eu
+          rm -f "${SCRIPT_OUTPUT_FILE_0:?}" "${SCRIPT_OUTPUT_FILE_1:?}" \
+            "${SCRIPT_OUTPUT_FILE_2:?}" "${SCRIPT_OUTPUT_FILE_3:?}"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.rxlab.finetext
@@ -101,6 +124,7 @@ targets:
         LSUIElement: false
         SUFeedURL: https://update.finetext.rxlab.app/appcast.xml
         PresetsURL: $(PRESETS_URL)
+        OAuthBrokerBaseURL: $(OAUTH_BROKER_BASE_URL)
         FlowcyBaseURL: $(FLOWCY_BASE_URL)
         FlowcyOAuthClientID: $(FLOWCY_OAUTH_CLIENT_ID)
         FlowcyPasskeysEnabled: $(FLOWCY_PASSKEYS_ENABLED)

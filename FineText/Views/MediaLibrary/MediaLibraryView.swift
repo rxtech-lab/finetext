@@ -8,6 +8,7 @@ struct MediaLibraryView: View {
   @Environment(StudioController.self) private var studio
   @State private var filterKind: MediaAssetKind? = nil
   @State private var selectedAssetID: UUID?
+  @State private var previewAsset: MediaAsset?
   @State private var showComposeVideoSheet = false
   @State private var pendingDeleteAsset: MediaAsset?
 
@@ -78,6 +79,9 @@ struct MediaLibraryView: View {
           .frame(minWidth: 260, idealWidth: 300, maxWidth: 360, maxHeight: .infinity)
       }
     }
+    .sheet(item: $previewAsset) { asset in
+      VideoPreviewSheet(title: asset.title, url: asset.localURL())
+    }
     .sheet(isPresented: $showComposeVideoSheet) {
       ComposeVideoSheet(assets: studio.mediaAssets) { renderedAsset in
         studio.context.insert(renderedAsset)
@@ -97,6 +101,7 @@ struct MediaLibraryView: View {
     ) {
       Button("Delete", role: .destructive) {
         if let asset = pendingDeleteAsset {
+          if asset.kind.isVideoCompatible { try? FileManager.default.removeItem(at: asset.captionURL()) }
           try? FileManager.default.removeItem(at: asset.localURL())
           studio.context.delete(asset)
           try? studio.context.save()
@@ -117,7 +122,14 @@ struct MediaLibraryView: View {
         RoundedRectangle(cornerRadius: 8)
           .fill(Color.secondary.opacity(0.12))
           .frame(height: 112)
-        if asset.kind == .image, let img = NSImage(contentsOf: asset.localURL()) {
+        if asset.kind.isVideoCompatible {
+          VideoThumbnail(asset: asset, style: .grid) {
+            selectedAssetID = asset.id
+            previewAsset = asset
+          }
+          .frame(height: 112)
+          .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else if asset.kind == .image, let img = NSImage(contentsOf: asset.localURL()) {
           Image(nsImage: img)
             .resizable()
             .scaledToFill()
@@ -159,6 +171,32 @@ struct MediaLibraryView: View {
     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: selected ? 1.5 : 0.75))
     .contentShape(Rectangle())
     .onTapGesture { selectedAssetID = asset.id }
+    .contextMenu {
+      Button {
+        studio.copyMediaAsset(asset)
+      } label: {
+        Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+      }
+      if asset.kind == .image {
+        Button {
+          studio.copyMediaFile(asset)
+        } label: {
+          Label("Copy File", systemImage: "doc.on.clipboard")
+        }
+      }
+      Divider()
+      Button {
+        NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+      } label: {
+        Label("Reveal in Finder", systemImage: "folder")
+      }
+      Divider()
+      Button(role: .destructive) {
+        pendingDeleteAsset = asset
+      } label: {
+        Label("Delete", systemImage: "trash")
+      }
+    }
   }
 
   private var inspectorPane: some View {
@@ -169,8 +207,65 @@ struct MediaLibraryView: View {
           .foregroundStyle(.secondary)
 
         if let asset = selectedAsset {
+          ZStack {
+            RoundedRectangle(cornerRadius: 10)
+              .fill(Color.secondary.opacity(0.12))
+              .frame(height: 150)
+            if asset.kind.isVideoCompatible {
+              VideoThumbnail(asset: asset, style: .inspector) {
+                previewAsset = asset
+              }
+              .frame(height: 150)
+              .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if asset.kind == .image, let img = NSImage(contentsOf: asset.localURL()) {
+              Image(nsImage: img)
+                .resizable()
+                .scaledToFit()
+                .frame(maxHeight: 150)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+              VStack(spacing: 6) {
+                Image(systemName: asset.kind.symbolName)
+                  .font(.largeTitle)
+                  .foregroundStyle(Color.accentColor)
+                if let dur = asset.durationSeconds {
+                  Text(String(format: "%.1fs", dur))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+              }
+            }
+          }
+          .frame(maxWidth: .infinity)
+          .contentShape(RoundedRectangle(cornerRadius: 10))
+          .contextMenu {
+            Button {
+              studio.copyMediaAsset(asset)
+            } label: {
+              Label(asset.kind.copyActionTitle, systemImage: "doc.on.doc")
+            }
+            if asset.kind == .image {
+              Button {
+                studio.copyMediaFile(asset)
+              } label: {
+                Label("Copy File", systemImage: "doc.on.clipboard")
+              }
+            }
+            Divider()
+            Button {
+              NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
+            } label: {
+              Label("Reveal in Finder", systemImage: "folder")
+            }
+          }
+
           Text(asset.title).font(.headline)
 
+          if asset.kind.isVideoCompatible && FileManager.default.fileExists(atPath: asset.captionURL().path) {
+            Button("Reveal SRT Captions", systemImage: "captions.bubble") {
+              NSWorkspace.shared.activateFileViewerSelecting([asset.captionURL()])
+            }
+          }
           LabeledContent("Kind", value: asset.kind.displayName)
           LabeledContent("Source", value: asset.source.displayName)
           LabeledContent("Managed Copy", value: asset.fileExists() ? "Available locally" : "Missing file")
@@ -182,6 +277,12 @@ struct MediaLibraryView: View {
           Divider()
 
           HStack {
+            Button {
+              studio.copyMediaAsset(asset)
+            } label: {
+              Label("Copy", systemImage: "doc.on.doc")
+            }
+            .buttonStyle(.borderedProminent)
             Button("Reveal in Finder") {
               NSWorkspace.shared.activateFileViewerSelecting([asset.localURL()])
             }
@@ -206,6 +307,176 @@ struct MediaLibraryView: View {
   }
 }
 
+struct VideoThumbnail: View {
+  enum Style { case grid, inspector, step }
+
+  let asset: MediaAsset
+  let style: Style
+  let preview: () -> Void
+
+  private final class Poster {
+    let image: CGImage
+    let duration: Double?
+
+    init(image: CGImage, duration: Double?) {
+      self.image = image
+      self.duration = duration
+    }
+  }
+
+  // Managed copies have unique URLs. Share decoded frames across the grid and inspector.
+  private static let cache: NSCache<NSURL, Poster> = {
+    let cache = NSCache<NSURL, Poster>()
+    cache.totalCostLimit = 32 * 1024 * 1024
+    return cache
+  }()
+
+  @State private var poster: Poster?
+
+  var body: some View {
+    let url = asset.localURL()
+    if asset.fileExists() {
+      let size: CGFloat = style == .inspector ? 44 : 34
+      ZStack {
+        Color.black.overlay {
+          if let poster {
+            Image(decorative: poster.image, scale: 1)
+              .resizable()
+              .aspectRatio(contentMode: style == .grid ? .fill : .fit)
+          }
+        }
+        Button(action: preview) {
+          Image(systemName: "play.fill")
+            .font(style == .inspector ? .title2 : .body)
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(.black.opacity(0.7), in: Circle())
+            .overlay(Circle().stroke(.white.opacity(0.75)))
+            .padding(8)
+            .frame(maxWidth: style == .step ? .infinity : nil,
+                   maxHeight: style == .step ? .infinity : nil, alignment: .bottomLeading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Preview \(asset.title)")
+        .help("Preview Video")
+      }
+      .overlay(alignment: .bottomTrailing) {
+        if let seconds = poster?.duration ?? asset.durationSeconds, seconds.isFinite, seconds > 0 {
+          Text(Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)))
+            .font(.caption.weight(.medium).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 4))
+            .padding(8)
+            .allowsHitTesting(false)
+        }
+      }
+      .task(id: url) {
+        poster = Self.cache.object(forKey: url as NSURL)
+        guard poster == nil else { return }
+        let video = AVURLAsset(url: url)
+        let duration = try? await video.load(.duration).seconds
+        guard !Task.isCancelled else { return }
+        let generator = AVAssetImageGenerator(asset: video)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 720, height: 720)
+        // Move past opening fades, with a first-frame fallback for very short clips.
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+        let offset = min(1, max(0, (duration ?? 0) * 0.1))
+        for time in [CMTime(seconds: offset, preferredTimescale: 600), .zero] {
+          guard !Task.isCancelled else { return }
+          guard let frame = try? await generator.image(at: time).image else { continue }
+          guard !Task.isCancelled else { return }
+          let result = Poster(image: frame, duration: duration)
+          Self.cache.setObject(result, forKey: url as NSURL, cost: frame.bytesPerRow * frame.height)
+          poster = result
+          break
+        }
+      }
+    } else {
+      Label("Missing file", systemImage: "film")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct VideoPreviewSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  let url: URL
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text(title).font(.headline).lineLimit(1)
+        Spacer()
+        Button("Done") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+      }
+      .padding()
+      VideoPlayback(url: url)
+    }
+    .frame(minWidth: 540, idealWidth: 800, maxWidth: .infinity,
+           minHeight: 360, idealHeight: 506, maxHeight: .infinity)
+  }
+}
+
+/// Insert only after a play request so browsing outputs never starts audio.
+struct VideoPlayback: View {
+  let url: URL
+  @State private var player = AVPlayer()
+  @State private var failed = false
+
+  var body: some View {
+    ZStack {
+      if failed {
+        VStack(spacing: 6) {
+          Label("Video unavailable", systemImage: "film").font(.headline)
+          Text("Check that the local file exists and uses a supported video format.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        VideoPreviewPlayer(player: player)
+      }
+    }
+    .onChange(of: url, initial: true) {
+      failed = false
+      player.replaceCurrentItem(with: AVPlayerItem(url: url))
+      player.play()
+    }
+    .onReceive(player.publisher(for: \.currentItem?.status)) { status in
+      failed = status == .failed
+    }
+    .onDisappear {
+      player.pause()
+      player.replaceCurrentItem(with: nil)
+    }
+  }
+}
+
+/// Reference AVKit directly so the macOS player class is linked even in builds that strip unused frameworks.
+private struct VideoPreviewPlayer: NSViewRepresentable {
+  let player: AVPlayer
+
+  func makeNSView(context: Context) -> AVPlayerView {
+    let view = AVPlayerView()
+    view.controlsStyle = .inline
+    view.showsFullScreenToggleButton = true
+    return view
+  }
+
+  func updateNSView(_ view: AVPlayerView, context: Context) {
+    if view.player !== player { view.player = player }
+  }
+}
+
 /// Lightweight Compose Video sheet (Section 2 Step 5 mockup): arranges video, narration, and music tracks,
 /// previews/renders via Film Studio or native AVFoundation, and returns the rendered export to Media Library.
 struct ComposeVideoSheet: View {
@@ -219,6 +490,8 @@ struct ComposeVideoSheet: View {
   @State private var narrationVolume: Double = 1.0
   @State private var musicVolume: Double = 0.2
   @State private var trimEndSeconds: Double = 10.0
+  @State private var settings = FilmRenderSettings()
+  @State private var script = ""
   @State private var isRendering = false
   @State private var renderError: String?
 
@@ -232,7 +505,7 @@ struct ComposeVideoSheet: View {
         Text("Compose Video")
           .font(.headline)
         Spacer()
-        Text("YouTube · 16:9")
+        Text("QuickTime movie")
           .font(.caption)
           .foregroundStyle(.secondary)
       }
@@ -240,73 +513,97 @@ struct ComposeVideoSheet: View {
 
       Divider()
 
-      VStack(alignment: .leading, spacing: 18) {
-        // Preview box
-        ZStack {
-          RoundedRectangle(cornerRadius: 12)
-            .fill(Color.black.opacity(0.88))
-            .frame(height: 170)
-          VStack(spacing: 8) {
-            Image(systemName: "play.rectangle.fill")
-              .font(.system(size: 36))
-              .foregroundStyle(.white.opacity(0.85))
-            Text(videos.first(where: { $0.id == selectedVideoID })?.title ?? "Select a video clip below")
-              .font(.callout)
-              .foregroundStyle(.white.opacity(0.85))
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          // Preview box
+          let selectedVideo = videos.first(where: { $0.id == selectedVideoID })
+          ZStack {
+            RoundedRectangle(cornerRadius: 12)
+              .fill(Color.black.opacity(0.88))
+              .frame(height: 126)
+            VStack(spacing: 8) {
+              Image(systemName: "play.rectangle.fill")
+                .font(.system(size: 36))
+                .foregroundStyle(.white.opacity(0.85))
+              Text(selectedVideo?.title ?? "Select a video clip below")
+                .font(.callout)
+                .foregroundStyle(.white.opacity(0.85))
+            }
+          }
+          .contentShape(RoundedRectangle(cornerRadius: 12))
+          .contextMenu {
+            if let selectedVideo {
+              Button {
+                _ = MediaClipboard.copyAsset(selectedVideo)
+              } label: {
+                Label(selectedVideo.kind.copyActionTitle, systemImage: "doc.on.doc")
+              }
+              Button {
+                NSWorkspace.shared.activateFileViewerSelecting([selectedVideo.localURL()])
+              } label: {
+                Label("Reveal in Finder", systemImage: "folder")
+              }
+            }
+          }
+
+          // Timeline tracks
+          VStack(alignment: .leading, spacing: 12) {
+            HStack {
+              Text("Video").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
+              Picker("Video Track", selection: $selectedVideoID) {
+                Text("None").tag(Optional<UUID>.none)
+                ForEach(videos) { v in Text(v.title).tag(Optional(v.id)) }
+              }
+              .labelsHidden()
+            }
+
+            HStack {
+              Text("Narration").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
+              Picker("Narration Track", selection: $selectedNarrationID) {
+                Text("None").tag(Optional<UUID>.none)
+                ForEach(narrations) { a in Text(a.title).tag(Optional(a.id)) }
+              }
+              .labelsHidden()
+              Slider(value: $narrationVolume, in: 0...1).frame(width: 110)
+              Text("\(Int(narrationVolume * 100))%").font(.caption.monospacedDigit()).frame(width: 36)
+            }
+
+            HStack {
+              Text("Music").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
+              Picker("Music Track", selection: $selectedMusicID) {
+                Text("None").tag(Optional<UUID>.none)
+                ForEach(musicTracks) { m in Text(m.title).tag(Optional(m.id)) }
+              }
+              .labelsHidden()
+              Slider(value: $musicVolume, in: 0...1).frame(width: 110)
+              Text("\(Int(musicVolume * 100))%").font(.caption.monospacedDigit()).frame(width: 36)
+            }
+
+            HStack {
+              Text("Trim").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
+              Slider(value: $trimEndSeconds, in: 3...60, step: 1)
+              Text("\(Int(trimEndSeconds))s").font(.caption.monospacedDigit()).frame(width: 36)
+            }
+          }
+          .padding(14)
+          .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+
+          GroupBox("Video export") {
+            VStack(alignment: .leading, spacing: 10) {
+              FilmRenderControls(settings: $settings)
+              if settings.exportCaptions == true {
+                TextField("Caption script", text: $script, axis: .vertical)
+                  .lineLimit(2...4)
+                  .textFieldStyle(.roundedBorder)
+                Text("Timings are estimated from the script and audio length.")
+                  .font(.caption).foregroundStyle(.secondary)
+              }
+            }
+            .padding(8)
           }
         }
-
-        // Timeline tracks
-        VStack(alignment: .leading, spacing: 12) {
-          HStack {
-            Text("Video").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
-            Picker("Video Track", selection: $selectedVideoID) {
-              Text("None").tag(Optional<UUID>.none)
-              ForEach(videos) { v in Text(v.title).tag(Optional(v.id)) }
-            }
-            .labelsHidden()
-          }
-
-          HStack {
-            Text("Narration").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
-            Picker("Narration Track", selection: $selectedNarrationID) {
-              Text("None").tag(Optional<UUID>.none)
-              ForEach(narrations) { a in Text(a.title).tag(Optional(a.id)) }
-            }
-            .labelsHidden()
-            Slider(value: $narrationVolume, in: 0...1).frame(width: 110)
-            Text("\(Int(narrationVolume * 100))%").font(.caption.monospacedDigit()).frame(width: 36)
-          }
-
-          HStack {
-            Text("Music").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
-            Picker("Music Track", selection: $selectedMusicID) {
-              Text("None").tag(Optional<UUID>.none)
-              ForEach(musicTracks) { m in Text(m.title).tag(Optional(m.id)) }
-            }
-            .labelsHidden()
-            Slider(value: $musicVolume, in: 0...1).frame(width: 110)
-            Text("\(Int(musicVolume * 100))%").font(.caption.monospacedDigit()).frame(width: 36)
-          }
-
-          HStack {
-            Text("Trim").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
-            Slider(value: $trimEndSeconds, in: 3...60, step: 1)
-            Text("\(Int(trimEndSeconds))s").font(.caption.monospacedDigit()).frame(width: 36)
-          }
-        }
-        .padding(14)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-
-        if let renderError {
-          Text(renderError)
-            .font(.caption)
-            .foregroundStyle(.red)
-        }
-
-        Spacer()
+        .padding(18)
       }
-      .padding(18)
 
       Divider()
 
@@ -324,18 +621,24 @@ struct ComposeVideoSheet: View {
         Button {
           Task { await renderExport() }
         } label: {
-          if isRendering {
-            ProgressView().controlSize(.small)
-          } else {
-            Text("Render and Attach")
-          }
+          Text("Render and Attach")
         }
         .buttonStyle(.borderedProminent)
-        .disabled(selectedVideoID == nil || isRendering)
+        .disabled(selectedVideoID == nil || isRendering || (settings.exportCaptions == true && script.trimmed.isEmpty))
       }
       .padding(16)
     }
-    .frame(minWidth: 560, minHeight: 500)
+    .frame(width: 600, height: 690)
+    .disabled(isRendering)
+    .interactiveDismissDisabled(isRendering)
+    .overlay {
+      if isRendering {
+        ProgressView("Rendering video…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+      }
+    }
+    .alert("Export failed", isPresented: Binding(get: { renderError != nil }, set: { if !$0 { renderError = nil } })) {
+      Button("OK") { renderError = nil }
+    } message: { Text(renderError ?? "") }
     .onAppear {
       selectedVideoID = videos.first?.id
       selectedNarrationID = narrations.first?.id
@@ -351,7 +654,7 @@ struct ComposeVideoSheet: View {
 
     let narration = narrations.first(where: { $0.id == selectedNarrationID })
     let music = musicTracks.first(where: { $0.id == selectedMusicID })
-    let filename = "\(UUID().uuidString.prefix(8))-Rendered-Export.mov"
+    let filename = "\(UUID().uuidString)-Rendered-Export.mov"
     let outputURL = ManagedMediaStore.defaultDirectory.appending(path: filename)
 
     do {
@@ -363,8 +666,19 @@ struct ComposeVideoSheet: View {
         narrationVolume: Float(narrationVolume),
         musicVolume: Float(musicVolume),
         trimEndSeconds: trimEndSeconds,
+        settings: settings,
         outputURL: outputURL
       )
+      let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+      if settings.exportCaptions == true {
+        var length = duration
+        if let narration {
+          length = try await AVURLAsset(url: narration.localURL()).load(.duration).seconds
+        }
+        let srt = try FilmCaptions.srt(script: script, duration: length, trim: duration)
+        try srt.write(to: outputURL.deletingPathExtension().appendingPathExtension("srt"),
+                      atomically: true, encoding: .utf8)
+      }
       let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
       let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
       let rendered = MediaAsset(
@@ -375,12 +689,14 @@ struct ComposeVideoSheet: View {
         relativeFilePath: filename,
         mimeType: "video/quicktime",
         source: .rendered,
-        durationSeconds: trimEndSeconds,
+        durationSeconds: duration,
         fileSizeBytes: size
       )
       onRendered(rendered)
       dismiss()
     } catch {
+      try? FileManager.default.removeItem(at: outputURL)
+      try? FileManager.default.removeItem(at: outputURL.deletingPathExtension().appendingPathExtension("srt"))
       renderError = error.localizedDescription
     }
   }

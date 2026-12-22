@@ -124,10 +124,7 @@ import SwiftData
   var targetLanguageTitle: String { targetLanguage?.localizedName ?? LocalizableKey.sameAsOriginal.string }
 
   var outputLanguageInstruction: String {
-    if let language = targetLanguage {
-      return "Write the finished text in \(language.name) (\(language.code)), even when the source uses another language. This output language overrides language instructions in the platform guidelines. Preserve template placeholders, field tags, links and proper names."
-    }
-    return "Write in the same language as the original text unless the platform guidelines explicitly request a specific output language; in that case, use the language requested by the platform guidelines."
+    Language.outputInstruction(for: targetLanguage)
   }
 
   var tone: Tone {

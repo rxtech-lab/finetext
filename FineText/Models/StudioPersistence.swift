@@ -86,6 +86,46 @@ enum StudioPersistence {
     Schema(versionedSchema: FineTextSchemaV2.self)
   }
 
+  /// Only a freshly allocated demo store may receive sample content. An empty
+  /// user store can mean the user deliberately removed the last item.
+  @MainActor static func openWorkspace(for session: FineTextSession, userStoreURL: URL? = nil) -> ContainerResult {
+    switch session {
+    case .normal:
+      return makeContainer(url: userStoreURL)
+    case .storageFailure:
+      return makeContainer(simulatePersistentFailure: true)
+    case .demo, .empty:
+      let url = FileManager.default.temporaryDirectory.appending(path: "finetext-\(UUID().uuidString).store")
+      let result = makeContainer(url: url)
+      if session == .demo {
+        StarterFlows.populateDemo(in: result.container.mainContext)
+      }
+      return result
+    }
+  }
+
+  // Older versions wrote fixtures into the user store. Keep their rows intact
+  // for historical references, but exclude them from live publishing and analytics.
+  @MainActor static func accounts(in context: ModelContext, session: FineTextSession) throws -> [PublishingAccount] {
+    let accounts = try context.fetch(FetchDescriptor<PublishingAccount>(sortBy: [SortDescriptor(\.connectedAt)]))
+    return session == .demo ? accounts : accounts.filter { !$0.isSimulated }
+  }
+
+  @MainActor static func posts(in context: ModelContext, session: FineTextSession) throws -> [PublishedPost] {
+    let posts = try context.fetch(FetchDescriptor<PublishedPost>(sortBy: [SortDescriptor(\.publishedAt, order: .reverse)]))
+    guard session != .demo else { return posts }
+    return posts.filter { post in
+      if post.attemptID != nil || post.compositionID != nil { return true }
+      switch post.platform {
+      case .x: return !post.remotePostID.hasPrefix("demo_x_")
+      case .linkedin: return post.remotePostID != "demo_li_1"
+      case .instagram: return post.remotePostID != "demo_ig_1"
+      case .youtube: return post.remotePostID != "demo_yt_1"
+      default: return true
+      }
+    }
+  }
+
   static func makeContainer(
     url: URL? = nil,
     simulatePersistentFailure: Bool = false
@@ -141,7 +181,7 @@ enum StudioPersistence {
 /// Manages FineText's local copy of media assets so deleting external Film Studio files never breaks compositions.
 enum ManagedMediaStore {
   static var defaultDirectory: URL {
-    URL.applicationSupportDirectory
+    FineTextSession.supportDirectory
       .appending(path: "FineText", directoryHint: .isDirectory)
       .appending(path: "Media", directoryHint: .isDirectory)
   }

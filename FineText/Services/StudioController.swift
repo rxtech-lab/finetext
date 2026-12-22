@@ -4,8 +4,8 @@ import SwiftData
 
 /// Primary navigation destinations in FineText's three-column main window.
 enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
-  case newText
   case drafts
+  case menuBarHistory
   case flows
   case mediaLibrary
   case composer
@@ -17,8 +17,8 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   var title: String {
     switch self {
-    case .newText: "New Text"
     case .drafts: "Drafts"
+    case .menuBarHistory: LocalizableKey.menuBarHistory.string
     case .flows: "Flows"
     case .mediaLibrary: "Media Library"
     case .composer: "Composer"
@@ -30,19 +30,22 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   var symbolName: String {
     switch self {
-    case .newText: "plus.square.on.square"
-    case .drafts: "doc.text"
+    case .drafts: "square.and.pencil"
+    case .menuBarHistory: "clock.arrow.circlepath"
     case .flows: "arrow.triangle.branch"
     case .mediaLibrary: "photo.on.rectangle.angled"
-    case .composer: "square.and.pencil"
-    case .published: "chart.line.uptrend.xyaxis"
-    case .insights: "sparkles.rectangle.stack"
-    case .accounts: "person.crop.circle.badge.checkmark"
+    case .composer: "paperplane"
+    case .published: "checkmark.circle"
+    case .insights: "chart.line.uptrend.xyaxis"
+    case .accounts: "person.crop.circle"
     }
   }
+}
 
-  static var primarySidebarItems: [StudioDestination] {
-    [.newText, .drafts, .flows, .mediaLibrary, .published, .insights]
+extension Workspace {
+  func rewritePresets(for platform: PublishingPlatform?, presetID: String?) -> RewritePresets {
+    RewritePresets(platform: platform, presetID: presetID, catalog: presets.catalog,
+                   bundled: presets.bundledEntries, preferredTone: { preferences.tone(for: $0) })
   }
 }
 
@@ -58,9 +61,20 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
 
-  var selectedDestination: StudioDestination = .newText
+  var selectedDestination: StudioDestination = .drafts {
+    didSet {
+      // Browsing the saved flows library doesn't change the editor's assigned flow.
+      if selectedDestination == .drafts, let draft = activeDraft {
+        selectedWorkflowID = draft.selectedWorkflowID
+      }
+    }
+  }
   var activeDraft: ContentDraft?
   var activeRun: WorkflowRun?
+  private(set) var executingRun: WorkflowRun?
+  private var flowTask: Task<Void, Never>?
+  var isExecutingFlow: Bool { executingRun != nil }
+  private(set) var isStoppingFlow = false
   var selectedWorkflowID: UUID?
   var selectedStepID: UUID?
   var selectedCompositionPlatform: PublishingPlatform = .x
@@ -68,7 +82,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   // Overlay status feedback (required by UI design guidelines for all CUD/action updates)
   var actionOverlay: ActionStatusOverlay?
-  var missingFilmStudioAlertBranch: String?
+  var filmStudioFailure: (step: String, error: FilmStudioError)?
   var showStorageRecoveryError: String?
 
   // Cached queries refreshed on mutation
@@ -82,7 +96,6 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   private(set) var publishedPosts: [PublishedPost] = []
   private(set) var insightReports: [InsightReport] = []
   private(set) var researchReferences: [ResearchReference] = []
-  private(set) var legacySessions: [RefinementSession] = []
 
   init(
     container: ModelContainer,
@@ -97,6 +110,10 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
     let liveExecutor = LiveWorkflowStepExecutor(
       filmStudio: filmStudio,
+      evidence: .live { Keychain.get(account: EvidenceClient.keyAccount) },
+      rewritePresets: { step in
+        workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
+      },
       textGenerator: { [weak workspace] prompt, modelRef in
         guard let workspace else { return ("", nil, nil) }
         return try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: modelRef)
@@ -104,6 +121,9 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
       imageGenerator: { [weak workspace] prompt, aspectRatio, modelRef in
         guard let workspace else { return nil }
         return try await Self.runImageGeneration(workspace: workspace, prompt: prompt, aspectRatio: aspectRatio, modelRef: modelRef)
+      },
+      emailSender: { input in
+        try await Self.runEmailSend(input: input, container: container)
       }
     )
 
@@ -112,64 +132,9 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     self.performanceService = PerformanceTrackingService(context: container.mainContext)
     self.insightsService = InsightsAgentService(context: container.mainContext)
 
-    StarterFlows.seedIfNeeded(in: container.mainContext)
-    PerformanceTrackingService.seedDemoDataIfNeeded(in: container.mainContext)
     reloadAll()
 
-    // Ensure there is an initial ready draft on launch
-    if let firstDraft = drafts.first {
-      activeDraft = firstDraft
-      selectedWorkflowID = firstDraft.selectedWorkflowID ?? activeWorkflows.first?.id
-      if let runID = firstDraft.latestRunID {
-        activeRun = runs.first { $0.id == runID }
-      }
-    } else {
-      let starter = activeWorkflows.first { $0.name == "Multilingual Launch" } ?? activeWorkflows.first
-      let initial = ContentDraft(
-        title: "Product announcement",
-        originalText: "Today we're introducing a new way to create and publish content across platforms with reusable FineText flows.",
-        workflowID: starter?.id,
-        enabledPlatforms: starter?.targetPlatforms ?? [.x, .linkedin, .youtube]
-      )
-      initial.selectedWorkflowVersionNumber = starter?.currentVersionNumber
-      context.insert(initial)
-      // Seed an initial realistic multi-platform Composer batch (X ready, YouTube needs video, TikTok export-only)
-      let xComp = PlatformComposition(
-        draftID: initial.id,
-        platform: .x,
-        caption: "Today we're launching FineText flows — turn one draft into localized posts across X, LinkedIn, and YouTube without repeating work.",
-        languageCode: "en",
-        translationTimingRaw: TranslationTiming.translateFirst.rawValue
-      )
-      xComp.accountID = accounts.first(where: { $0.platform == .x })?.id
-      xComp.selectedForPublish = true
-      let ytComp = PlatformComposition(
-        draftID: initial.id,
-        platform: .youtube,
-        title: "FineText Flows — Multilingual Product Launch",
-        caption: "Watch how FineText turns one product announcement into localized posts, narration, and platform-ready videos.",
-        languageCode: "ja",
-        translationTimingRaw: TranslationTiming.translateFirst.rawValue
-      )
-      ytComp.accountID = accounts.first(where: { $0.platform == .youtube })?.id
-      ytComp.selectedForPublish = false
-      let ttComp = PlatformComposition(
-        draftID: initial.id,
-        platform: .tiktok,
-        caption: "One draft, three localized channels with FineText reusable flows. #FineText #MacApps",
-        languageCode: "en",
-        translationTimingRaw: TranslationTiming.none.rawValue
-      )
-      ttComp.accountID = accounts.first(where: { $0.platform == .tiktok })?.id
-      ttComp.selectedForPublish = false
-      context.insert(xComp)
-      context.insert(ytComp)
-      context.insert(ttComp)
-      try? context.save()
-      reloadAll()
-      activeDraft = initial
-      selectedWorkflowID = starter?.id
-    }
+    selectDraft(drafts.first)
 
     if selectedPublishedPostID == nil {
       selectedPublishedPostID = publishedPosts.first(where: { $0.title == "FineText launch" })?.id ?? publishedPosts.first?.id
@@ -193,12 +158,11 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     runs = (try? context.fetch(FetchDescriptor<WorkflowRun>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
     mediaAssets = (try? context.fetch(FetchDescriptor<MediaAsset>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
     compositions = (try? context.fetch(FetchDescriptor<PlatformComposition>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
-    accounts = (try? context.fetch(FetchDescriptor<PublishingAccount>(sortBy: [SortDescriptor(\.connectedAt, order: .forward)]))) ?? []
+    accounts = (try? StudioPersistence.accounts(in: context, session: .current)) ?? []
     attempts = (try? context.fetch(FetchDescriptor<PublicationAttempt>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
-    publishedPosts = (try? context.fetch(FetchDescriptor<PublishedPost>(sortBy: [SortDescriptor(\.publishedAt, order: .reverse)]))) ?? []
+    publishedPosts = (try? StudioPersistence.posts(in: context, session: .current)) ?? []
     insightReports = (try? context.fetch(FetchDescriptor<InsightReport>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
     researchReferences = (try? context.fetch(FetchDescriptor<ResearchReference>(sortBy: [SortDescriptor(\.createdAt, order: .forward)]))) ?? []
-    legacySessions = (try? HistoryStore.page(in: context, query: "", offset: 0)) ?? []
   }
 
   // MARK: - Overlay feedback
@@ -232,6 +196,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   }
 
   func retryPersistentStorage() {
+    guard FineTextSession.current == .normal else { return }
     let check = StudioPersistence.makeContainer()
     storageHealth = check.health
     if check.health.isPersistent {
@@ -258,47 +223,64 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   // MARK: - Draft CRUD
 
-  @discardableResult
-  func createNewDraft(title: String = "", originalText: String = "", workflow: Workflow? = nil) -> ContentDraft {
-    let wf = workflow ?? selectedWorkflow ?? activeWorkflows.first
+  func selectDraft(_ draft: ContentDraft?) {
+    activeDraft = draft
+    activeRun = draft?.latestRunID.flatMap { id in runs.first { $0.id == id } }
+    selectedWorkflowID = draft?.selectedWorkflowID ?? activeWorkflows.first?.id
+  }
+
+  func createNewDraft(from session: RefinementSession? = nil) {
+    let wf = selectedWorkflow
     let draft = ContentDraft(
-      title: title,
-      originalText: originalText,
+      title: session?.title ?? "",
+      originalText: session?.originalText ?? "",
       workflowID: wf?.id,
       enabledPlatforms: wf?.targetPlatforms ?? [.x, .linkedin, .youtube]
     )
     draft.selectedWorkflowVersionNumber = wf?.currentVersionNumber
+    draft.legacySessionID = session?.id
     context.insert(draft)
-    try? context.save()
-    reloadAll()
-    activeDraft = draft
-    activeRun = nil
-    selectedWorkflowID = wf?.id
-    selectedDestination = .newText
-    return draft
+    do {
+      try context.save()
+    } catch {
+      // Cancel only this insert. Quick Edit can have unsaved changes in the same context.
+      context.delete(draft)
+      showOverlay("Couldn’t create draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return
+    }
+    drafts.insert(draft, at: 0)
+    selectDraft(draft)
+    selectedDestination = .drafts
+    showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
   }
 
-  func saveDraft(_ draft: ContentDraft) {
+  /// Keep the cached draft list in edit order without refetching the store on every keystroke.
+  func markDraftEdited(_ draft: ContentDraft) {
     draft.updatedAt = .now
-    try? context.save()
-    reloadAll()
-    showOverlay(storageHealth.isPersistent ? "Draft saved locally" : "Draft updated in temporary session", symbol: "checkmark.circle")
+    guard drafts.first?.id != draft.id, let index = drafts.firstIndex(where: { $0.id == draft.id }) else { return }
+    drafts.remove(at: index)
+    drafts.insert(draft, at: 0)
+  }
+
+  func saveDraft(_ draft: ContentDraft, successMessage: String? = nil) {
+    markDraftEdited(draft)
+    do {
+      try context.save()
+      let message = storageHealth.isPersistent ? "Draft saved locally" : "Draft updated in temporary session"
+      showOverlay(successMessage ?? message, symbol: "checkmark.circle")
+    } catch {
+      showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+    }
   }
 
   func deleteDraft(_ draft: ContentDraft) {
-    if activeDraft?.id == draft.id { activeDraft = nil }
+    if activeDraft?.id == draft.id {
+      selectDraft(drafts.first { $0.id != draft.id })
+    }
     context.delete(draft)
     try? context.save()
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
-  }
-
-  func importLegacySessionAsDraft(_ session: RefinementSession) {
-    let draft = createNewDraft(title: session.title, originalText: session.originalText)
-    draft.legacySessionID = session.id
-    try? context.save()
-    reloadAll()
-    showOverlay("Opened history session in workspace", symbol: "clock.arrow.circlepath")
   }
 
   // MARK: - Workflow CRUD & Versioning
@@ -335,7 +317,8 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   }
 
   @discardableResult
-  func saveNewVersion(of workflow: Workflow, steps: [WorkflowStepDefinition], changeNote: String) -> WorkflowVersion {
+  func saveNewVersion(of workflow: Workflow, steps: [WorkflowStepDefinition], changeNote: String) -> WorkflowVersion? {
+    let previousPlatforms = workflow.targetPlatforms
     let nextNum = workflow.currentVersionNumber + 1
     let version = WorkflowVersion(
       workflowID: workflow.id,
@@ -343,10 +326,26 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
       changeNote: changeNote.trimmed.isEmpty ? "Updated steps" : changeNote.trimmed,
       steps: steps
     )
-    workflow.versions.append(version)
-    workflow.currentVersionNumber = nextNum
-    workflow.updatedAt = .now
-    try? context.save()
+    do {
+      try context.save()
+      try context.transaction {
+        workflow.versions.append(version)
+        workflow.currentVersionNumber = nextNum
+        let removed = Set(previousPlatforms).subtracting(version.targetPlatforms)
+        if !removed.isEmpty {
+          for draft in drafts where draft.selectedWorkflowID == workflow.id && !draft.isArchived {
+            draft.removeFlowPlatforms(removed)
+          }
+        }
+        if let draft = activeDraft, draft.selectedWorkflowID == workflow.id {
+          draft.enabledPlatforms += version.targetPlatforms.filter { !previousPlatforms.contains($0) }
+        }
+        workflow.updatedAt = .now
+      }
+    } catch {
+      showOverlay("Couldn’t save flow: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return nil
+    }
     reloadAll()
     showOverlay("Saved \(workflow.name) v\(nextNum)", symbol: "checkmark.circle")
     return version
@@ -371,9 +370,16 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
 
   func deleteWorkflow(_ workflow: Workflow) {
     // Soft-delete preserves historical drafts, runs, and published posts.
-    workflow.isDeleted = true
-    workflow.updatedAt = .now
-    try? context.save()
+    do {
+      try context.save()
+      try context.transaction {
+        workflow.isDeleted = true
+        workflow.updatedAt = .now
+      }
+    } catch {
+      showOverlay("Couldn’t delete flow: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return
+    }
     reloadAll()
     if selectedWorkflowID == workflow.id {
       selectedWorkflowID = activeWorkflows.first?.id
@@ -384,96 +390,210 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   // MARK: - Running Flows
 
   func runFlowForActiveDraft() async {
+    guard !isExecutingFlow else { return }
     guard let draft = activeDraft else { return }
-    let wf = selectedWorkflow
-    let baseSteps = wf?.currentVersion?.steps ?? StarterFlows.multilingualLaunchSteps()
+    guard let wf = selectedWorkflow, let baseSteps = wf.currentVersion?.steps, !baseSteps.isEmpty else {
+      showOverlay("Choose a flow with steps before running", symbol: "arrow.triangle.branch", isError: true)
+      return
+    }
 
     guard storageHealth.isPersistent else {
       showOverlay("Paid generation is paused in a temporary session. Recover storage or export your draft.", symbol: "exclamationmark.triangle", isError: true)
       return
     }
 
-    showOverlay("Running \(wf?.name ?? "Flow")…", symbol: "play.circle", isWorking: true)
+    showOverlay("Running \(wf.name)…", symbol: "play.circle", isWorking: true)
     do {
       let run = try workflowEngine.createRun(for: draft, workflow: wf, baseSteps: baseSteps)
+      runs.insert(run, at: 0)
       activeRun = run
       selectedDestination = .flows
-      _ = try await workflowEngine.execute(run: run, originalText: draft.originalText, storageHealth: storageHealth)
-      reloadAll()
-      activeRun = runs.first { $0.id == run.id } ?? run
-
-      if run.stepResults.contains(where: { $0.errorMessage?.contains("Film Studio") == true }) {
-        let missingBranch = run.stepResults.first(where: { $0.errorMessage?.contains("Film Studio") == true })?.branchPlatform?.displayName ?? "Media"
-        missingFilmStudioAlertBranch = missingBranch
-      }
-
-      showOverlay("Flow run updated (\(run.completedStepCount) of \(run.totalActiveStepCount) complete)", symbol: "checkmark.circle")
+      await executeFlow(run, draft: draft)
     } catch {
       showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
     }
   }
 
-  func resumeRun(_ run: WorkflowRun) async {
-    guard let draft = drafts.first(where: { $0.id == run.draftID }) ?? activeDraft else { return }
-    showOverlay("Resuming \(run.workflowName)…", symbol: "play.circle", isWorking: true)
+  func resumeRun(_ run: WorkflowRun, scope: WorkflowExecutionScope = .resume) async {
+    guard !isExecutingFlow else { return }
+    guard let draft = drafts.first(where: { $0.id == run.draftID }) else { return }
+    if scope != .resume && !storageHealth.isPersistent {
+      showOverlay(WorkflowEngineError.temporaryStorageBlocksExternalOperation.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+      return
+    }
+    if scope == .incomplete {
+      guard activeRun?.id == run.id, activeDraft?.id == draft.id, let workflow = selectedWorkflow else { return }
+      do {
+        try workflowEngine.extendRun(run, draft: draft, workflow: workflow)
+      } catch {
+        showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+        return
+      }
+    }
+    let message: String = switch scope {
+    case .resume: "Resuming \(run.workflowName)…"
+    case .incomplete: "Running incomplete steps…"
+    case .failedOnly: "Retrying failed steps…"
+    case .step(let id): "Rerunning \(run.frozenSteps.first { $0.id == id }?.displayLabel ?? "step")…"
+    }
+    showOverlay(message, symbol: "play.circle", isWorking: true)
+    await executeFlow(run, draft: draft, scope: scope)
+  }
+
+  /// Bring the saved flow's edited settings into this run, then rerun from the edited step.
+  func rerunWithEdits(_ run: WorkflowRun, from stepID: UUID) async {
+    guard !isExecutingFlow, activeRun?.id == run.id, let workflow = selectedWorkflow,
+          let draft = drafts.first(where: { $0.id == run.draftID }) else { return }
     do {
-      _ = try await workflowEngine.execute(run: run, originalText: draft.originalText, storageHealth: storageHealth)
+      guard storageHealth.isPersistent else { throw WorkflowEngineError.temporaryStorageBlocksExternalOperation }
+      try workflowEngine.extendRun(run, draft: draft, workflow: workflow, allowingEdits: true)
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+      return
+    }
+    // An edited earlier step has to finish first. Resume reaches this step in order.
+    await resumeRun(run, scope: run.canRerunStep(stepID) ? .step(stepID) : .resume)
+  }
+
+  func openFilmStudioProject(_ filmID: String) async {
+    showOverlay("Opening Film Studio…", symbol: "film", isWorking: true)
+    do {
+      try await filmStudio.openProject(filmID)
+      showOverlay("Opened project in Film Studio", symbol: "checkmark.circle")
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
+  private func executeFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope = .resume) async {
+    executingRun = run
+    defer {
+      flowTask = nil
+      executingRun = nil
+      isStoppingFlow = false
+    }
+    let task = Task { await performFlow(run, draft: draft, scope: scope) }
+    flowTask = task
+    await withTaskCancellationHandler {
+      await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  private func performFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope) async {
+    let progressID = actionOverlay?.id
+    var failure: (step: String, error: FilmStudioError)?
+    do {
+      _ = try await workflowEngine.execute(
+        run: run,
+        originalText: draft.originalText,
+        draftTitle: draft.title,
+        storageHealth: storageHealth,
+        scope: scope
+      ) { step, error in
+        guard failure == nil else { return }
+        let prefix = step.branchPlatform.map { $0.displayName + " · " } ?? ""
+        failure = (prefix + step.title, error)
+      }
       reloadAll()
-      showOverlay("Resumed run (\(run.completedStepCount)/\(run.totalActiveStepCount) complete)", symbol: "checkmark.circle")
+      if run.status == .stopped {
+        showOverlay("Flow stopped. Submitted external jobs may continue.", symbol: "stop.circle")
+        return
+      }
+      // A different draft or run may have been opened while this one was executing.
+      guard activeRun?.id == run.id else {
+        if actionOverlay?.id == progressID { clearOverlay() }
+        return
+      }
+      if let failure {
+        if actionOverlay?.id == progressID { clearOverlay() }
+        filmStudioFailure = failure
+        return
+      }
+      let failed = run.stepResults.contains { $0.state == .failed }
+      showOverlay("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete",
+                  symbol: failed ? "exclamationmark.triangle" : "checkmark.circle", isError: failed)
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+    }
+  }
+
+  func checkFilmStudioConnection(for step: String) async {
+    showOverlay("Checking Film Studio…", symbol: "network", isWorking: true)
+    let progressID = actionOverlay?.id
+    do {
+      try await filmStudio.checkConnection()
+      guard actionOverlay?.id == progressID else { return }
+      showOverlay("Connected to Film Studio. Resume the flow from Drafts.", symbol: "checkmark.circle")
+    } catch let error as FilmStudioError {
+      guard actionOverlay?.id == progressID else { return }
+      clearOverlay()
+      filmStudioFailure = (step, error)
     } catch {
       showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
     }
   }
 
   func pauseActiveRun() {
+    guard isExecutingFlow, !isStoppingFlow else { return }
     workflowEngine.isPaused = true
-    activeRun?.status = .paused
-    try? context.save()
-    reloadAll()
-    showOverlay("Paused new steps. Existing external jobs continue running.", symbol: "pause.circle")
+    showOverlay("Pausing after the current step…", symbol: "pause.circle")
+  }
+
+  func stopFlow() {
+    guard let flowTask, !isStoppingFlow else { return }
+    isStoppingFlow = true
+    flowTask.cancel()
+    showOverlay("Stopping flow…", symbol: "stop.circle", isWorking: true)
   }
 
   // MARK: - Composer & Publishing
 
   func compositions(for runID: UUID?) -> [PlatformComposition] {
+    guard let draft = activeDraft else { return [] }
     let order = Dictionary(uniqueKeysWithValues: PublishingPlatform.allCases.enumerated().map { ($1, $0) })
-    let sortByPlatform: ([PlatformComposition]) -> [PlatformComposition] = { list in
-      list.sorted { (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99) }
-    }
-    if let runID {
-      let matching = compositions.filter { $0.runID == runID }
-      if !matching.isEmpty { return sortByPlatform(matching) }
-    }
-    if let draft = activeDraft {
-      return sortByPlatform(compositions.filter { $0.draftID == draft.id })
-    }
-    return sortByPlatform(compositions)
+    return compositions
+      .filter { $0.draftID == draft.id && $0.runID == runID }
+      .sorted {
+        if $0.platform == $1.platform { return $0.destinationName.localizedStandardCompare($1.destinationName) == .orderedAscending }
+        return (order[$0.platform] ?? 99) < (order[$1.platform] ?? 99)
+      }
   }
 
   func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone) async {
-    showOverlay("Rewriting \(composition.platform.displayName) caption…", symbol: "wand.and.sparkles", isWorking: true)
-    let presetPrompt = workspace.presets.entry(id: presetID)?.preset.template ?? "Rewrite for \(composition.platform.displayName) in a \(tone.rawValue) tone."
-    let prompt = """
-    Rewrite ONLY this \(composition.platform.displayName) caption using tone \(tone.rawValue).
-    Guidelines: \(presetPrompt)
-    Return only the updated caption.
-
-    \(composition.caption)
-    """
-    let generated = try? await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: nil)
-    composition.prepareForEdit()
-    if let text = generated?.text, !text.trimmed.isEmpty {
-      composition.caption = Prompts.clean(text)
-    } else {
-      composition.caption = "[\(tone.rawValue.capitalized)] \(composition.caption)"
+    showOverlay("Rewriting \(composition.destinationName) caption…", symbol: "wand.and.sparkles", isWorking: true)
+    let presets = workspace.rewritePresets(for: composition.platform, presetID: presetID)
+    let resolvedFormat = PlatformFormattingPolicy.preferredFormat(
+      for: composition.platform,
+      presetID: presets.selected?.id,
+      presetTemplate: presets.selected?.preset.template
+    )
+    let source = composition.caption
+    let prompt = presets.prompt(for: source, platform: composition.platform,
+                                tone: tone, format: resolvedFormat)
+    let caption: String
+    do {
+      let generated = try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: nil)
+      caption = PlatformFormattingPolicy.normalizeOutput(Prompts.clean(generated.text), for: resolvedFormat)
+      guard !caption.trimmed.isEmpty else { throw APIError.empty }
+    } catch {
+      showOverlay("Rewrite failed. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
+      return
     }
-    composition.lastPresetID = presetID
+    guard composition.caption == source else {
+      showOverlay("Caption changed during rewrite. Your edits were kept.", symbol: "info.circle")
+      return
+    }
+    composition.prepareForEdit()
+    composition.caption = caption
+    composition.lastPresetID = presets.selected?.id
     try? context.save()
     reloadAll()
-    showOverlay("Updated \(composition.platform.displayName) caption (media unchanged)", symbol: "checkmark.circle")
+    showOverlay("Updated \(composition.destinationName) caption (media unchanged)", symbol: "checkmark.circle")
   }
 
-  func publishSelected(compositions selected: [PlatformComposition]) async {
+  func publishSelected(_ selected: [(composition: PlatformComposition, accountID: UUID)]) async {
     guard storageHealth.isPersistent else {
       showOverlay(PublishingError.temporaryStorageBlocksPublishing.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
       return
@@ -484,10 +604,10 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     let wfName = activeRun?.workflowName ?? selectedWorkflow?.name ?? "Custom Flow"
     let wfVersion = activeRun?.workflowVersionNumber ?? selectedWorkflow?.currentVersionNumber ?? 1
 
-    for comp in selected {
-      let account = accounts.first(where: { $0.id == comp.accountID }) ?? accounts.first(where: { $0.platform == comp.platform })
-      guard let account else {
-        failures.append("\(comp.platform.displayName): no connected account")
+    for (comp, accountID) in selected {
+      guard comp.accountID == accountID,
+            let account = accounts.publishingAccount(for: comp.platform, id: accountID) else {
+        failures.append("\(comp.destinationName): no connected account")
         continue
       }
       let attached = mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
@@ -503,10 +623,10 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
         if post != nil || attempt.state == .published {
           successCount += 1
         } else if let msg = attempt.errorMessage {
-          failures.append("\(comp.platform.displayName): \(msg)")
+          failures.append("\(comp.destinationName): \(msg)")
         }
       } catch {
-        failures.append("\(comp.platform.displayName): \(error.localizedDescription)")
+        failures.append("\(comp.destinationName): \(error.localizedDescription)")
       }
     }
 
@@ -558,7 +678,48 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
   }
 
+  func copyMediaAsset(_ asset: MediaAsset) {
+    if MediaClipboard.copyAsset(asset) {
+      let label = asset.kind == .image ? "Image copied — paste directly into web composers" : "\(asset.kind.displayName) copied"
+      showOverlay(label, symbol: "doc.on.doc")
+    } else {
+      showOverlay("Couldn’t copy media: local file unavailable", symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
+  func copyMediaFile(_ asset: MediaAsset) {
+    if MediaClipboard.copyFileURL(asset.localURL()) {
+      showOverlay("File copied to clipboard", symbol: "doc.on.clipboard")
+    } else {
+      showOverlay("Couldn’t copy file: local file unavailable", symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
+  func copyImageData(_ data: Data) {
+    if MediaClipboard.copyImageData(data) {
+      showOverlay("Image copied — paste directly into web composers", symbol: "doc.on.doc")
+    } else {
+      showOverlay("Couldn’t copy image", symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
   // MARK: - Analytics & Insights
+
+  func deletePublishedPost(_ post: PublishedPost) -> Bool {
+    do {
+      // Preserve unrelated edits before starting the deletion transaction.
+      try context.save()
+      try context.transaction {
+        context.delete(post)
+      }
+      reloadAll()
+      showOverlay("Published record deleted", symbol: "trash")
+      return true
+    } catch {
+      showOverlay("Couldn’t delete record: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return false
+    }
+  }
 
   func refreshAllPublishedAnalytics(manual: Bool = true) async {
     showOverlay("Refreshing analytics snapshots…", symbol: "arrow.clockwise", isWorking: true)
@@ -571,12 +732,17 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     question: String,
     platformFilter: PublishingPlatform?,
     daysWindow: Int,
-    modelMode: InsightModelMode
+    modelMode: InsightModelMode,
+    conversationID: UUID,
+    modelName: String,
+    generator: (@Sendable (String) async throws -> String)? = nil
   ) async -> InsightReport {
     showOverlay("Analyzing comparable posts…", symbol: "sparkles", isWorking: true)
     let ws = workspace
     let cloudGenerator: (@Sendable (String) async throws -> String)?
-    if modelMode == .cloud {
+    if let generator {
+      cloudGenerator = generator
+    } else if modelMode == .cloud {
       cloudGenerator = { @Sendable prompt in
         try await Self.runTextGeneration(workspace: ws, prompt: prompt, modelRef: nil).text
       }
@@ -590,9 +756,14 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
       platformFilter: platformFilter,
       daysWindow: daysWindow,
       modelMode: modelMode,
-      modelName: modelMode == .local ? "Local on Mac" : "Cloud Model",
+      modelName: modelName,
+      conversationID: conversationID,
+      history: insightReports.filter { ($0.conversationID ?? $0.id) == conversationID }
+        .prefix(4).reversed().map { "\($0.question) — \($0.dashboard?.answer ?? $0.findingHeadline)" }
+        .joined(separator: "\n"),
       cloudSummaryGenerator: cloudGenerator
     )
+    guard !Task.isCancelled else { clearOverlay(); return report }
     reloadAll()
     showOverlay("Insight report ready (\(report.comparablePostCount) comparable posts)", symbol: "sparkles")
     return report
@@ -608,22 +779,94 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     let providers = workspace.providers
     let preferred = modelRef ?? workspace.preferences.lastModel(.rewrite)
     guard let resolved = preferred, providers.isAvailable(resolved) else {
+      if let modelRef { throw WorkflowEngineError.modelUnavailable(modelRef.modelID) }
       return ("", nil, nil)
     }
     let messages = [ChatMessage(role: "user", content: prompt)]
-    if resolved.isLocal {
-      let text = try await LocalLLM.shared.streamChat(model: resolved.modelID, messages: messages, onLoading: {}, onDelta: { _ in })
-      return (text, resolved.modelID, 0)
+    // Show the exchange live in the step inspector.
+    let activity = AgentActivity.shared
+    let reply = activity.request(prompt, model: resolved.modelID)
+    let onDelta: @MainActor @Sendable (String) -> Void = { activity.stream($0, into: reply) }
+    do {
+      let text: String
+      var cost: Double?
+      if providers.isAgent(resolved) {
+        text = try await AgentTextSession.chat(
+          client: providers.agentClient(for: resolved), messages: messages,
+          model: CLIModels.explicitModel(resolved.modelID), status: "Generating…",
+          onStatus: { _ in }, onDelta: onDelta
+        )
+      } else if resolved.isLocal {
+        text = try await LocalLLM.shared.streamChat(model: resolved.modelID, messages: messages, onLoading: {}, onDelta: onDelta)
+        cost = 0
+      } else if providers.isFlowcy(resolved) {
+        text = try await providers.flowcy.streamChat(modelID: resolved.modelID, messages: messages, onDelta: onDelta)
+      } else {
+        let client = try providers.client(for: resolved)
+        text = try await client.streamChat(model: resolved.modelID, messages: messages, onUsage: { _ in }, onDelta: onDelta)
+      }
+      activity.finish(reply, text: text)
+      return (text, resolved.modelID, cost)
+    } catch {
+      activity.finish(reply, text: nil, error: error)
+      throw error
     }
-    if providers.isFlowcy(resolved) {
-      let text = try await providers.flowcy.streamChat(modelID: resolved.modelID, messages: messages, onDelta: { _ in })
-      return (text, resolved.modelID, nil)
+  }
+
+  @MainActor
+  private static func runEmailSend(
+    input: StepExecutionInput,
+    container: ModelContainer
+  ) async throws -> StepExecutionOutput {
+    let context = container.mainContext
+    let message = try EmailDeliveryService.buildMessage(
+      for: input.step,
+      draftTitle: input.draftTitle,
+      body: input.upstreamText
+    )
+    let allAccounts = (try? StudioPersistence.accounts(in: context, session: .current)) ?? []
+    let account = try EmailDeliveryService.resolveAccount(id: input.step.emailAccountID, in: allAccounts)
+    guard account.publishingPermission.canDirectPublish else {
+      throw EmailDeliveryError.authorizationExpired(
+        "\(account.platform.displayName) account '\(account.handle)' needs permission to send email. Reconnect it in Accounts."
+      )
     }
-    if let client = try? providers.client(for: resolved) {
-      let text = try await client.streamChat(model: resolved.modelID, messages: messages, onUsage: { _ in }, onDelta: { _ in })
-      return (text, resolved.modelID, nil)
+
+    if !account.isSimulated {
+      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
     }
-    return ("", nil, nil)
+    let snapshot = PublishingAccountSnapshot(account)
+
+    do {
+      try Task.checkCancellation()
+      let receipt = try await EmailDeliveryService.send(message, account: snapshot)
+      return StepExecutionOutput(
+        state: .completed,
+        text: input.upstreamText,
+        externalItemID: receipt.accountID.uuidString,
+        externalJobID: receipt.remoteMessageID,
+        modelID: "\(receipt.platform.displayName) · \(receipt.fromAddress)"
+      )
+    } catch let error as EmailDeliveryError {
+      switch error {
+      case .authorizationExpired(let detail):
+        account.publishingPermission = .expired
+        try? context.save()
+        return StepExecutionOutput(
+          state: .failed,
+          text: input.upstreamText,
+          errorMessage: detail
+        )
+      case .networkAmbiguous(let detail):
+        return StepExecutionOutput(
+          state: .needsVerification,
+          text: input.upstreamText,
+          errorMessage: detail
+        )
+      default:
+        throw error
+      }
+    }
   }
 
   private static func runImageGeneration(
@@ -634,10 +877,18 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   ) async throws -> Data? {
     let providers = workspace.providers
     let preferred = modelRef ?? workspace.preferences.lastModel(.image)
-    guard let resolved = preferred, providers.isAvailable(resolved), let client = try? providers.client(for: resolved) else {
+    guard let resolved = preferred, providers.isAvailable(resolved) else {
+      if let modelRef { throw WorkflowEngineError.modelUnavailable(modelRef.modelID) }
       return nil
     }
     let size: ImageSize = aspectRatio == "9:16" || aspectRatio == "4:5" ? .portrait : (aspectRatio == "1:1" ? .square : .landscape)
+    if providers.isCodex(resolved) {
+      guard let install = providers.codex else { throw CodexError.notInstalled }
+      return try await CodexSession.generateImage(
+        install: install, prompt: prompt + "\n\n" + Prompts.aspect(size), size: size.value(for: resolved.modelID)
+      ) { _ in }
+    }
+    let client = try providers.client(for: resolved)
     return try await client.generateImage(model: resolved.modelID, prompt: prompt, size: size.value(for: resolved.modelID))
   }
 }

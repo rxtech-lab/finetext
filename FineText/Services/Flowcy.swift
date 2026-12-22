@@ -14,7 +14,7 @@ import RxAuthSwift
   static let redirectURI = "finetext://oauth-callback"
   /// `read:*` names are what rxlab-auth clients allow; `read:email` lets Flowcy resolve the account email.
   static let scopes = ["openid", "read:profile", "read:email"]
-  private static let keychainService = "app.rxlab.finetext.rxauth"
+  private static let keychainService = FineTextSession.keychainService("app.rxlab.finetext.rxauth")
   private static let modelCacheKey = "flowcyModels"
 
   /// First-party rxlab-auth client registered for FineText, injected from the xcconfig.
@@ -76,6 +76,7 @@ import RxAuthSwift
   var isConfigured: Bool { Self.clientID != nil }
   var isSignedIn: Bool { manager.authState == .authenticated }
   var user: User? { manager.currentUser }
+  var isLimitReached: Bool { usage.contains { ($0.fraction ?? 0) >= 1 } }
 
   init() {
     storage = KeychainTokenStorage(serviceName: Self.keychainService)
@@ -83,14 +84,12 @@ import RxAuthSwift
       configuration: Self.configuration(passkeys: Self.passkeysEnabled),
       tokenStorage: storage
     )
-    if let data = UserDefaults.standard.data(forKey: Self.modelCacheKey),
+    if let data = DefaultsKey.store.data(forKey: Self.modelCacheKey),
        let cached = try? JSONDecoder().decode([Model].self, from: data) {
       models = cached
     }
     guard isConfigured else { return }
-    #if DEBUG
-    if ProcessInfo.processInfo.arguments.contains("-FineTextCaptureDir") { return }
-    #endif
+    guard FineTextSession.current == .normal else { return }
     Task {
       await manager.checkExistingAuth()
       if isSignedIn {
@@ -114,7 +113,7 @@ import RxAuthSwift
     usage = []
     usageError = nil
     usageUpdated = nil
-    UserDefaults.standard.removeObject(forKey: Self.modelCacheKey)
+    DefaultsKey.store.removeObject(forKey: Self.modelCacheKey)
   }
 
   func alias(for modelID: String) -> String? { models.first { $0.modelId == modelID }?.alias }
@@ -129,7 +128,7 @@ import RxAuthSwift
       struct Catalog: Decodable { let models: [Model] }
       models = try JSONDecoder().decode(Catalog.self, from: data).models
       modelError = nil
-      UserDefaults.standard.set(try? JSONEncoder().encode(models), forKey: Self.modelCacheKey)
+      DefaultsKey.store.set(try? JSONEncoder().encode(models), forKey: Self.modelCacheKey)
     } catch is CancellationError {
     } catch {
       modelError = error.localizedDescription
@@ -197,9 +196,16 @@ import RxAuthSwift
     throw FlowcyError.interrupted
   }
 
+  /// Sends a non-streaming OpenAI-compatible `/api/v1/chat/completions` request billed to the Flowcy plan.
+  /// Used by the dedicated Agent Chat window so Flowcy models support full multi-round tool calling.
+  func chatCompletions(body: Data) async throws -> Data {
+    let (bytes, _) = try await send("chat/completions", body: body, accept: "application/json")
+    return try await Self.collect(bytes, limit: 8_000_000)
+  }
+
   // MARK: - HTTP
 
-  private func send(_ path: String, body: Data? = nil) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+  private func send(_ path: String, body: Data? = nil, accept: String? = nil) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
     for forceRefresh in [false, true] {
       let token = try await accessToken(forceRefresh: forceRefresh)
       var request = URLRequest(url: Self.baseURL.appending(path: "api/v1").appending(path: path), timeoutInterval: 120)
@@ -207,6 +213,9 @@ import RxAuthSwift
       request.httpBody = body
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      if let accept {
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+      }
       let (bytes, response) = try await URLSession.shared.bytes(for: request)
       guard let http = response as? HTTPURLResponse else { throw FlowcyError.stream }
       if http.statusCode == 401, !forceRefresh { continue }

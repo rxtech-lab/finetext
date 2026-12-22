@@ -22,7 +22,7 @@ enum MLXHubError: LocalizedError {
 /// rewrite models so every model lives in one cache inside the app's Application Support folder.
 enum MLXHub {
   static let cache: HubCache = {
-    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let base = FineTextSession.supportDirectory
     return HubCache(cacheDirectory: base.appending(path: "FineText/Models", directoryHint: .isDirectory))
   }()
 
@@ -201,7 +201,7 @@ struct LocalModel: Codable, Identifiable, Hashable, Sendable {
   private var downloadIDs: [String: UUID] = [:]
 
   init() {
-    if let data = UserDefaults.standard.data(forKey: DefaultsKey.localModels),
+    if let data = DefaultsKey.store.data(forKey: DefaultsKey.localModels),
        let saved = try? JSONDecoder().decode([LocalModel].self, from: data) {
       models = saved
     }
@@ -209,7 +209,7 @@ struct LocalModel: Codable, Identifiable, Hashable, Sendable {
   }
 
   private func persist() {
-    UserDefaults.standard.set(try? JSONEncoder().encode(models), forKey: DefaultsKey.localModels)
+    DefaultsKey.store.set(try? JSONEncoder().encode(models), forKey: DefaultsKey.localModels)
   }
 
   /// Drops entries whose files were deleted outside the app.

@@ -308,7 +308,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     preferences.setTone(item.tone, for: item)
     let model = item.model
     var parameters = rewriteParameters(item)
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     parameters["humanization_mode"] = HumanizationMode.selected(in: defaults).rawValue
     parameters["humanization_engine"] = defaults.string(forKey: DefaultsKey.humanizationEngine) ?? ""
     parameters["detector"] = AIDetectorEngine.selected.rawValue
@@ -333,9 +333,13 @@ enum WorkTab: String, CaseIterable, Identifiable {
       item.humanizationRounds = 0
       let raw = try await self.chat(model, messages: messages, id: id, status: (item.isGrammar ? LocalizableKey.checkingGrammar : .rewriting).string) { delta in item.output += delta }
       try Task.checkCancellation()
-      item.output = Prompts.clean(raw)
+      let cleaned = Prompts.clean(raw)
+      item.output = item.isGrammar ? cleaned : Prompts.normalizeOutput(cleaned, for: item)
       // Proofreading keeps the author's words; humanizing would rewrite them and lose the corrections.
-      if !item.isGrammar { try await self.humanize(item, id: id, options: .fromDefaults()) }
+      if !item.isGrammar {
+        try await self.humanize(item, id: id, options: .fromDefaults())
+        item.output = Prompts.normalizeOutput(item.output, for: item)
+      }
     }
   }
 
@@ -379,11 +383,14 @@ enum WorkTab: String, CaseIterable, Identifiable {
       let messages = Prompts.rewrite(request.text, item: item, extra: request.options.extraGuidance, context: request.options.context)
       let raw = try await chat(request.model, messages: messages, id: id, status: LocalizableKey.rewriting.string) { delta in item.output += delta }
       try Task.checkCancellation()
-      item.output = Prompts.clean(raw)
+      item.output = Prompts.normalizeOutput(Prompts.clean(raw), for: item)
     } else {
       item.output = request.text
     }
     try await humanize(item, id: id, options: request.options)
+    if request.rewriteFirst {
+      item.output = Prompts.normalizeOutput(item.output, for: item)
+    }
     try context.save()
     return item
   }
@@ -400,7 +407,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     let usage: @MainActor @Sendable (GenerationUsage) -> Void = { [weak self] info in
       self?.updateCharge(charge, usage: info, model: model, allowsEstimate: true)
     }
-    if providers.isCodex(model) || providers.isClaudeCode(model) {
+    if providers.isAgent(model) {
       let client = try providers.agentClient(for: model)
       return try await AgentTextSession.chat(
         client: client, messages: messages, model: CLIModels.explicitModel(model.modelID), status: status,
@@ -512,7 +519,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     defer {
       if taskTokens[id] == token { refinementPreviews[id] = nil }
     }
-    let defaults = UserDefaults.standard
+    let defaults = DefaultsKey.store
     let mode = options.mode
     let rounds = options.rounds
     let engine = options.engine
@@ -793,10 +800,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
   // MARK: Images
 
   func copyImage(_ item: ImageItem) {
-    guard let data = item.imageData, let image = NSImage(data: data) else { return }
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.writeObjects([image])
-    if ImageOutput.isGIF(data) { NSPasteboard.general.setData(data, forType: NSPasteboard.PasteboardType("com.compuserve.gif")) }
+    guard let data = item.imageData, MediaClipboard.copyImageData(data) else { return }
     AppAnalytics.log(.outputCopied, ["feature": "image"])
     flash(LocalizableKey.imageCopied.string, symbol: "photo.on.rectangle")
   }
@@ -884,10 +888,13 @@ enum WorkTab: String, CaseIterable, Identifiable {
 enum Prompts {
   static func humanize(_ text: String, source: String, item: RewriteItem, round: Int,
                        extra: String? = nil, context: String? = nil) -> [ChatMessage] {
-    [
+    let format = preferredFormat(for: item)
+    let formattingRule = PlatformFormattingPolicy.promptInstruction(for: format, platformName: platformName(item))
+    return [
       ChatMessage(role: "user", content: """
       Edit the draft into natural writing for \(platformName(item)).
       Tone: \(item.tone.guidance).
+      \(formattingRule)
       \(guidelines(item))
       This is editing round \(round). Produce a revised draft, not a copy of the input.
       \(HumanizationLoop.editingFocus(round: round))
@@ -919,12 +926,27 @@ enum Prompts {
     item.customPlatformInstruction ?? item.preset?.guidelines(tone: item.tone) ?? ""
   }
 
+  static func preferredFormat(for item: RewriteItem) -> PlatformTextFormat {
+    PlatformFormattingPolicy.preferredFormat(
+      for: nil,
+      presetID: item.customPlatformID == nil ? (item.preset?.id ?? item.platformRaw) : nil,
+      presetTemplate: guidelines(item)
+    )
+  }
+
+  static func normalizeOutput(_ text: String, for item: RewriteItem) -> String {
+    PlatformFormattingPolicy.normalizeOutput(text, for: preferredFormat(for: item), fields: item.fields)
+  }
+
   static func rewrite(_ text: String, item: RewriteItem, extra: String? = nil, context: String? = nil) -> [ChatMessage] {
     let tone = item.tone
+    let format = preferredFormat(for: item)
+    let formattingRule = PlatformFormattingPolicy.promptInstruction(for: format, platformName: platformName(item))
     return [
       ChatMessage(role: "user", content: """
       Rewrite the text for \(platformName(item)).
       Tone: \(tone.rawValue.capitalized) — \(tone.guidance).
+      \(formattingRule)
       Platform guidelines:
       \(guidelines(item))
       \(item.outputLanguageInstruction)

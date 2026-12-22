@@ -27,7 +27,7 @@ struct TranslationModel: Hashable, Identifiable, Sendable {
   }
 
   static func fromDefaults() -> TranslationModel {
-    named(UserDefaults.standard.string(forKey: DefaultsKey.gemmaModel))
+    named(DefaultsKey.store.string(forKey: DefaultsKey.gemmaModel))
   }
 }
 

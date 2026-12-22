@@ -26,10 +26,15 @@ import SwiftData
     self.enabledPlatformsRaw = enabledPlatforms.map(\.rawValue).joined(separator: ",")
   }
 
+  /// Visible plain text derived from the draft's canonical Markdown source.
+  var plainText: String {
+    DraftMarkdown.plainText(fromMarkdown: originalText)
+  }
+
   var displayTitle: String {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty { return trimmed }
-    let firstLine = originalText.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
+    let firstLine = plainText.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
     return firstLine.isEmpty ? "Untitled Draft" : String(firstLine.prefix(64))
   }
 
@@ -43,6 +48,13 @@ import SwiftData
       var seen = Set<PublishingPlatform>()
       let unique = newValue.filter { seen.insert($0).inserted }
       enabledPlatformsRaw = unique.map(\.rawValue).joined(separator: ",")
+    }
+  }
+
+  func removeFlowPlatforms(_ removed: Set<PublishingPlatform>) {
+    let inherited = removed.subtracting(temporaryBranches.map(\.platform))
+    if enabledPlatforms.contains(where: inherited.contains) {
+      enabledPlatforms.removeAll(where: inherited.contains)
     }
   }
 

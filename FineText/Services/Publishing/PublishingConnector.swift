@@ -21,6 +21,114 @@ struct PublishOutcome: Sendable {
   let errorMessage: String?
 }
 
+/// Describes how a composition opens in the user's web browser without requiring an API connection.
+struct BrowserSharePlan: Sendable, Equatable {
+  let platform: PublishingPlatform
+  let url: URL
+  let composedText: String
+  /// True when the destination URL itself prefills the post composer with `composedText`.
+  let prefillsTextInURL: Bool
+  /// True when FineText should copy `composedText` to the clipboard before opening `url`.
+  let copiesTextToClipboard: Bool
+  let helperNote: String
+  let openedMessage: String
+
+  static func composedText(for composition: PlatformCompositionSnapshot, characterLimit: Int? = nil) -> String {
+    let base = composition.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+    let missingTags = composition.hashtags.filter { !base.localizedCaseInsensitiveContains($0) }
+    guard !missingTags.isEmpty else { return base }
+    let combined = base.isEmpty ? missingTags.joined(separator: " ") : "\(base)\n\n\(missingTags.joined(separator: " "))"
+    if let limit = characterLimit, combined.count > limit {
+      return base
+    }
+    return combined
+  }
+
+  static func browserURL(_ raw: String) -> URL? {
+    guard let url = URL(string: raw.trimmed, encodingInvalidCharacters: false),
+          url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+          url.user == nil, url.password == nil else { return nil }
+    return url
+  }
+
+  static func make(for composition: PlatformCompositionSnapshot, hasMedia: Bool = false) -> BrowserSharePlan? {
+    if let raw = composition.publishURL {
+      guard let url = browserURL(raw) else { return nil }
+      let text = composedText(for: composition)
+      return BrowserSharePlan(
+        platform: composition.platform, url: url, composedText: text,
+        prefillsTextInURL: false, copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Copy the caption and open \(url.absoluteString) to finish posting in your browser.",
+        openedMessage: text.isEmpty ? "Opened the publishing page" : "Caption copied. Paste it into the publishing page."
+      )
+    }
+    switch composition.platform {
+    case .x:
+      let text = XPublishingConnector.composedText(for: composition)
+      guard let url = XPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .x,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: true,
+        copiesTextToClipboard: false,
+        helperNote: "Share to X opens your caption in the browser. Right-click any media to copy and paste it into X.",
+        openedMessage: "Finish posting on X in your browser"
+      )
+    case .threads:
+      let text = ThreadsPublishingConnector.composedText(for: composition)
+      guard let url = ThreadsPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .threads,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: true,
+        copiesTextToClipboard: false,
+        helperNote: "Share to Threads opens your caption in the browser via Threads Web Intents. Right-click any media to copy and paste it into Threads.",
+        openedMessage: "Finish posting on Threads in your browser"
+      )
+    case .linkedin:
+      let text = LinkedInPublishingConnector.composedText(for: composition)
+      guard let url = LinkedInPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .linkedin,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: true,
+        copiesTextToClipboard: true,
+        helperNote: "Share to LinkedIn opens the post composer in your browser with your caption (and copies it to your clipboard as backup). Right-click any media to copy and paste it into LinkedIn.",
+        openedMessage: "Opened LinkedIn composer (caption copied as backup)"
+      )
+    case .facebook:
+      let text = FacebookPublishingConnector.composedText(for: composition)
+      guard let url = FacebookPublishingConnector.shareURL(for: composition, hasMedia: hasMedia) else { return nil }
+      return BrowserSharePlan(
+        platform: .facebook,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: false,
+        copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Facebook doesn’t support prefilling post text via URL. Share to Facebook copies your caption and opens Facebook in your browser so you can paste and post. Right-click any media to copy and paste it.",
+        openedMessage: text.isEmpty ? "Opened Facebook in your browser" : "Caption copied — paste and finish posting on Facebook"
+      )
+    case .instagram:
+      let text = InstagramPublishingConnector.composedText(for: composition)
+      guard let url = InstagramPublishingConnector.shareURL(for: composition, hasMedia: hasMedia) else { return nil }
+      return BrowserSharePlan(
+        platform: .instagram,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: false,
+        copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Instagram doesn’t support prefilling captions via URL. Share to Instagram copies your caption and opens Instagram in your browser — click Create, add your media, and paste.",
+        openedMessage: text.isEmpty ? "Opened Instagram in your browser" : "Caption copied — click Create on Instagram and paste"
+      )
+    case .youtube, .tiktok, .gmail, .outlook:
+      return nil
+    }
+  }
+}
+
 struct AnalyticsFetchOutcome: Sendable {
   let metrics: [MetricKey: Int?]
   let periodKind: MetricPeriodKind
@@ -92,8 +200,10 @@ protocol PublishingConnector: Sendable {
 struct PlatformCompositionSnapshot: Sendable {
   let id: UUID
   let platform: PublishingPlatform
+  let publishURL: String?
   let title: String
   let caption: String
+  let captionLimit: Int?
   let descriptionText: String
   let hashtags: [String]
   let visibility: PostVisibility
@@ -103,8 +213,10 @@ struct PlatformCompositionSnapshot: Sendable {
   @MainActor init(_ model: PlatformComposition) {
     self.id = model.id
     self.platform = model.platform
+    self.publishURL = model.publishURL
     self.title = model.title
     self.caption = model.caption
+    self.captionLimit = model.captionLimit
     self.descriptionText = model.descriptionText
     self.hashtags = model.hashtags
     self.visibility = model.visibility
@@ -118,13 +230,19 @@ struct MediaAssetSnapshot: Sendable {
   let kind: MediaAssetKind
   let title: String
   let relativeFilePath: String
+  let mimeType: String
   let durationSeconds: Double?
+
+  var localFileURL: URL {
+    ManagedMediaStore.defaultDirectory.appending(path: relativeFilePath)
+  }
 
   @MainActor init(_ model: MediaAsset) {
     self.id = model.id
     self.kind = model.kind
     self.title = model.title
     self.relativeFilePath = model.relativeFilePath
+    self.mimeType = model.mimeType
     self.durationSeconds = model.durationSeconds
   }
 }
@@ -135,10 +253,14 @@ struct PublishingAccountSnapshot: Sendable {
   let handle: String
   let displayName: String
   let accountKind: String
+  let remoteAccountID: String
+  let grantedScopes: [String]
   let publishingPermission: AccountPublishingPermission
   let analyticsPermission: AccountAnalyticsPermission
   let isSimulated: Bool
   let accessTokenKey: String
+  let refreshTokenKey: String
+  let tokenExpiresAt: Date?
 
   @MainActor init(_ model: PublishingAccount) {
     self.id = model.id
@@ -146,10 +268,14 @@ struct PublishingAccountSnapshot: Sendable {
     self.handle = model.handle
     self.displayName = model.displayName
     self.accountKind = model.accountKind
+    self.remoteAccountID = model.remoteAccountID
+    self.grantedScopes = model.grantedScopes
     self.publishingPermission = model.publishingPermission
     self.analyticsPermission = model.analyticsPermission
     self.isSimulated = model.isSimulated
     self.accessTokenKey = model.keychainAccessTokenKey
+    self.refreshTokenKey = model.keychainRefreshTokenKey
+    self.tokenExpiresAt = model.tokenExpiresAt
   }
 }
 
@@ -177,14 +303,24 @@ enum OAuthPKCEHelper {
 
   static func storeTokens(for account: PublishingAccount, accessToken: String, refreshToken: String? = nil) {
     Keychain.set(accessToken, account: account.keychainAccessTokenKey)
-    if let refreshToken {
+    if let refreshToken, !refreshToken.isEmpty {
       Keychain.set(refreshToken, account: account.keychainRefreshTokenKey)
     }
   }
 
-  static func clearTokens(for account: PublishingAccount) {
-    Keychain.delete(account: account.keychainAccessTokenKey)
-    Keychain.delete(account: account.keychainRefreshTokenKey)
+  static func accessToken(for key: String) -> String? {
+    let val = Keychain.get(account: key)
+    return val.isEmpty ? nil : val
+  }
+
+  static func refreshToken(for key: String) -> String? {
+    let val = Keychain.get(account: key)
+    return val.isEmpty ? nil : val
+  }
+
+  static func clearTokens(for account: PublishingAccountSnapshot) {
+    Keychain.delete(account: account.accessTokenKey)
+    Keychain.delete(account: account.refreshTokenKey)
   }
 }
 
@@ -200,6 +336,8 @@ struct PublishingConnectorRegistry: Sendable {
     .linkedin: LinkedInPublishingConnector(),
     .youtube: YouTubePublishingConnector(),
     .tiktok: TikTokPublishingConnector(),
+    .gmail: GmailPublishingConnector(),
+    .outlook: OutlookPublishingConnector(),
   ])
 
   func connector(for platform: PublishingPlatform) -> any PublishingConnector {
@@ -226,8 +364,29 @@ struct PublishingConnectorRegistry: Sendable {
   func validate(
     composition: PlatformComposition,
     mediaAssets: [MediaAsset],
-    account: PublishingAccount?
+    account: PublishingAccount?,
+    forBrowserShare: Bool = false
   ) -> [CompositionValidationIssue] {
+    if let raw = composition.publishURL {
+      guard forBrowserShare, account == nil, BrowserSharePlan.browserURL(raw) != nil else {
+        return [.init(severity: .blocker, code: "browser", message: "This destination uses a custom browser URL.", suggestedAction: "Review in Composer")]
+      }
+      var issues: [CompositionValidationIssue] = []
+      if composition.caption.trimmed.isEmpty && mediaAssets.isEmpty {
+        issues.append(.init(severity: .blocker, code: "empty", message: "Add a caption or media.", suggestedAction: "Add content"))
+      }
+      if composition.unresolvedClaimCount > 0 {
+        issues.append(.init(severity: .warning, code: "claims", message: "Review unverified claims before posting.", suggestedAction: "Review claims"))
+      }
+      return issues
+    }
+    let allowBrowserWithoutAccount = composition.platform == .x || (forBrowserShare && composition.platform.supportsBrowserShare)
+    if account == nil && !allowBrowserWithoutAccount {
+      return [.init(severity: .blocker, code: "account", message: "Choose a connected account for this post.", suggestedAction: "Choose account")]
+    }
+    if let account, account.platform != composition.platform {
+      return [.init(severity: .blocker, code: "account", message: "The account belongs to another platform.", suggestedAction: "Choose account")]
+    }
     let connector = registry.connector(for: composition.platform)
     return connector.validate(
       composition: PlatformCompositionSnapshot(composition),
@@ -250,6 +409,9 @@ struct PublishingConnectorRegistry: Sendable {
       throw PublishingError.temporaryStorageBlocksPublishing
     }
 
+    guard composition.accountID == nil || composition.accountID == account.id else {
+      throw PublishingError.missingAccount
+    }
     let issues = validate(composition: composition, mediaAssets: mediaAssets, account: account)
     let blockers = issues.filter { $0.severity == .blocker }
     guard blockers.isEmpty else {
@@ -258,7 +420,7 @@ struct PublishingConnectorRegistry: Sendable {
 
     // Check existing attempts for this composition to enforce duplicate prevention & re-auth guard.
     let existingAttempts = fetchAttempts(for: composition.id)
-    if let latest = existingAttempts.first {
+    if let latest = existingAttempts.first(where: { $0.accountID == account.id }) {
       if latest.state == .needsVerification && !confirmedManualResubmissionAfterAmbiguity {
         throw PublishingError.ambiguousAttemptRequiresVerification
       }
@@ -293,6 +455,9 @@ struct PublishingConnectorRegistry: Sendable {
     try? context.save()
 
     let connector = registry.connector(for: composition.platform)
+    if !account.isSimulated {
+      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
+    }
     let compSnap = PlatformCompositionSnapshot(composition)
     let mediaSnaps = mediaAssets.map(MediaAssetSnapshot.init)
     let accountSnap = PublishingAccountSnapshot(account)
@@ -331,6 +496,8 @@ struct PublishingConnectorRegistry: Sendable {
     workflowName: String,
     workflowVersionNumber: Int
   ) async throws -> PublishedPost? {
+    guard attempt.accountID == account.id, attempt.platform == account.platform,
+          attempt.compositionID == composition.id else { throw PublishingError.missingAccount }
     let connector = registry.connector(for: attempt.platform)
     let outcome = try await connector.checkStatus(
       attemptID: attempt.id,
@@ -360,6 +527,8 @@ struct PublishingConnectorRegistry: Sendable {
     workflowVersionNumber: Int,
     storageHealth: StorageHealth
   ) async throws -> (attempt: PublicationAttempt, post: PublishedPost?) {
+    guard attempt.accountID == account.id, attempt.platform == account.platform,
+          attempt.compositionID == composition.id else { throw PublishingError.missingAccount }
     guard attempt.state == .rejected else {
       if attempt.state == .authorizationExpired {
         throw PublishingError.retryBlockedUntilReauthorized
@@ -382,14 +551,16 @@ struct PublishingConnectorRegistry: Sendable {
     mediaAssets: [MediaAsset],
     destinationFolder: URL
   ) throws -> URL {
+    let variant = composition.rewriteStepID == nil && composition.destinationAlias == nil ? "" : "-\(composition.id.uuidString.prefix(8))"
     let exportDir = destinationFolder.appending(
-      path: "FineText-\(composition.platform.displayName)-\(Date.now.formatted(.iso8601.year().month().day()))",
+      path: "FineText-\(composition.platform.displayName)\(variant)-\(Date.now.formatted(.iso8601.year().month().day()))",
       directoryHint: .isDirectory
     )
     try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
 
     let textContent = """
     Platform: \(composition.platform.displayName)
+    Destination: \(composition.destinationName)
     Visibility: \(composition.visibility.displayName)
     \(composition.title.isEmpty ? "" : "Title: \(composition.title)\n")
     Caption:

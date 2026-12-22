@@ -1,11 +1,14 @@
 /* FineText interface strings. Keep placeholders consistent across languages. */
+"quickEdit" = "快速编辑";
+"openFineText" = "打开 FineText";
+"menuBarHistory" = "菜单栏历史记录";
 "history" = "历史记录";
 "settings" = "设置";
 "checkForUpdates" = "检查更新…";
 "quitFinetext" = "退出 FineText";
 "clearThisSession" = "清除此会话？";
 "clear" = "清除";
-"startsANewSessionTheCurrentOneStaysInHistory" = "开始新会话。当前会话会保留在历史记录中。";
+"startsANewSessionTheCurrentOneStaysInHistory" = "开始新会话。当前会话会保留在菜单栏历史记录中。";
 "rewriteAll" = "全部改写";
 "translateAll" = "全部翻译";
 "generateAll" = "全部生成";
@@ -526,3 +529,16 @@
 "keepOriginal" = "保留原文";
 "grammarRemoved" = "删除“%@”";
 "grammarInserted" = "添加“%@”";
+
+"welcomeReplay" = "重新观看 FineText 导览";
+"welcomeSkip" = "跳过";
+"welcomeNext" = "下一步";
+"welcomeStart" = "开始使用";
+"welcomeDraft" = "欢迎使用 FineText";
+"welcomeDraftDetail" = "写下初稿，让 FineText 帮你润色、核查事实，再把一个想法写成多篇帖子。";
+"welcomeFlow" = "创建可复用的流程";
+"welcomeFlowDetail" = "把改写、翻译或生成配图的步骤连起来。保存流程，下次写作时就能直接使用。";
+"welcomeReview" = "发布前逐一预览";
+"welcomeReviewDetail" = "在编辑器中为各个平台调整文案和配图。准备好后，选择已连接的账号发布。";
+"welcomeInsights" = "了解读者喜欢什么";
+"welcomeInsightsDetail" = "在数据分析中比较浏览量和互动情况。问问哪些帖子收到的回复最多，为下一篇找灵感。";

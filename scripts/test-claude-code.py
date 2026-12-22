@@ -15,8 +15,12 @@ with tempfile.TemporaryDirectory(prefix='finetext-agent-tests-') as temporary:
     package = Path(temporary)
     source = package / 'Sources' / 'AdapterTests'
     source.mkdir(parents=True)
-    dependency = (f'.package(path: {json.dumps(str(args.sdk_path.resolve()))})' if args.sdk_path else
-                  '.package(url: "https://github.com/rxtech-lab/RxAgentSDK", revision: "5f2eba0a2f55d1a4181f4a82a6046f3a8445310a")')
+    if args.sdk_path:
+        dependency = f'.package(path: {json.dumps(str(args.sdk_path.resolve()))})'
+    else:
+        spec = subprocess.check_output(['xcodegen', 'dump', '--spec', root / 'project.yml', '--type', 'json'])
+        sdk = json.loads(spec)['packages']['RxAgentSDK']
+        dependency = f'.package(url: {json.dumps(sdk["url"])}, revision: {json.dumps(sdk["revision"])})'
     identity = args.sdk_path.name if args.sdk_path else 'RxAgentSDK'
     (package / 'Package.swift').write_text('''// swift-tools-version: 6.3
 import PackageDescription

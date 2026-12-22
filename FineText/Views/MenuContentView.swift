@@ -39,13 +39,29 @@ struct MenuContentView: View {
   }
 }
 
+/// Bring the desktop workspace forward without changing either editor's selection.
+struct OpenFineTextButton: View {
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some View {
+    Button {
+      openWindow(id: AppNavigation.workspaceID)
+      NSApp.activate()
+    } label: {
+      Label(LocalizableKey.openFineText.string, systemImage: "macwindow")
+    }
+    .labelStyle(.titleAndIcon)
+    .buttonStyle(.bordered)
+    .fixedSize()
+  }
+}
+
 // MARK: - Home
 
 struct HomeView: View {
   @Environment(Workspace.self) private var workspace
   @Environment(AppUpdater.self) private var updater
   @Environment(\.openSettings) private var openSettings
-  @Environment(\.openWindow) private var openWindow
   @State private var confirmClear = false
   @State private var showCosts = false
 
@@ -53,22 +69,18 @@ struct HomeView: View {
     @Bindable var workspace = workspace
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        Label("FineText", systemImage: "wand.and.sparkles")
+        Label(LocalizableKey.quickEdit.string, systemImage: "wand.and.sparkles")
           .font(.headline)
         Spacer()
-        IconButton("macwindow", help: "Open FineText Workspace") {
-          openWindow(id: "main")
-          NSApp.activate()
+        Button {
+          workspace.route = .history
+        } label: {
+          Label(LocalizableKey.history.string, systemImage: "clock.arrow.circlepath")
         }
-        Button { showCosts = true } label: {
-          if workspace.providers.flowcy.isSignedIn {
-            FlowcyUsageLabel()
-          } else {
-            Label(workspace.sessionCost(workspace.session.id).totalLabel, systemImage: "dollarsign.circle")
-              .font(.caption).monospacedDigit()
-          }
-        }.buttonStyle(.borderless).help(LocalizableKey.usageCosts.string)
-        IconButton("clock.arrow.circlepath", help: LocalizableKey.history.string) { workspace.route = .history }
+        .labelStyle(.titleAndIcon)
+        .buttonStyle(.borderless)
+        .help(LocalizableKey.menuBarHistory.string)
+        .accessibilityLabel(LocalizableKey.menuBarHistory.string)
         IconButton("gearshape", help: LocalizableKey.settings.string) {
           NSApp.activate()
           openSettings()
@@ -84,6 +96,7 @@ struct HomeView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        OpenFineTextButton()
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 10)
@@ -110,8 +123,20 @@ struct HomeView: View {
 
       Divider()
 
-      HStack {
-        Text(footerHint).font(.caption).foregroundStyle(.secondary)
+      HStack(spacing: 10) {
+        Text(footerHint).font(.caption).foregroundStyle(.secondary).fixedSize()
+        Divider().frame(height: 12)
+        Button { showCosts = true } label: {
+          if workspace.providers.flowcy.isSignedIn {
+            FlowcyUsageLabel()
+          } else {
+            Label(workspace.sessionCost(workspace.session.id).totalLabel, systemImage: "dollarsign.circle")
+              .font(.caption).monospacedDigit()
+          }
+        }
+        .buttonStyle(.borderless)
+        .lineLimit(1)
+        .help(LocalizableKey.usageCosts.string)
         Spacer()
         Button {
           workspace.runAll()
@@ -119,6 +144,7 @@ struct HomeView: View {
           Label(runTitle, systemImage: "sparkles")
         }
         .buttonStyle(.borderedProminent)
+        .fixedSize()
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!workspace.canRunAll)
       }
@@ -455,6 +481,26 @@ struct ImageCard: View {
     .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
     .contentShape(Rectangle())
     .onTapGesture { workspace.route = .image(item.id) }
+    .contextMenu {
+      if item.imageData != nil {
+        Button {
+          workspace.copyImage(item)
+        } label: {
+          Label(LocalizableKey.copyImage.string, systemImage: "doc.on.doc")
+        }
+        Divider()
+        Button {
+          workspace.saveImageToPictures(item)
+        } label: {
+          Label(LocalizableKey.saveToPicturesFinetext.string, systemImage: "square.and.arrow.down")
+        }
+        Button {
+          workspace.saveImageAs(item)
+        } label: {
+          Label(LocalizableKey.saveAs.string, systemImage: "square.and.arrow.down.on.square")
+        }
+      }
+    }
   }
 }
 
@@ -603,14 +649,15 @@ struct ModelMenuItems: View {
   let openSettings: OpenSettingsAction
 
   func entries(kind: ModelKind, purpose: Preferences.Purpose, onPick: @escaping (ModelRef) -> Void) -> [MenuEntry] {
-    guard providers.hasSources(for: kind) else {
-      var entries = [MenuEntry.action(LocalizableKey.addAProviderInSettings.string) { open(nil) }]
-      if kind == .text { entries.append(.action(LocalizableKey.downloadModelFromHub.string) { open(.local) }) }
-      return entries
+    entries(kind: kind, purpose: purpose, selected: preferences.lastModel(purpose), onPick: onPick)
+  }
+
+  func entries(kind: ModelKind, purpose: Preferences.Purpose, selected: ModelRef?, onPick: @escaping (ModelRef) -> Void) -> [MenuEntry] {
+    if kind == .image && !providers.hasSources(for: kind) {
+      return [.action(LocalizableKey.addAProviderInSettings.string) { open(.providers) }]
     }
-    let last = preferences.lastModel(purpose)
     func pick(_ title: String, _ ref: ModelRef) -> MenuEntry {
-      .action(title, checked: ref == last) { onPick(ref) }
+      .action(title, checked: ref == selected) { onPick(ref) }
     }
     var entries: [MenuEntry] = []
     let recent = preferences.recentModels(purpose).filter { ref in
@@ -621,12 +668,11 @@ struct ModelMenuItems: View {
       entries += recent.map { pick(providers.displayName($0), $0) }
       entries.append(.separator)
     }
-    let cliProviders = (providers.codex != nil ? [ProviderStore.codexProvider] : [])
-      + (kind == .text && providers.claudeCode != nil ? [ProviderStore.claudeCodeProvider] : [])
-    for provider in cliProviders {
-      entries.append(.submenu(provider.name) {
+    func agentMenu(_ provider: Provider) -> MenuEntry {
+      .submenu(provider.name, checked: provider.id == selected?.providerID) {
         var items = providers.models(for: provider.id, kind: kind).map { model in
-          pick(providers.modelName(ModelRef(providerID: provider.id, modelID: model.id)), ModelRef(providerID: provider.id, modelID: model.id))
+          let ref = ModelRef(providerID: provider.id, modelID: model.id)
+          return pick(providers.modelName(ref), ref)
         }
         if kind == .text {
           items.append(.separator)
@@ -636,39 +682,10 @@ struct ModelMenuItems: View {
           })
         }
         return items
-      })
+      }
     }
-    if kind == .text && providers.flowcy.isSignedIn {
-      let flowcy = ProviderStore.flowcyProvider
-      entries.append(.submenu(flowcy.name) {
-        let models = providers.models(for: flowcy.id, kind: .text)
-        var items: [MenuEntry] = models.map { model in
-          let ref = ModelRef(providerID: flowcy.id, modelID: model.id)
-          return pick(providers.modelName(ref), ref)
-        }
-        if models.isEmpty {
-          items.append(.note(providers.flowcy.loadingModels ? LocalizableKey.loadingModels.string
-            : (providers.flowcy.modelError ?? LocalizableKey.flowcyNoModels.string)))
-        }
-        items.append(.separator)
-        items.append(.action(LocalizableKey.refreshModels.string, enabled: !providers.flowcy.loadingModels) {
-          Haptics.tap()
-          Task { await providers.flowcy.loadModels() }
-        })
-        return items
-      })
-    }
-    if kind == .text {
-      entries.append(.submenu(Provider.localName) {
-        let local = providers.models(for: Provider.localID, kind: .text)
-        var items = local.map { pick($0.id, ModelRef(providerID: Provider.localID, modelID: $0.id)) }
-        if !local.isEmpty { items.append(.separator) }
-        items.append(.action(LocalizableKey.downloadFromHub.string) { open(.local) })
-        return items
-      })
-    }
-    for provider in providers.providers {
-      entries.append(.submenu(provider.name) {
+    func providerMenu(_ provider: Provider) -> MenuEntry {
+      .submenu(provider.name, checked: provider.id == selected?.providerID) {
         let models = providers.models(for: provider.id, kind: kind)
         guard !models.isEmpty else {
           let empty = providers.loading.contains(provider.id) ? LocalizableKey.loadingModels.string
@@ -676,14 +693,60 @@ struct ModelMenuItems: View {
           return [.note(empty), .action(LocalizableKey.refreshModels.string) { Task { await providers.refresh(provider.id) } }]
         }
         return models.map { pick($0.id, ModelRef(providerID: provider.id, modelID: $0.id)) }
-      })
+      }
     }
+    if kind == .image {
+      if providers.codex != nil { entries.append(agentMenu(ProviderStore.codexProvider)) }
+      return entries + providers.providers.map(providerMenu)
+    }
+
+    let flowcy = ProviderStore.flowcyProvider
+    entries.append(.submenu(flowcy.name, symbol: "cloud", checked: selected?.providerID == flowcy.id) {
+      guard providers.flowcy.isSignedIn else {
+        return [.action(LocalizableKey.flowcySignInTitle.string + "…") { open(.flowcy) }]
+      }
+      let models = providers.models(for: flowcy.id, kind: .text)
+      var items = models.map { model in
+        let ref = ModelRef(providerID: flowcy.id, modelID: model.id)
+        return pick(providers.modelName(ref), ref)
+      }
+      if models.isEmpty {
+        items.append(.note(providers.flowcy.loadingModels ? LocalizableKey.loadingModels.string
+          : (providers.flowcy.modelError ?? LocalizableKey.flowcyNoModels.string)))
+      }
+      items.append(.separator)
+      items.append(.action(LocalizableKey.refreshModels.string, enabled: !providers.flowcy.loadingModels) {
+        Haptics.tap()
+        Task { await providers.flowcy.loadModels() }
+      })
+      return items
+    })
+    entries.append(.submenu(LocalizableKey.codingAgents.string, symbol: "terminal", checked: selected.map(providers.isAgent) == true) {
+      var items = providers.textAgents.map(agentMenu)
+      if !items.isEmpty { items.append(.separator) }
+      items.append(.action(LocalizableKey.codingAgents.string + " " + LocalizableKey.settings.string + "…") { open(.agents) })
+      return items
+    })
+    entries.append(.submenu(LocalizableKey.providers.string, symbol: "server.rack",
+                            checked: providers.providers.contains { $0.id == selected?.providerID }) {
+      var items = providers.providers.map(providerMenu)
+      if !items.isEmpty { items.append(.separator) }
+      items.append(.action(LocalizableKey.addAProviderInSettings.string) { open(.providers) })
+      return items
+    })
+    entries.append(.submenu(Provider.localName, symbol: "desktopcomputer", checked: selected?.isLocal == true) {
+      let local = providers.models(for: Provider.localID, kind: .text)
+      var items = local.map { pick($0.id, ModelRef(providerID: Provider.localID, modelID: $0.id)) }
+      if !local.isEmpty { items.append(.separator) }
+      items.append(.action(LocalizableKey.downloadFromHub.string) { open(.local) })
+      return items
+    })
     return entries
   }
 
   /// Opens Settings, optionally on a specific tab.
   private func open(_ tab: SettingsTab?) {
-    if let tab { UserDefaults.standard.set(tab.rawValue, forKey: DefaultsKey.settingsTab) }
+    if let tab { DefaultsKey.store.set(tab.rawValue, forKey: DefaultsKey.settingsTab) }
     NSApp.activate()
     openSettings()
   }

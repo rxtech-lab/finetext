@@ -2,6 +2,8 @@ import Foundation
 import SwiftData
 
 enum HistoryStore {
+  static let pageSize = 20
+
   /// Keep MCP jobs separate from the draft currently being edited in the menu.
   @MainActor static func createRewriteSession(in context: ModelContext, text: String, item: RewriteItem) throws -> RefinementSession {
     let session = RefinementSession()
@@ -13,6 +15,13 @@ enum HistoryStore {
   }
 
   @MainActor static func page(in context: ModelContext, query: String, offset: Int) throws -> [RefinementSession] {
+    var descriptor = descriptor(query: query, limit: pageSize)
+    descriptor.fetchOffset = offset
+    return try context.fetch(descriptor)
+  }
+
+  /// The menu bar and the live desktop query use the same search fields and ordering.
+  static func descriptor(query: String, limit: Int) -> FetchDescriptor<RefinementSession> {
     let nonempty = #Predicate<RefinementSession> {
       !$0.originalText.isEmpty || !$0.rewrites.isEmpty || !$0.translations.isEmpty || !$0.images.isEmpty
     }
@@ -30,8 +39,7 @@ enum HistoryStore {
     var descriptor = FetchDescriptor<RefinementSession>(predicate: predicate, sortBy: [
       SortDescriptor(\.updatedAt, order: .reverse), SortDescriptor(\.createdAt, order: .reverse)
     ])
-    descriptor.fetchLimit = 20
-    descriptor.fetchOffset = offset
-    return try context.fetch(descriptor)
+    descriptor.fetchLimit = limit
+    return descriptor
   }
 }

@@ -34,17 +34,32 @@ struct TranslationModel { var id = "test"; static let `default` = TranslationMod
     context.insert(RefinementSession())
     try context.save()
     let first = try HistoryStore.page(in: context, query: "", offset: 0)
-    let second = try HistoryStore.page(in: context, query: "", offset: 20)
-    let third = try HistoryStore.page(in: context, query: "", offset: 40)
+    let second = try HistoryStore.page(in: context, query: "", offset: HistoryStore.pageSize)
+    let third = try HistoryStore.page(in: context, query: "", offset: 2 * HistoryStore.pageSize)
     precondition(first.count == 20 && second.count == 20 && third.count == 5)
     precondition(Set((first+second+third).map(\.id)).count == 45)
     precondition(first.first?.originalText == "Draft 0")
+    // The desktop list expands its fetch limit while the menu advances by offset.
+    let expanded = HistoryStore.descriptor(query: "", limit: 2 * HistoryStore.pageSize)
+    let desktop = try context.fetch(expanded)
+    precondition(desktop.map(\.id) == (first + second).map(\.id))
     for term in ["draft 40", "SAVED AI TITLE", "cafe", "translation needle", "image needle"] {
       let results = try HistoryStore.page(in: context, query: term, offset: 0)
-      precondition(results.count == 1, "Search failed: \(term)")
+      let matches = try context.fetch(HistoryStore.descriptor(query: term, limit: HistoryStore.pageSize))
+      precondition(results.map(\.id) == [third[0].id] && matches.map(\.id) == results.map(\.id), "Search failed: \(term)")
     }
     let absent = try HistoryStore.page(in: context, query: "absent", offset: 0)
     precondition(absent.isEmpty)
+
+    // Editing an older menu entry should bring it to the top and replace its searchable text.
+    let edited = third[0]
+    edited.originalText = "Revised from Quick Edit"
+    edited.updatedAt = .now
+    try context.save()
+    let refreshed = try context.fetch(expanded)
+    let previousText = try context.fetch(HistoryStore.descriptor(query: "draft 40", limit: HistoryStore.pageSize))
+    let revised = try HistoryStore.page(in: context, query: "quick edit", offset: 0)
+    precondition(refreshed.first?.id == edited.id && previousText.isEmpty && revised.map(\.id) == [edited.id])
 
     // MCP requests get independent, immediately searchable history, including while
     // output is pending. Saving later rounds must update the same persisted item.

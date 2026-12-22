@@ -5,16 +5,15 @@ import SwiftUI
 /// and destination-specific center + inspector panes.
 struct StudioMainWindowView: View {
   @Environment(StudioController.self) private var studio
-  @Environment(Workspace.self) private var workspace
   @Environment(\.openSettings) private var openSettings
+  @Environment(\.openWindow) private var openWindow
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
+  @State private var showFilmConnection = false
 
   var body: some View {
-    @Bindable var studio = studio
-
     NavigationSplitView(columnVisibility: $columnVisibility) {
       sidebar
-        .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
+        .navigationSplitViewColumnWidth(min: 205, ideal: 224, max: 270)
     } detail: {
       VStack(spacing: 0) {
         if !studio.storageHealth.isPersistent {
@@ -26,71 +25,82 @@ struct StudioMainWindowView: View {
       }
     }
     .navigationSplitViewStyle(.balanced)
+    .navigationTitle(studio.selectedDestination.title)
     .toolbar {
-      ToolbarItem(placement: .navigation) {
-        HStack(spacing: 6) {
-          Image(systemName: "wand.and.sparkles")
-            .foregroundStyle(Color.accentColor)
-          Text(studio.selectedDestination.title)
-            .font(.headline)
+      if let run = studio.executingRun {
+        ToolbarItem(placement: .primaryAction) {
+          Button("Stop Flow", systemImage: "stop.fill", role: .destructive) {
+            studio.stopFlow()
+          }
+          .labelStyle(.iconOnly)
+          .disabled(studio.isStoppingFlow)
+          .help("Stop \(run.workflowName). Submitted external jobs may continue.")
         }
       }
-      ToolbarItemGroup(placement: .primaryAction) {
-        storageBadge
-        if studio.selectedDestination != .composer, !studio.compositions(for: studio.activeRun?.id).isEmpty {
-          Button {
-            studio.selectedDestination = .composer
-          } label: {
-            Label("Composer", systemImage: "paperplane")
-          }
-          .help("Open platform publishing composer")
-        }
+      ToolbarItem(placement: .primaryAction) {
         Button {
-          NSApp.activate()
-          openSettings()
+          openWindow(id: AppNavigation.agentWindowID)
         } label: {
-          Label("Settings", systemImage: "gearshape")
+          Label("Agent", systemImage: "sparkles")
         }
-        .help("Open FineText Settings")
+        .labelStyle(.iconOnly)
+        .keyboardShortcut("a", modifiers: [.command, .shift])
+        .help("Open the dedicated FineText Agent window (⇧⌘A)")
+      }
+      ToolbarItem(placement: .primaryAction) {
+        Button {
+          studio.createNewDraft()
+        } label: {
+          Label("New Draft", systemImage: "plus")
+        }
+        .labelStyle(.iconOnly)
+        .keyboardShortcut("n", modifiers: .command)
+        .help("Start a new draft in the editor")
       }
     }
     .overlay(alignment: .bottom) {
       if let overlay = studio.actionOverlay {
         ActionStatusOverlayView(overlay: overlay)
+          .allowsHitTesting(false)
           .padding(.bottom, 18)
           .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
     .animation(.snappy(duration: 0.22), value: studio.actionOverlay?.id)
-    .alert(
-      "Film Studio is required",
-      isPresented: Binding(
-        get: { studio.missingFilmStudioAlertBranch != nil },
-        set: { if !$0 { studio.missingFilmStudioAlertBranch = nil } }
-      )
-    ) {
-      Button("Download Film Studio") {
-        NSWorkspace.shared.open(FilmStudioClient.downloadURL)
-        studio.missingFilmStudioAlertBranch = nil
+    .sheet(isPresented: $showFilmConnection) {
+      FilmConnectionSheet {
+        studio.showOverlay("Film Studio connection saved", symbol: "checkmark.circle")
       }
-      Button("Check Again") {
-        studio.missingFilmStudioAlertBranch = nil
-        if studio.filmStudio.isInstalled {
-          studio.showOverlay("Film Studio detected", symbol: "checkmark.circle")
-        } else {
-          studio.showOverlay("Film Studio not found in Applications", symbol: "exclamationmark.triangle", isError: true)
+    }
+    .alert(
+      studio.filmStudioFailure?.step ?? "Film Studio",
+      isPresented: Binding(
+        get: { studio.filmStudioFailure != nil },
+        set: { if !$0 { studio.filmStudioFailure = nil } }
+      ),
+      presenting: studio.filmStudioFailure
+    ) { failure in
+      switch failure.error.recovery {
+      case .install:
+        Button("Download Film Studio") { NSWorkspace.shared.open(FilmStudioClient.downloadURL) }
+        Button("Import Existing Video") { studio.importMediaFile() }
+      case .connection:
+        Button("Configure Connection…") { showFilmConnection = true }
+      case .selectFilm:
+        Button("Open Film Studio") {
+          if let url = LiveFilmStudioTransport.applicationURL { NSWorkspace.shared.open(url) }
+        }
+      case .inspectStep:
+        EmptyView()
+      }
+      if failure.error.recovery != .inspectStep {
+        Button("Check Again") {
+          Task { await studio.checkFilmStudioConnection(for: failure.step) }
         }
       }
-      Button("Import Existing Video") {
-        studio.missingFilmStudioAlertBranch = nil
-        studio.importMediaFile()
-      }
-      Button("Continue Later", role: .cancel) {
-        studio.missingFilmStudioAlertBranch = nil
-      }
-    } message: {
-      let branch = studio.missingFilmStudioAlertBranch ?? "Media"
-      Text("Your \(branch) branch needs Film Studio to generate media. Your independent text branches can still be prepared.")
+      Button("Close", role: .cancel) {}
+    } message: { failure in
+      Text(failure.error.localizedDescription)
     }
     .frame(minWidth: 1020, minHeight: 680)
   }
@@ -99,77 +109,61 @@ struct StudioMainWindowView: View {
     @Bindable var studio = studio
     return List(selection: $studio.selectedDestination) {
       Section("Workspace") {
-        ForEach(StudioDestination.primarySidebarItems) { item in
-          HStack {
-            Label(item.title, systemImage: item.symbolName)
-            Spacer()
-            if let badge = sidebarBadge(for: item) {
-              Text(badge)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(.quaternary, in: Capsule())
-            }
-          }
-          .tag(item)
-        }
-        HStack {
-          Label("Composer", systemImage: StudioDestination.composer.symbolName)
-          Spacer()
-          let count = studio.compositions(for: studio.activeRun?.id).count
-          if count > 0 {
-            Text("\(count)")
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1)
-              .background(.quaternary, in: Capsule())
-          }
-        }
-        .tag(StudioDestination.composer)
+        sidebarItem(.drafts, count: studio.drafts.count)
+        sidebarItem(.flows, count: studio.activeWorkflows.count)
+        sidebarItem(.mediaLibrary, count: studio.mediaAssets.count)
       }
-
-      Section("Connections") {
+      Section("Publishing") {
+        sidebarItem(.composer, count: studio.compositions(for: studio.activeRun?.id).count)
+        sidebarItem(.published, count: studio.publishedPosts.count)
+        sidebarItem(.insights)
         HStack {
-          Label("Accounts", systemImage: StudioDestination.accounts.symbolName)
-          Spacer()
-          let attention = studio.accounts.filter { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }.count
-          if attention > 0 {
+          sidebarItem(.accounts)
+          if studio.accounts.contains(where: { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }) {
+            Spacer()
             Image(systemName: "exclamationmark.circle.fill")
               .foregroundStyle(.orange)
-              .font(.caption)
+              .help("An account needs attention")
           }
         }
         .tag(StudioDestination.accounts)
       }
+      Section(LocalizableKey.quickEdit.string) {
+        sidebarItem(.menuBarHistory)
+      }
     }
     .listStyle(.sidebar)
+    .safeAreaInset(edge: .bottom) {
+      HStack {
+        storageBadge
+        Spacer()
+        Button {
+          NSApp.activate()
+          openSettings()
+        } label: {
+          Label(LocalizableKey.settings.string, systemImage: "gearshape")
+        }
+        .buttonStyle(.borderless)
+        .labelStyle(.iconOnly)
+        .help("Open FineText Settings")
+      }
+      .padding(16)
+    }
   }
 
-  private func sidebarBadge(for item: StudioDestination) -> String? {
-    switch item {
-    case .drafts:
-      let count = studio.drafts.count + studio.legacySessions.count
-      return count > 0 ? "\(count)" : nil
-    case .flows:
-      return "\(studio.activeWorkflows.count)"
-    case .mediaLibrary:
-      return studio.mediaAssets.isEmpty ? nil : "\(studio.mediaAssets.count)"
-    case .published:
-      return studio.publishedPosts.isEmpty ? nil : "\(studio.publishedPosts.count)"
-    default:
-      return nil
-    }
+  private func sidebarItem(_ destination: StudioDestination, count: Int = 0) -> some View {
+    Label(destination.title, systemImage: destination.symbolName)
+      .badge(count)
+      .tag(destination)
   }
 
   @ViewBuilder
   private var destinationContent: some View {
     switch studio.selectedDestination {
-    case .newText:
-      NewTextView()
     case .drafts:
       DraftsView()
+    case .menuBarHistory:
+      MenuBarHistoryView()
     case .flows:
       FlowsView()
     case .mediaLibrary:
@@ -185,7 +179,18 @@ struct StudioMainWindowView: View {
     }
   }
 
-  private var storageBadge: some View {
+  @ViewBuilder private var storageBadge: some View {
+    if FineTextSession.current != .normal {
+      Label("Demo session", systemImage: "rectangle.dashed")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .help("This session is separate from your saved workspace. Changes won’t carry over.")
+    } else {
+      storageHealthBadge
+    }
+  }
+
+  private var storageHealthBadge: some View {
     HStack(spacing: 5) {
       Image(systemName: studio.storageHealth.isPersistent ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
         .foregroundStyle(studio.storageHealth.isPersistent ? .green : .orange)
@@ -194,9 +199,6 @@ struct StudioMainWindowView: View {
         .font(.caption)
         .foregroundStyle(.secondary)
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 4)
-    .background(.quaternary.opacity(0.6), in: Capsule())
     .help(studio.storageHealth.isPersistent ? "All drafts, flows, and analytics snapshots are saved locally." : "Temporary in-memory session.")
   }
 }
@@ -222,10 +224,12 @@ struct TemporarySessionBanner: View {
         }
         .buttonStyle(.bordered)
       }
-      Button("Try Again") {
-        studio.retryPersistentStorage()
+      if FineTextSession.current == .normal {
+        Button("Try Again") {
+          studio.retryPersistentStorage()
+        }
+        .buttonStyle(.borderedProminent)
       }
-      .buttonStyle(.borderedProminent)
     }
     .padding(.horizontal, 16)
     .padding(.vertical, 10)

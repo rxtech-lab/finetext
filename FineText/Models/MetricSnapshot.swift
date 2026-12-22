@@ -56,6 +56,7 @@ enum MetricKey: String, CaseIterable, Codable, Identifiable, Hashable, Sendable 
     case .linkedin: [.impressions, .reactions, .comments, .reposts]
     case .youtube: [.views, .likes, .comments, .watchTimeSeconds]
     case .tiktok: [.views, .likes, .comments, .shares]
+    case .gmail, .outlook: []
     }
   }
 }

@@ -32,7 +32,7 @@ import Foundation
   }
 
   static var isEnabled: Bool {
-    UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+    DefaultsKey.store.object(forKey: enabledKey) as? Bool ?? true
   }
 
   /// Configures Firebase once at launch. Debug builds only collect when launched with `-FIRDebugEnabled`
@@ -48,7 +48,7 @@ import Foundation
 
   static func setEnabled(_ enabled: Bool) {
     if !enabled { log(.settingChanged, ["setting": "analytics", "value": "off"]) }
-    UserDefaults.standard.set(enabled, forKey: enabledKey)
+    DefaultsKey.store.set(enabled, forKey: enabledKey)
     applyCollectionSetting()
     if enabled { log(.settingChanged, ["setting": "analytics", "value": "on"]) }
   }

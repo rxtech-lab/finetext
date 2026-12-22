@@ -76,4 +76,25 @@ enum ClaimVerificationStatus: String, CaseIterable, Codable, Sendable {
   var requiresAttention: Bool {
     status.isWarning && !isResolved
   }
+
+  var payload: VerifiedClaimPayload {
+    VerifiedClaimPayload(claimText: claimText, status: status, summary: summary, sourceTitle: sourceTitle,
+                         sourceURL: sourceURL, supportingPassage: supportingPassage,
+                         conflictingSourceTitle: conflictingSourceTitle, conflictingSourceURL: conflictingSourceURL,
+                         conflictingPassage: conflictingPassage, introducedByRewrite: introducedByRewrite)
+  }
+}
+
+extension WorkflowRun {
+  func destinationStepIDs(for composition: PlatformComposition) -> Set<UUID> {
+    let steps = activeSteps
+    let destination = WorkflowGraphBuilder.destinations(for: composition.platform, in: steps)
+      .first { $0.rewriteID == composition.rewriteStepID }
+    return Set((steps.filter { $0.branchPlatform == nil } + (destination?.steps ?? [])).map(\.id))
+  }
+
+  func warningCount(for composition: PlatformComposition, references: [ResearchReference]) -> Int {
+    let applicable = destinationStepIDs(for: composition)
+    return references.filter { $0.runID == id && applicable.contains($0.stepID) && $0.requiresAttention }.count
+  }
 }

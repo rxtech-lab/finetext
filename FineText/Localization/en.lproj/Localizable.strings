@@ -1,11 +1,14 @@
 /* FineText interface strings. Keep placeholders consistent across languages. */
+"quickEdit" = "Quick Edit";
+"openFineText" = "Open FineText";
+"menuBarHistory" = "Menu Bar History";
 "history" = "History";
 "settings" = "Settings";
 "checkForUpdates" = "Check for Updates…";
 "quitFinetext" = "Quit FineText";
 "clearThisSession" = "Clear this session?";
 "clear" = "Clear";
-"startsANewSessionTheCurrentOneStaysInHistory" = "Starts a new session. The current one stays in History.";
+"startsANewSessionTheCurrentOneStaysInHistory" = "Starts a new session. The current one stays in Menu Bar History.";
 "rewriteAll" = "Rewrite All";
 "translateAll" = "Translate All";
 "generateAll" = "Generate All";
@@ -526,3 +529,16 @@
 "keepOriginal" = "Keep Original";
 "grammarRemoved" = "Remove “%@”";
 "grammarInserted" = "Add “%@”";
+
+"welcomeReplay" = "Replay FineText Tour";
+"welcomeSkip" = "Skip";
+"welcomeNext" = "Next";
+"welcomeStart" = "Get Started";
+"welcomeDraft" = "Welcome to FineText";
+"welcomeDraftDetail" = "Start with a rough draft. FineText helps you refine the wording, check facts, and turn one idea into several posts.";
+"welcomeFlow" = "Build a reusable flow";
+"welcomeFlowDetail" = "Connect steps to rewrite a draft, translate it, or create an image. Save the flow to use it again on your next draft.";
+"welcomeReview" = "Review before you publish";
+"welcomeReviewDetail" = "In Composer, adjust the text and media for each platform. Choose a connected account when you’re ready to publish.";
+"welcomeInsights" = "See what readers respond to";
+"welcomeInsightsDetail" = "Compare views and engagement in Insights. Ask which posts got the most replies to help plan your next draft.";

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftData
 
-/// Supported publishing destinations across the workspace.
+/// Supported publishing destinations and connected email providers across the workspace.
 enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case x
   case threads
@@ -10,8 +10,22 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   case linkedin
   case youtube
   case tiktok
+  case gmail
+  case outlook
 
   var id: String { rawValue }
+
+  var isEmail: Bool {
+    self == .gmail || self == .outlook
+  }
+
+  static var socialPlatforms: [PublishingPlatform] {
+    allCases.filter { !$0.isEmail }
+  }
+
+  static var emailPlatforms: [PublishingPlatform] {
+    [.gmail, .outlook]
+  }
 
   var displayName: String {
     switch self {
@@ -22,6 +36,8 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: "LinkedIn"
     case .youtube: "YouTube"
     case .tiktok: "TikTok"
+    case .gmail: "Gmail"
+    case .outlook: "Outlook"
     }
   }
 
@@ -34,6 +50,8 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: "briefcase"
     case .youtube: "play.rectangle.fill"
     case .tiktok: "music.note.tv"
+    case .gmail: "envelope.fill"
+    case .outlook: "envelope.open.fill"
     }
   }
 
@@ -44,8 +62,9 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .instagram: "instagram"
     case .facebook: "facebook"
     case .linkedin: "linkedin"
-    case .youtube: "youtube"
+    case .youtube: "youtubeDescription"
     case .tiktok: "tiktok"
+    case .gmail, .outlook: "emailSend"
     }
   }
 
@@ -58,6 +77,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: 3000
     case .youtube: 5000
     case .tiktok: 2200
+    case .gmail, .outlook: nil
     }
   }
 
@@ -68,14 +88,14 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   var requiresMedia: Bool {
     switch self {
     case .instagram, .youtube, .tiktok: true
-    case .x, .threads, .facebook, .linkedin: false
+    case .x, .threads, .facebook, .linkedin, .gmail, .outlook: false
     }
   }
 
   var supportsCarousel: Bool {
     switch self {
     case .threads, .instagram, .linkedin, .facebook, .x: true
-    case .youtube, .tiktok: false
+    case .youtube, .tiktok, .gmail, .outlook: false
     }
   }
 
@@ -84,12 +104,76 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .youtube: "16:9"
     case .tiktok: "9:16"
     case .instagram: "4:5"
-    case .x, .threads, .facebook, .linkedin: "16:9"
+    case .x, .threads, .facebook, .linkedin, .gmail, .outlook: "16:9"
     }
   }
 
   var isMeteredAPI: Bool {
     self == .x
+  }
+
+  var supportsBrowserShare: Bool {
+    switch self {
+    case .x, .threads, .instagram, .facebook, .linkedin: true
+    case .youtube, .tiktok, .gmail, .outlook: false
+    }
+  }
+
+  /// Whether this publishing destination natively renders Markdown syntax or requires plain text.
+  var textFormat: PlatformTextFormat {
+    switch self {
+    case .x, .threads, .instagram, .facebook, .linkedin, .youtube, .tiktok, .gmail, .outlook:
+      .plainText
+    }
+  }
+}
+
+/// The same destination rules drive both pickers and the prompt sent to the provider.
+struct RewritePresets: Sendable {
+  let choices: [PresetEntry]
+  let selected: PresetEntry?
+  let defaultTone: Tone
+
+  init(platform: PublishingPlatform?, presetID: String?, catalog: PresetCatalog,
+       bundled: [PresetEntry] = [], preferredTone: (Preset) -> Tone = { $0.defaultTone }) {
+    var entries = catalog.entries.filter { $0.preset.presetKind == .rewrite }
+    if let platform {
+      let menuID = platform.isEmail ? "email" : platform.rawValue
+      let menu = catalog.items.compactMap { node -> PresetMenu? in
+        guard case .menu(let menu) = node, menu.id == menuID else { return nil }
+        return menu
+      }.first
+      let defaultID = platform.defaultPresetID
+      entries = entries.filter { $0.id == defaultID || menu?.contains($0.id) == true }
+      // A cached catalog can predate support for this destination.
+      if !entries.contains(where: { $0.id == defaultID }),
+         let fallback = bundled.first(where: { $0.id == defaultID }) {
+        entries.insert(fallback, at: 0)
+      }
+    }
+    choices = entries
+    selected = entries.first { $0.id == presetID } ?? entries.first { $0.id == platform?.defaultPresetID }
+    defaultTone = selected.map { preferredTone($0.preset) } ?? .natural
+  }
+
+  func prompt(for text: String, platform: PublishingPlatform?, tone: Tone,
+              format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil) -> String {
+    let destination = platform?.displayName ?? "general publishing"
+    var lines = ["Rewrite the text for \(destination).", "Tone: \(tone.rawValue) — \(tone.guidance)."]
+    if let selected {
+      let preset = PresetSnapshot(selected)
+      lines.append("\(preset.promptTitle) guidelines:\n\(preset.guidelines(tone: tone))")
+      if platform?.isEmail == true {
+        lines.append("Return only the email body. The sending step manages the subject separately.")
+      }
+    }
+    if !instructions.trimmed.isEmpty { lines.append("Instructions: \(instructions)") }
+    if platform != nil || targetLanguageCode != nil {
+      lines.append(Language.outputInstruction(for: targetLanguageCode.map(Language.named(code:))))
+    }
+    lines.append(PlatformFormattingPolicy.promptInstruction(for: format, platformName: destination))
+    lines.append("Preserve all factual claims accurately. Return only the finished text.\n\n\(text)")
+    return lines.joined(separator: "\n")
   }
 }
 
@@ -132,10 +216,45 @@ enum MediaGenerationLocation: String, CaseIterable, Codable, Hashable, Sendable 
   }
 }
 
+struct FilmVideoModel: Codable, Identifiable, Sendable {
+  let id: String
+  let displayName: String
+  let provider: String?
+  let creditsPerUnit: Double?
+  let unit: String?
+  let isDefault: Bool?
+
+  // Film Studio's text-to-video durations at 720p.
+  static func durations(for id: String) -> [Int] {
+    let name = id.lowercased()
+    if name.contains("/"), !name.hasPrefix("google/veo-") { return Array(3...15) }
+    if name == "gemini-omni-1.2-flash" { return Array(3...15) }
+    if name == "gemini-omni-1.1-flash" { return Array(3...10) }
+    return name.contains("veo-2") ? [5, 6, 8] : [4, 6, 8]
+  }
+}
+
+enum FilmStudioMode: String, CaseIterable, Codable, Sendable {
+  case remotion, threeD, combined
+
+  var title: String {
+    switch self {
+    case .remotion: "Remotion"
+    case .threeD: "3D"
+    case .combined: "Remotion + 3D"
+    }
+  }
+}
+
 enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case originalText
   case findReferences
   case factCheck
+  case grammarFix
+  case webCheck
+  case sourcePageCheck
+  case newsCheck
+  case referenceCheck
   case translate
   case rewrite
   case humanize
@@ -148,6 +267,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case splitByPlatform
   case compose
   case review
+  case sendEmail
 
   var id: String { rawValue }
 
@@ -156,6 +276,11 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .originalText: "Original Text"
     case .findReferences: "Find References"
     case .factCheck: "Fact Check"
+    case .grammarFix: "Grammar Fix"
+    case .webCheck: "Web Check"
+    case .sourcePageCheck: "Source Page Check"
+    case .newsCheck: "News Check"
+    case .referenceCheck: "Reference Check"
     case .translate: "Translate"
     case .rewrite: "Rewrite"
     case .humanize: "Humanize"
@@ -168,6 +293,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .splitByPlatform: "Split by Platform"
     case .compose: "Compose"
     case .review: "Review"
+    case .sendEmail: "Send Email"
     }
   }
 
@@ -176,18 +302,24 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .originalText: "Supplies the starting content."
     case .findReferences: "Searches for relevant sources and supporting material."
     case .factCheck: "Checks claims against retrieved sources and flags uncertainty."
+    case .grammarFix: "Correct grammar, spelling and punctuation without rewriting."
+    case .webCheck: "Compare factual claims with web search results."
+    case .sourcePageCheck: "Read linked pages and compare them with the draft."
+    case .newsCheck: "Check dates and events against recent reporting."
+    case .referenceCheck: "Verify citations, quotations and attributions in the text."
     case .translate: "Translates into one or more selected languages."
     case .rewrite: "Changes structure, tone, length, or style."
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
-    case .generateVideo: "Creates video clips through Film Studio."
-    case .generateAudio: "Produces supported audio assets or accepts imported audio."
+    case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
+    case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
     case .generateMusic: "Creates background music through Film Studio."
     case .splitByPlatform: "Creates independent versions for selected destinations."
     case .compose: "Combines text and selected media into a platform-specific post."
     case .review: "Presents the finished content for approval."
+    case .sendEmail: "Sends the step's text via a connected Gmail or Outlook account."
     }
   }
 
@@ -196,6 +328,11 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .originalText: "doc.text"
     case .findReferences: "magnifyingglass.circle"
     case .factCheck: "checkmark.shield"
+    case .grammarFix: "text.badge.checkmark"
+    case .webCheck: "globe.americas"
+    case .sourcePageCheck: "doc.text.magnifyingglass"
+    case .newsCheck: "newspaper"
+    case .referenceCheck: "quote.bubble"
     case .translate: "globe"
     case .rewrite: "pencil.and.outline"
     case .humanize: "wand.and.sparkles"
@@ -208,19 +345,31 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .splitByPlatform: "arrow.triangle.branch"
     case .compose: "square.stack.3d.up"
     case .review: "checkmark.circle"
+    case .sendEmail: "envelope.fill"
     }
   }
 
   var category: StepCategory {
     switch self {
-    case .findReferences, .factCheck, .translate, .rewrite, .humanize:
+    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize:
       return .text
     case .generateImage, .generateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
-    case .originalText, .splitByPlatform, .compose, .review:
+    case .originalText, .splitByPlatform, .compose, .review, .sendEmail:
       return .workflow
     }
   }
+
+  var modelKind: ModelKind? {
+    switch self {
+    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative: .text
+    case .generateImage: .image
+    case .originalText, .splitByPlatform, .compose, .review, .sendEmail,
+         .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
+    }
+  }
+
+  var isAudioStep: Bool { self == .generateMusic || self == .generateAudio || self == .generateNarration }
 
   var requiresFilmStudio: Bool {
     switch self {
@@ -242,9 +391,9 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var outputType: StepDataType {
     switch self {
-    case .originalText, .translate, .rewrite, .humanize, .generateNarrative, .review:
+    case .originalText, .grammarFix, .translate, .rewrite, .humanize, .generateNarrative, .review, .sendEmail:
       return .text
-    case .findReferences, .factCheck:
+    case .findReferences, .factCheck, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck:
       return .references
     case .generateImage:
       return .image
@@ -261,8 +410,36 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     }
   }
 
+  var isWritingCheck: Bool { self == .grammarFix || outputType == .references }
+
+  var usesSearch: Bool {
+    [.webCheck, .newsCheck, .referenceCheck, .findReferences].contains(self)
+  }
+
   static var addableKinds: [StepKind] {
     allCases.filter { $0 != .originalText }
+  }
+}
+
+struct FilmRenderSettings: Codable, Hashable, Sendable {
+  static let resolutions = [720, 1080, 1440, 2160]
+  static let frameRates = [24, 25, 30, 50, 60]
+  var shortEdge: Int?
+  var fps: Int?
+  var exportCaptions: Bool?
+
+  func dimensions(width: Int, height: Int) throws -> (Int, Int) {
+    guard width > 0, height > 0, width <= 16384, height <= 16384,
+          Self.frameRates.contains(fps ?? 30), Self.resolutions.contains(shortEdge ?? 1080) else {
+      throw FilmStudioError.toolError("Check the video resolution and frame rate.")
+    }
+    guard let shortEdge else { return (width, height) }
+    let scale = Double(shortEdge) / Double(min(width, height))
+    func even(_ value: Int) -> Int { 2 * Int((Double(value) * scale / 2).rounded()) }
+    guard max(even(width), even(height)) <= 8192 else {
+      throw FilmStudioError.toolError("Choose a smaller resolution for this aspect ratio.")
+    }
+    return (even(width), even(height))
   }
 }
 
@@ -277,13 +454,98 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var targetLanguageCode: String?
   var toneRaw: String?
   var presetID: String?
+
+  mutating func selectRewritePreset(_ id: String?) {
+    // Older copies of Multilingual Launch put the short-post limit in the instructions.
+    if branchPlatform == .x, id != "x",
+       instructions == "Summarize the update in a conversational tone under 280 characters." {
+      instructions = StarterFlows.launchSummary
+    }
+    presetID = id
+  }
+
+  var outputFormatRaw: String?
   var modelRef: ModelRef?
   var preferredAccountID: UUID?
+  var destinationAlias: String?
+  var publishURL: String?
+
+  var alias: String? {
+    guard kind == .rewrite, branchPlatform != nil,
+          let name = destinationAlias?.trimmed, !name.isEmpty else { return nil }
+    return name
+  }
   var durationSeconds: Int?
   var aspectRatio: String?
+  // Older flow versions predate composition modes.
+  var filmStudioMode: FilmStudioMode?
+  /// Nil keeps existing editable compositions local, even for old flows with a stale modelRef.
+  var videoModelID: String?
+  // Optional so saved workflows keep their legacy rendering and direct synthesis behavior.
+  var agentMotion: Bool?
+  /// Agent compositions only. Nil in older flows, so they never start paid generation on their own.
+  var motionNarration: Bool?
+  var motionMusic: Bool?
+  var motion3D: Bool?
+  var filmStudioImage: Bool?
+  var audioIsMusic: Bool?
+  var directAudioWithAgent: Bool?
+  var renderSettings: FilmRenderSettings?
+  var isMusic: Bool { kind == .generateMusic || (kind == .generateAudio && audioIsMusic == true) }
+  var usesAudioAgent: Bool { directAudioWithAgent ?? (modelRef != nil) }
+  var usesMotionAgent: Bool { kind == .generateVideo && videoModelID == nil && agentMotion == true }
+  var includesNarration: Bool { usesMotionAgent && motionNarration == true }
+  var includesMusic: Bool { usesMotionAgent && motionMusic == true }
+  var includes3D: Bool { usesMotionAgent && motion3D == true }
+  static let agentVideoModel = "auto"
+  var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
+  var videoLabel: String {
+    guard let videoModelID else { return usesMotionAgent ? "Agent composition" : videoMode.title }
+    return videoModelID == Self.agentVideoModel ? "Agent decides" : videoModelID
+  }
+  var videoDurations: [Int] {
+    guard let id = videoModelID else { return Array(1...300) }
+    if id == Self.agentVideoModel { return Array(3...15) }
+    return FilmVideoModel.durations(for: id)
+  }
+  var videoSeconds: Int { durationSeconds ?? (usesVideoModel ? 8 : 10) }
+  var videoLength: VideoLength { VideoLength(seconds: videoSeconds) }
+  var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
+  var effectiveLocation: MediaGenerationLocation {
+    kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
+  }
+
+  var outputFormat: RewriteOutputFormat {
+    get { RewriteOutputFormat(rawValue: outputFormatRaw ?? "") ?? .automatic }
+    set { outputFormatRaw = newValue == .automatic ? nil : newValue.rawValue }
+  }
+
+  var videoMode: FilmStudioMode { filmStudioMode ?? .remotion }
+  var videoAspect: String {
+    if let aspectRatio { return aspectRatio }
+    let preferred = branchPlatform?.defaultAspectRatio ?? "16:9"
+    return videoAspects.contains(preferred) ? preferred : "9:16"
+  }
   var generationLocation: MediaGenerationLocation
   var requiresReview: Bool
+  /// Missing in older versions, which always consume the preceding output.
+  var dependsOnPrevious: Bool?
+  var usesPreviousOutput: Bool { dependsOnPrevious ?? true }
   var splitPlatforms: [PublishingPlatform]
+  /// Names for destinations without a unique rewrite, including empty and media-only branches.
+  var platformAliases: [String: String]?
+
+  mutating func setPlatformAlias(_ alias: String?, for platform: PublishingPlatform) {
+    var names = platformAliases ?? [:]
+    names[platform.rawValue] = alias
+    platformAliases = names.isEmpty ? nil : names
+  }
+  // Send Email step configuration (optional for backward compatibility with existing saved flows)
+  var emailAccountID: UUID?
+  var emailTo: String?
+  var emailCc: String?
+  var emailBcc: String?
+  var emailSubject: String?
 
   init(
     id: UUID = UUID(),
@@ -295,13 +557,22 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     targetLanguageCode: String? = nil,
     toneRaw: String? = nil,
     presetID: String? = nil,
+    outputFormatRaw: String? = nil,
     modelRef: ModelRef? = nil,
     preferredAccountID: UUID? = nil,
     durationSeconds: Int? = nil,
     aspectRatio: String? = nil,
+    filmStudioMode: FilmStudioMode? = nil,
+    videoModelID: String? = nil,
     generationLocation: MediaGenerationLocation = .cloud,
     requiresReview: Bool = false,
-    splitPlatforms: [PublishingPlatform] = []
+    dependsOnPrevious: Bool? = nil,
+    splitPlatforms: [PublishingPlatform] = [],
+    emailAccountID: UUID? = nil,
+    emailTo: String? = nil,
+    emailCc: String? = nil,
+    emailBcc: String? = nil,
+    emailSubject: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -312,13 +583,22 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.targetLanguageCode = targetLanguageCode
     self.toneRaw = toneRaw
     self.presetID = presetID
+    self.outputFormatRaw = outputFormatRaw
     self.modelRef = modelRef
     self.preferredAccountID = preferredAccountID
     self.durationSeconds = durationSeconds
     self.aspectRatio = aspectRatio
-    self.generationLocation = generationLocation
+    self.filmStudioMode = filmStudioMode
+    self.videoModelID = videoModelID
+    self.generationLocation = kind == .generateVideo && videoModelID == nil ? .local : generationLocation
     self.requiresReview = requiresReview
+    self.dependsOnPrevious = dependsOnPrevious
     self.splitPlatforms = splitPlatforms
+    self.emailAccountID = emailAccountID
+    self.emailTo = emailTo
+    self.emailCc = emailCc
+    self.emailBcc = emailBcc
+    self.emailSubject = emailSubject
   }
 
   var isShared: Bool {
@@ -326,27 +606,55 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   }
 
   var displayLabel: String {
+    if let alias { return "Rewrite · \(alias)" }
     if kind == .translate, let code = targetLanguageCode {
       let langName = Language.named(code: code).name
       return "Translate → \(langName)"
+    }
+    if kind == .sendEmail, let to = emailTo?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty {
+      let first = to.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+      if let first {
+        return "Send Email → \(first)"
+      }
     }
     return title.isEmpty ? kind.title : title
   }
 
   /// Hash of configuration settings used to detect stale downstream results when a step changes.
   var configurationFingerprint: String {
-    [
+    let mode = videoModelID.map { "video:\($0)" } ?? videoMode.rawValue
+    var values: [String] = [
       kind.rawValue,
       branchPlatform?.rawValue ?? "shared",
       instructions,
       targetLanguageCode ?? "",
       toneRaw ?? "",
       presetID ?? "",
-      modelRef?.modelID ?? "",
+      outputFormatRaw ?? "",
+      modelRef.map { "\($0.providerID.uuidString)/\($0.modelID)" } ?? "",
       durationSeconds.map(String.init) ?? "",
       aspectRatio ?? "",
-      generationLocation.rawValue,
-    ].joined(separator: "|")
+      kind == .generateVideo ? mode : generationLocation.rawValue,
+      emailAccountID?.uuidString ?? "",
+      emailTo ?? "",
+      emailCc ?? "",
+      emailBcc ?? "",
+      emailSubject ?? "",
+    ]
+    if !usesPreviousOutput { values.append("independent") }
+    if usesMotionAgent { values.append("motion") }
+    if includesNarration { values.append("motionNarration") }
+    if includesMusic { values.append("motionMusic") }
+    if includes3D { values.append("motion3D") }
+    if filmStudioImage == true { values.append("filmImage") }
+    if audioIsMusic == true { values.append("music") }
+    if kind.isAudioStep && usesAudioAgent { values.append("direction") }
+    if let settings = renderSettings, settings != FilmRenderSettings() {
+      values.append("render-\(settings.shortEdge ?? 0)-\(settings.fps ?? 0)-\(String(describing: settings.exportCaptions))")
+    }
+    return values.joined(separator: "|")
   }
 }
 
@@ -438,29 +746,202 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
 
 /// Derives explicit typed DAG edges from an ordered shared+branched step list.
 enum WorkflowGraphBuilder {
-  static func deriveEdges(from steps: [WorkflowStepDefinition]) -> [WorkflowEdge] {
+  static func setAlias(_ name: String, for branch: Branch, in steps: inout [WorkflowStepDefinition]) {
+    guard !branch.isPrefix else { return }
+    let alias = name.trimmed.isEmpty ? nil : name.trimmed
+    if let rewrite = branch.rewrite, branch.steps.filter({ $0.kind == .rewrite }).count == 1 {
+      guard let index = steps.firstIndex(where: { $0.id == rewrite.id }) else { return }
+      steps[index].destinationAlias = alias
+    } else if let index = steps.firstIndex(where: { $0.kind == .splitByPlatform }) {
+      // Naming a sequential chain must not turn its rewrites into parallel posts.
+      steps[index].setPlatformAlias(alias, for: branch.platform)
+    }
+  }
+
+  static func removingBranch(_ branch: Branch, from steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition] {
+    let platform = branch.platform
+    let cards = branches(for: [platform], in: steps)
+    guard !branch.isPrefix, let current = cards.first(where: { !$0.isPrefix && $0.id == branch.id }),
+          current.steps.map(\.id) == branch.steps.map(\.id) else { return steps }
+
+    // With siblings, the card owns only its rewrite and the steps following it.
+    // The platform prefix and the split entry still feed the other destinations.
+    if cards.count > 1 {
+      let removedIDs = Set(current.steps.map(\.id))
+      return steps.filter { !removedIDs.contains($0.id) }
+    }
+    var remaining = steps.filter { $0.branchPlatform != platform }
+    for index in remaining.indices where remaining[index].kind == .splitByPlatform {
+      remaining[index].splitPlatforms.removeAll { $0 == platform }
+      remaining[index].setPlatformAlias(nil, for: platform)
+    }
+    if !remaining.contains(where: { $0.branchPlatform != nil || !$0.splitPlatforms.isEmpty }) {
+      remaining.removeAll { $0.kind == .splitByPlatform }
+    }
+    return remaining
+  }
+
+  /// Unnamed legacy pipelines stay sequential. Once a rewrite is named, each rewrite
+  /// starts a separate post. Steps before the first rewrite feed all of them.
+  struct Destination {
+    let rewriteID: UUID?
+    let steps: [WorkflowStepDefinition]
+    var platformAlias: String?
+    var sharesPrefix = false
+    var alias: String? { rewrite?.alias ?? platformAlias }
+    var rewrite: WorkflowStepDefinition? { steps.last { $0.kind == .rewrite } }
+
+    // A platform prefix can feed several posts. Its settings must not overwrite a sibling's account.
+    var publishingSteps: ArraySlice<WorkflowStepDefinition> {
+      guard sharesPrefix, let rewriteID else { return steps[...] }
+      return steps.drop(while: { $0.id != rewriteID })
+    }
+
+    var preferredAccountID: UUID? {
+      guard rewrite?.publishURL == nil else { return nil }
+      return publishingSteps.last { $0.preferredAccountID != nil }?.preferredAccountID
+    }
+  }
+
+  static func destinations(for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> [Destination] {
+    let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+    guard branch.contains(where: { $0.alias != nil }) else {
+      let name = steps.first { $0.kind == .splitByPlatform }?.platformAliases?[platform.rawValue]
+      return [Destination(rewriteID: nil, steps: branch, platformAlias: name)]
+    }
+    let starts = branch.indices.filter { branch[$0].kind == .rewrite }
+    let prefix = branch.prefix(starts[0])
+    return zip(starts, starts.dropFirst() + [branch.endIndex]).map { start, end in
+      Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]), sharesPrefix: starts.count > 1)
+    }
+  }
+
+  /// A graph card owns each editable step exactly once, even when several
+  /// destinations consume the same platform-specific preparation steps.
+  struct Branch: Identifiable {
+    struct ID: Hashable {
+      let platform: PublishingPlatform
+      let rewriteID: UUID?
+    }
+    let id: ID
+    let steps: [WorkflowStepDefinition]
+    let isPrefix: Bool
+    var alias: String?
+    var platform: PublishingPlatform { id.platform }
+    var rewrite: WorkflowStepDefinition? { steps.last { $0.kind == .rewrite } }
+    var title: String {
+      if isPrefix { return "\(platform.displayName) · Shared" }
+      guard let alias else { return platform.displayName }
+      return "\(platform.displayName) · \(alias)"
+    }
+  }
+
+  static func branches(for platforms: [PublishingPlatform], in steps: [WorkflowStepDefinition]) -> [Branch] {
+    platforms.flatMap { platform -> [Branch] in
+      let posts = destinations(for: platform, in: steps)
+      var cards: [Branch] = []
+      if let first = posts.first, posts.count > 1 {
+        let prefix = first.steps.prefix { $0.id != first.rewriteID }
+        if !prefix.isEmpty {
+          cards.append(Branch(id: .init(platform: platform, rewriteID: nil), steps: Array(prefix), isPrefix: true))
+        }
+      }
+      for post in posts {
+        cards.append(Branch(id: .init(platform: platform, rewriteID: post.rewriteID),
+                            steps: posts.count > 1 ? Array(post.publishingSteps) : post.steps,
+                            isPrefix: false, alias: post.alias))
+      }
+      return cards
+    }
+  }
+
+  /// A split and the rewrite that starts a separate post are fixed boundaries.
+  /// Both drag and keyboard/menu moves must stay inside one card.
+  static func movableSteps(for step: WorkflowStepDefinition, in steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition] {
+    if let platform = step.branchPlatform {
+      let cards = branches(for: [platform], in: steps)
+      guard let card = cards.first(where: { $0.steps.contains(where: { $0.id == step.id }) }) else { return [] }
+      if cards.count > 1, let anchor = card.id.rewriteID {
+        return card.steps.filter { $0.id != anchor }
+      }
+      return card.steps
+    }
+    let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
+    return shared.split { $0.kind == .originalText || $0.kind == .splitByPlatform }
+      .first { group in group.contains { $0.id == step.id } }.map(Array.init) ?? []
+  }
+
+  static func reorderedGroup(moving id: UUID, to target: WorkflowStepDefinition,
+                             in steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition]? {
+    let movable = movableSteps(for: target, in: steps)
+    guard id != target.id, movable.contains(where: { $0.id == id }),
+          movable.contains(where: { $0.id == target.id }) else { return nil }
+    var group = steps.filter { $0.branchPlatform == target.branchPlatform }.sorted { $0.orderIndex < $1.orderIndex }
+    guard let from = group.firstIndex(where: { $0.id == id }),
+          let to = group.firstIndex(where: { $0.id == target.id }) else { return nil }
+    let moving = group.remove(at: from)
+    group.insert(moving, at: to)
+    for index in group.indices { group[index].orderIndex = index }
+    return group
+  }
+
+  /// Input edges carry text, references and media. Order edges also link steps
+  /// that start from the job input so that they run and rerun in display order.
+  static func deriveEdges(from steps: [WorkflowStepDefinition], orderOnly: Bool = false) -> [WorkflowEdge] {
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
     var edges: [WorkflowEdge] = []
-    for idx in 1..<shared.count {
-      let prev = shared[idx - 1]
+    for idx in shared.indices.dropFirst() {
       let curr = shared[idx]
+      let input = orderOnly || curr.usesPreviousOutput ? shared[idx - 1] : shared.first { $0.kind == .originalText }
+      guard let prev = input else { continue }
       edges.append(WorkflowEdge(fromStepID: prev.id, toStepID: curr.id, dataType: prev.kind.outputType))
     }
 
     let splitAnchor = shared.first(where: { $0.kind == .splitByPlatform }) ?? shared.last
     let branchPlatforms = Set(steps.compactMap(\.branchPlatform))
     for platform in PublishingPlatform.allCases where branchPlatforms.contains(platform) {
-      let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
-      guard let first = branch.first else { continue }
-      if let anchor = splitAnchor {
-        edges.append(WorkflowEdge(fromStepID: anchor.id, toStepID: first.id, dataType: anchor.kind.outputType))
-      }
-      for idx in 1..<branch.count {
-        let prev = branch[idx - 1]
-        let curr = branch[idx]
-        edges.append(WorkflowEdge(fromStepID: prev.id, toStepID: curr.id, dataType: prev.kind.outputType))
+      var connected = Set<UUID>()
+      for destination in destinations(for: platform, in: steps) {
+        var previous = splitAnchor
+        for step in destination.steps {
+          let input = orderOnly || step.usesPreviousOutput ? previous : splitAnchor
+          if let parent = input, connected.insert(step.id).inserted {
+            edges.append(WorkflowEdge(fromStepID: parent.id, toStepID: step.id, dataType: parent.kind.outputType))
+          }
+          previous = step
+        }
       }
     }
     return edges
+  }
+}
+
+/// Rough lengths for rendered and agent-made videos. The agent treats them as targets.
+enum VideoLength: String, CaseIterable, Identifiable, Sendable {
+  case short, medium, long, custom
+  var id: Self { self }
+
+  var seconds: Int? {
+    switch self {
+    case .short: 15
+    case .medium: 30
+    case .long: 60
+    case .custom: nil
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .short: String(localized: "Short")
+    case .medium: String(localized: "Medium")
+    case .long: String(localized: "Long")
+    case .custom: String(localized: "Custom length")
+    }
+  }
+
+  var detail: String? { seconds.map { String(localized: "About \($0) seconds") } }
+
+  init(seconds: Int) {
+    self = Self.allCases.first { $0.seconds == seconds } ?? .custom
   }
 }

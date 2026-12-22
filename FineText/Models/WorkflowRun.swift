@@ -5,6 +5,7 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
   case idle
   case running
   case paused
+  case stopped
   case needsReview
   case completed
   case interrupted
@@ -15,6 +16,7 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     case .idle: "Ready"
     case .running: "Running"
     case .paused: "Paused"
+    case .stopped: "Stopped"
     case .needsReview: "Needs Review"
     case .completed: "Completed"
     case .interrupted: "Interrupted"
@@ -78,6 +80,23 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
 
   func result(for stepID: UUID) -> StepResult? {
     stepResults.first { $0.stepID == stepID }
+  }
+
+  var retryableFailures: [StepResult] {
+    stepResults.filter { $0.state == .failed && canRerunStep($0.stepID) }
+  }
+
+  /// Reruns start with saved input and never restart earlier prerequisites.
+  func canRerunStep(_ id: UUID) -> Bool {
+    guard let target = result(for: id), activeSteps.contains(where: { $0.id == id }),
+          target.state != .running else { return false }
+    if target.state == .needsVerification || target.state == .interrupted {
+      guard target.stepKind != .sendEmail,
+            target.externalJobID != nil || target.generationLocation == .local else { return false }
+    }
+    return frozenEdges.filter { $0.toStepID == id }.allSatisfy { edge in
+      result(for: edge.fromStepID)?.state == .completed
+    }
   }
 
   var completedStepCount: Int {
