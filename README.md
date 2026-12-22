@@ -36,6 +36,14 @@ To remove the standalone CLI, finish any active sessions and choose **Manage Fil
 
 Flows and video refinement use the CLI over standard input and output. The editor can stay closed. FineText finds existing `.rxfilmstudio` projects by ID in the top level of **Movies**. Keep the original package there to edit a composition or recover a job. Use **Show Project in Finder** to locate it.
 
+Right-click an editable **Generate Video** step and choose **Translate Video Project**. Select the target language and a text model in the inspector. Choose any combination of **Remotion text**, **Captions (SRT)** and **Narration and script**. All three start selected. FineText creates a separate composition in the same project and keeps the original music and cutaways. Captions keep their cue times. Selecting narration translates the script for subsequent steps and re-records any existing voice using Film Studio credits.
+
+In a Flow, select **Generate Video** and choose **Video model** for cloud footage or **Remotion video** for an editable template or agent design. The video and music pickers list Film Studio models. **Generate Narrative** chooses a script writer from your text models and agents. **Generate Narration** chooses a speech provider. For an agent-designed Remotion video, enable Music or Narration to configure that track.
+
+For **Remotion video**, choose **Length → Custom length** and enter seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Agent designs can grow to fit narration. Cloud clips use the durations supported by the selected video model.
+
+**Auto · Agent decides** selects a compatible option at run time. The choosing agent defaults to your last rewrite model. For audio, the directing agent makes the choice when enabled. **Film Studio default** leaves the choice to Film Studio without asking an agent.
+
 Local renders work offline. For cloud generation, sign in under **Settings → Flowcy**. Film Studio uses `https://flowcy.dev` in both Debug and Release. Cloud requests use Flowcy credits.
 
 For a headless integration test, set `FINETEXT_CLI_FIXTURE` to a directory containing the signed release files `filmstudio-core.json` and `filmstudio-core-macos-arm64.zip`, then run `python3 scripts/test-studio.py`. The test installs into a temporary folder, creates a film, checks frames and renders an MP4. To test generation and interrupted video recovery without spending credits, also set `FINETEXT_CLI_FLOWCY_FIXTURE` to the Film Studio checkout’s `scripts/test-filmstudio-flowcy.py`. This starts a loopback server and checks that recovery never submits the video twice.

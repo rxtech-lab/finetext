@@ -66,10 +66,10 @@ extension Workspace {
     didSet {
       switch selectedDestination {
       case .drafts:
-        selections.usingFlows = false
+        selections.editor = .drafts
         selections.drafts.workflowID = activeDraft?.selectedWorkflowID
       case .flows:
-        selections.usingFlows = true
+        selections.editor = .flows
       default:
         break
       }
@@ -134,6 +134,18 @@ extension Workspace {
       evidence: .live { Keychain.get(account: EvidenceClient.keyAccount) },
       rewritePresets: { step in
         workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
+      },
+      narrativeModels: { [weak workspace] in
+        guard let store = workspace?.providers else { return [] }
+        let sources = [ProviderStore.flowcyProvider] + store.textAgents + store.providers
+        var seen = Set<ModelRef>()
+        return (sources.map(\.id) + [Provider.localID]).flatMap { id in
+          store.models(for: id, kind: .text).compactMap { model -> NarrativeModel? in
+            let ref = ModelRef(providerID: id, modelID: model.id)
+            guard store.isAvailable(ref), seen.insert(ref).inserted else { return nil }
+            return NarrativeModel(ref: ref, name: store.displayName(ref))
+          }
+        }
       },
       textGenerator: { [weak workspace] prompt, modelRef in
         guard let workspace else { return ("", nil, nil) }
@@ -249,6 +261,10 @@ extension Workspace {
 
   func selectFlowDraft(_ draft: ContentDraft) {
     selections.selectFlowDraft(draft)
+  }
+
+  func selectComposerDraft(_ draft: ContentDraft) {
+    selections.selectComposerDraft(draft)
   }
 
   func selectAgentDraft(_ draft: ContentDraft) {
@@ -415,6 +431,7 @@ extension Workspace {
     }
     reloadAll()
     if selections.flows.workflowID == workflow.id { selections.flows.workflowID = activeWorkflows.first?.id }
+    if selections.composer.workflowID == workflow.id { selections.composer.workflowID = activeWorkflows.first?.id }
     if selections.drafts.workflowID == workflow.id { selections.drafts.workflowID = activeWorkflows.first?.id }
     showOverlay("Removed “\(workflow.name)” from library", symbol: "trash")
   }
@@ -669,7 +686,19 @@ extension Workspace {
 
   // MARK: - Media Import
 
+  var mediaDraft: ContentDraft? {
+    get { drafts.first { $0.id == selections.mediaDraftID } }
+    set { selections.mediaDraftID = newValue?.id }
+  }
+
+  var libraryAssets: [MediaAsset] {
+    guard let id = selections.mediaDraftID else { return mediaAssets }
+    return mediaAssets.filter { $0.draftID == id }
+  }
+
   func importMediaFile() {
+    let draft = selectedDestination == .mediaLibrary ? mediaDraft : activeDraft
+    let run = runs.first { $0.id == draft?.latestRunID && $0.draftID == draft?.id }
     let panel = NSOpenPanel()
     panel.allowsMultipleSelection = true
     panel.canChooseDirectories = false
@@ -685,8 +714,8 @@ extension Workspace {
           : (["wav", "mp3", "m4a", "aac", "flac"].contains(ext) ? .audio : .image)
         let mime = kind == .video ? "video/mp4" : (kind == .audio ? "audio/wav" : "image/png")
         let asset = MediaAsset(
-          draftID: activeDraft?.id,
-          runID: activeRun?.id,
+          draftID: draft?.id,
+          runID: run?.id,
           kind: kind,
           title: url.lastPathComponent,
           relativeFilePath: stored.relativePath,
@@ -750,6 +779,20 @@ extension Workspace {
 
   // MARK: - Analytics & Insights
 
+  var analyticsDraft: ContentDraft? {
+    get { drafts.first { $0.id == selections.analyticsDraftID } }
+    set { selections.analyticsDraftID = newValue?.id }
+  }
+
+  var analyticsPosts: [PublishedPost] {
+    guard let id = selections.analyticsDraftID else { return publishedPosts }
+    return publishedPosts.filter { $0.draftID == id }
+  }
+
+  var analyticsReports: [InsightReport] {
+    insightReports.filter { $0.draftID == selections.analyticsDraftID }
+  }
+
   func deletePublishedPost(_ post: PublishedPost) -> Bool {
     do {
       // Preserve unrelated edits before starting the deletion transaction.
@@ -766,9 +809,9 @@ extension Workspace {
     }
   }
 
-  func refreshAllPublishedAnalytics(manual: Bool = true) async {
+  func refreshPublishedAnalytics(manual: Bool = true) async {
     showOverlay("Refreshing analytics snapshots…", symbol: "arrow.clockwise", isWorking: true)
-    let count = await performanceService.refreshDuePosts(posts: publishedPosts, accounts: accounts, manual: manual)
+    let count = await performanceService.refreshDuePosts(posts: analyticsPosts, accounts: accounts, manual: manual)
     reloadAll()
     showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")", symbol: "checkmark.circle")
   }
@@ -798,12 +841,13 @@ extension Workspace {
       question: question,
       posts: publishedPosts,
       workflows: workflows,
+      draftID: selections.analyticsDraftID,
       platformFilter: platformFilter,
       daysWindow: daysWindow,
       modelMode: modelMode,
       modelName: modelName,
       conversationID: conversationID,
-      history: insightReports.filter { ($0.conversationID ?? $0.id) == conversationID }
+      history: analyticsReports.filter { ($0.conversationID ?? $0.id) == conversationID }
         .prefix(4).reversed().map { "\($0.question) — \($0.dashboard?.answer ?? $0.findingHeadline)" }
         .joined(separator: "\n"),
       cloudSummaryGenerator: cloudGenerator

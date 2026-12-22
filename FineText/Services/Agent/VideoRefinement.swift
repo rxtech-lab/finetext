@@ -123,7 +123,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
   // MARK: - Tools
 
   func tools(host: any StudioAgentInteractionHost) -> [AnyAgentTool] {
-    let seconds: JSONValue = .object(["type": .string("integer"), "description": .string("New film length, 1-300. Omit to keep it.")])
+    let seconds: JSONValue = .object(["type": .string("integer"), "description": .string("New film length in positive whole seconds. Omit to keep it.")])
     let remove: JSONValue = .object(["type": .string("boolean"), "description": .string("Remove this track instead.")])
     return [
       tool("get_video", "Read the composition source, size, duration, frame rate, narration script and music.", [:], [], .readOnly) { refinement, _ in try await refinement.read() },

@@ -33,8 +33,9 @@ struct FilmStudioClip: Sendable {
   var brief: String?
   /// Generated scores are 30 or 60 seconds long. Repeat them under a longer agent film.
   var loops = false
-  /// Timed captions saved with narration that was written for the film.
+  /// Timed SRT for this audio or localized picture.
   var captions: String?
+  var assetID: UUID?
   var isCutaway: Bool { kind == .image || (kind == .video && sourceID.hasPrefix("video:")) }
 }
 
@@ -134,7 +135,7 @@ actor LocalVideoRenderQueue {
 protocol FilmStudioTransport: Sendable {
   func isInstalled() -> Bool
   func checkConnection() async throws
-  func videoModels(refresh: Bool) async throws -> [FilmVideoModel]
+  func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel]
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String]
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws
 }
@@ -185,10 +186,10 @@ final class FilmStudioClient: Sendable {
     return FilmStudioDocument(id: filmID, title: raw["name"] ?? raw["title"] ?? "", path: path)
   }
 
-  private func createItem(_ kind: String, in film: FilmStudioDocument, fields: [String: any Sendable]) async throws -> (id: String, source: String?) {
+  private func createItem(_ kind: String, in film: FilmStudioDocument, name: String? = nil, fields: [String: any Sendable]) async throws -> (id: String, source: String?) {
     try Task.checkCancellation()
     let created = try await transport.callTool(name: "footage_create", arguments: [
-      "film": film.id, "kind": kind, "name": "FineText " + kind.capitalized
+      "film": film.id, "kind": kind, "name": name ?? ("FineText " + kind.capitalized)
     ])
     guard let id = created["id"], !id.isEmpty else { throw FilmStudioError.toolError("Missing Film Studio item ID.") }
     let saved = try await transport.callTool(name: "footage_update", arguments: [
@@ -199,6 +200,11 @@ final class FilmStudioClient: Sendable {
             saved["generationLocation"] == "cloud", saved["googleAspectRatio"] == fields["googleAspectRatio"] as? String,
             saved["googleDuration"].flatMap(Int.init) == fields["googleDuration"] as? Int else {
         throw FilmStudioError.toolError("Film Studio didn’t accept the selected video settings. Refresh the model list.")
+      }
+    }
+    for key in ["subscriptionModel", "provider"] {
+      if let selected = fields[key] as? String, saved[key] != selected {
+        throw FilmStudioError.toolError("Film Studio didn’t accept the selected \(kind) generator. Refresh models or update the CLI.")
       }
     }
     return (id, saved["sourceId"] ?? created["sourceId"])
@@ -226,15 +232,19 @@ final class FilmStudioClient: Sendable {
       width: result["width"].flatMap(Int.init), height: result["height"].flatMap(Int.init))
   }
 
-  func videoModels(refresh: Bool = false) async throws -> [FilmVideoModel] {
-    let models = try await transport.videoModels(refresh: refresh)
+  func videoModels(refresh: Bool = false) async throws -> [FilmGenerationModel] {
+    try await models(for: .video, refresh: refresh)
+  }
+
+  func models(for capability: FilmModelCapability, refresh: Bool = false) async throws -> [FilmGenerationModel] {
+    let models = try await transport.models(for: capability, refresh: refresh)
     guard !models.isEmpty else {
-      throw FilmStudioError.toolError("No video models available. Check your Flowcy sign-in and refresh.")
+      throw FilmStudioError.toolError("No \(capability.rawValue) models available. Check your Flowcy sign-in and refresh.")
     }
     return models
   }
 
-  func generateModelVideo(filmID: String?, model: FilmVideoModel, prompt: String,
+  func generateModelVideo(filmID: String?, model: FilmGenerationModel, prompt: String,
                           aspect: String, seconds: Int,
                           checkpoint: StepExecutionInput.VideoCheckpoint?) async throws -> FilmStudioMediaResponse {
     let film = try await document(filmID, canCreate: true)
@@ -269,9 +279,9 @@ final class FilmStudioClient: Sendable {
   /// Save the composition in Film Studio and compile it. Pass `replacing` to correct an earlier
   /// attempt in place, so a rejected draft never leaves extra items in the project.
   func stage(_ composition: FilmStudioComposition, filmID: String?, audio: [FilmStudioClip] = [],
-             replacing previous: FilmStudioClip? = nil) async throws -> FilmStudioClip {
+             replacing previous: FilmStudioClip? = nil, translationTitle: String? = nil) async throws -> FilmStudioClip {
     let film = try await document(previous?.filmID ?? filmID,
-                                  canCreate: previous == nil && composition.cuts.isEmpty && audio.isEmpty)
+                                  canCreate: previous == nil && translationTitle == nil && composition.cuts.isEmpty && audio.isEmpty)
     let fields: [String: any Sendable] = [
       "prompt": composition.instructions, "text": composition.script,
       "durationSeconds": composition.seconds, "compositionWidth": composition.width,
@@ -285,7 +295,7 @@ final class FilmStudioClient: Sendable {
         "film": film.id, "footage_id": Self.itemID(source), "fields": fields
       ])
     } else {
-      let item = try await createItem("remotion", in: film, fields: fields)
+      let item = try await createItem("remotion", in: film, name: translationTitle, fields: fields)
       guard let created = item.source, created.hasPrefix("remotion:") else {
         throw FilmStudioError.toolError("Film Studio didn’t return a Remotion timeline source.")
       }
@@ -335,14 +345,20 @@ final class FilmStudioClient: Sendable {
       throw FilmStudioError.toolError("Film Studio returned an incomplete composition.")
     }
     let seconds = item["durationSeconds"].flatMap(Double.init) ?? video.duration ?? 10
-    return EditableComposition(video: video, source: source, width: width, height: height,
-      fps: item["compositionFps"].flatMap(Int.init) ?? 30, seconds: max(1, Int(seconds.rounded())))
+    let fps = item["compositionFps"].flatMap(Int.init) ?? 30
+    guard let length = Int(exactly: seconds.rounded()), VideoLength.validSeconds.contains(length),
+          fps > 0, length <= Int.max / fps else {
+      throw FilmStudioError.invalidComposition("Invalid composition duration or frame rate.")
+    }
+    return EditableComposition(video: video, source: source, width: width, height: height, fps: fps, seconds: length)
   }
 
   /// Save an edit only if it compiles. Otherwise restore the version that works.
   func save(_ code: String, seconds: Int, allows3D: Bool, in current: EditableComposition,
             visuals: [FilmStudioClip]) async throws {
-    guard (1...300).contains(seconds) else { throw FilmStudioError.invalidComposition("Choose a duration from 1 to 300 seconds.") }
+    guard VideoLength.validSeconds.contains(seconds), current.fps > 0, seconds <= Int.max / current.fps else {
+      throw FilmStudioError.invalidComposition("Enter a valid duration in positive whole seconds.")
+    }
     try MotionSource.check(code, allows3D: allows3D)
     let cuts = try MotionCut.read(source: current.source, visuals: visuals, seconds: Double(seconds))
     let source = try MotionSource.assemble(code, width: current.width, height: current.height, fps: current.fps,
@@ -502,9 +518,9 @@ final class FilmStudioClient: Sendable {
     }
   }
 
-  private func generateAsset(_ kind: String, filmID: String?, fields: [String: any Sendable]) async throws -> FilmStudioMediaResponse {
+  private func generateAsset(_ kind: String, filmID: String?, canCreateFilm: Bool = true, fields: [String: any Sendable]) async throws -> FilmStudioMediaResponse {
     let tool = kind + "_generate"
-    let film = try await document(filmID, canCreate: true)
+    let film = try await document(filmID, canCreate: canCreateFilm)
     let (id, _) = try await createItem(kind, in: film, fields: fields)
     try Task.checkCancellation()
     let take = try await transport.callTool(name: tool, arguments: ["film": film.id, "footage_id": id])
@@ -518,19 +534,28 @@ final class FilmStudioClient: Sendable {
     try await generateAsset("image", filmID: filmID, fields: ["prompt": prompt, "googleAspectRatio": aspectRatio])
   }
 
-  func generateNarration(filmID: String?, script: String, instructions: String) async throws -> FilmStudioMediaResponse {
+  func generateNarration(filmID: String?, script: String, instructions: String, provider: SpeechProvider? = nil,
+                         canCreateFilm: Bool = true) async throws -> FilmStudioMediaResponse {
     let speaker = UUID().uuidString
-    return try await generateAsset("narration", filmID: filmID, fields: [
+    var fields: [String: any Sendable] = [
       "speakers": [["id": speaker, "displayName": "Narrator"]],
       "paragraphs": [["speakerId": speaker, "content": script]], "sceneDescription": instructions
-    ])
+    ]
+    fields["provider"] = provider?.rawValue
+    var response = try await generateAsset("narration", filmID: filmID, canCreateFilm: canCreateFilm, fields: fields)
+    response.modelID = response.modelID ?? provider?.rawValue
+    return response
   }
 
-  func generateMusic(filmID: String?, prompt: String, durationSeconds: Int) async throws -> FilmStudioMediaResponse {
-    try await generateAsset("music", filmID: filmID, fields: [
+  func generateMusic(filmID: String?, prompt: String, durationSeconds: Int, modelID: String? = nil) async throws -> FilmStudioMediaResponse {
+    var fields: [String: any Sendable] = [
       "inputMode": "Prompt", "promptText": prompt, "generationType": "Instrumental",
       "musicLength": durationSeconds > 30 ? "1:00" : "0:30"
-    ])
+    ]
+    fields["subscriptionModel"] = modelID
+    var response = try await generateAsset("music", filmID: filmID, fields: fields)
+    response.modelID = response.modelID ?? modelID
+    return response
   }
 
   /// Native AVFoundation local fallback compositor combining video + optional narration + optional music into a playable `.mov`/`.mp4` file.

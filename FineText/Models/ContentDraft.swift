@@ -84,7 +84,7 @@ import SwiftData
   }
 }
 
-/// Session-only selections. Composer and Agent follow the last editor visited.
+/// Session-only selections. Composer follows the last editor until it picks its own draft.
 struct StudioDraftSelections {
   struct Selection {
     var draftID: UUID?
@@ -93,14 +93,32 @@ struct StudioDraftSelections {
 
   var drafts = Selection()
   var flows = Selection()
-  var usingFlows = false
+  var composer = Selection()
+  var mediaDraftID: UUID?
+  var analyticsDraftID: UUID?
+  enum Editor { case drafts, flows, composer }
+  var editor: Editor = .drafts
 
   var active: Selection {
-    get { usingFlows ? flows : drafts }
-    set {
-      if usingFlows { flows = newValue }
-      else { drafts = newValue }
+    get {
+      switch editor {
+      case .drafts: drafts
+      case .flows: flows
+      case .composer: composer
+      }
     }
+    set {
+      switch editor {
+      case .drafts: drafts = newValue
+      case .flows: flows = newValue
+      case .composer: composer = newValue
+      }
+    }
+  }
+
+  mutating func selectComposerDraft(_ draft: ContentDraft) {
+    composer = Selection(draftID: draft.id, workflowID: draft.selectedWorkflowID)
+    editor = .composer
   }
 
   mutating func selectDraft(_ draft: ContentDraft) {
@@ -117,6 +135,15 @@ struct StudioDraftSelections {
     let first = available.first
     if !available.contains(where: { $0.id == drafts.draftID }) {
       drafts = Selection(draftID: first?.id, workflowID: first?.selectedWorkflowID)
+    }
+    if !available.contains(where: { $0.id == composer.draftID }) {
+      composer = drafts
+    }
+    if !available.contains(where: { $0.id == mediaDraftID }) {
+      mediaDraftID = nil
+    }
+    if !available.contains(where: { $0.id == analyticsDraftID }) {
+      analyticsDraftID = nil
     }
     if !available.contains(where: { $0.id == flows.draftID }) {
       flows.draftID = first?.id

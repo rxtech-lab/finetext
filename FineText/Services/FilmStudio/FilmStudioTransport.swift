@@ -242,17 +242,17 @@ struct LiveFilmStudioTransport: FilmStudioTransport {
     }
   }
 
-  func videoModels(refresh: Bool) async throws -> [FilmVideoModel] {
+  func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel] {
     try await session(cloud: true) { rpc in
-      guard let rows = try rpc.call("models.list", ["capability": "video"])["models"] as? [Fields] else {
-        throw FilmStudioError.cliUnavailable("Missing video model catalog.")
+      guard let rows = try rpc.call("models.list", ["capability": capability.rawValue])["models"] as? [Fields] else {
+        throw FilmStudioError.cliUnavailable("Missing \(capability.rawValue) model catalog.")
       }
       return try rows.map { row in
         var model = row
         let estimate = row["estimate"] as? Fields
         model["creditsPerUnit"] = estimate?["pointsPerUnit"]
         model["unit"] = estimate?["unit"]
-        return try JSONDecoder().decode(FilmVideoModel.self, from: JSONSerialization.data(withJSONObject: model))
+        return try JSONDecoder().decode(FilmGenerationModel.self, from: JSONSerialization.data(withJSONObject: model))
       }
     }
   }

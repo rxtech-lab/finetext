@@ -146,8 +146,8 @@ struct ComposerView: View {
     } actions: {
       if studio.activeDraft == nil {
         Button("Browse Drafts") { studio.selectedDestination = .drafts }
-      } else if studio.activeRun != nil {
-        Button("Open Flows") { studio.selectedDestination = .flows }
+      } else if let draft = studio.activeDraft, let run = studio.activeRun {
+        Button("Open Flows") { studio.openFlow(for: draft, workflowID: run.workflowID) }
       } else {
         Button("Edit Draft") { if let draft = studio.activeDraft { studio.editDraft(draft) } }
         Button("Create Sample Posts") { seedQuickCompositionsFromActiveDraft() }
@@ -722,7 +722,10 @@ struct ComposerView: View {
           guard let plan else { return }
           if plan.copiesTextToClipboard && !plan.composedText.isEmpty {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(plan.composedText, forType: .string)
+            guard NSPasteboard.general.setString(plan.composedText, forType: .string) else {
+              studio.showOverlay("Couldn’t copy the caption. Try again.", symbol: "exclamationmark.triangle", isError: true)
+              return
+            }
           }
           guard NSWorkspace.shared.open(plan.url) else {
             studio.showOverlay("Couldn’t open \(comp.destinationName) in your browser", symbol: "exclamationmark.triangle", isError: true)
@@ -730,7 +733,8 @@ struct ComposerView: View {
           }
           studio.showOverlay(plan.openedMessage, symbol: "safari")
         } label: {
-          Label(comp.publishURL == nil ? "Share to \(comp.destinationName)" : "Copy & Open \(comp.destinationName)", systemImage: "arrow.up.right.square")
+          let copyAndOpen = comp.publishURL != nil || (comp.platform == .x && plan?.copiesTextToClipboard == true)
+          Label(copyAndOpen ? "Copy & Open \(comp.destinationName)" : "Share to \(comp.destinationName)", systemImage: "arrow.up.right.square")
             .lineLimit(1)
         }
         .buttonStyle(.borderedProminent)

@@ -12,7 +12,6 @@ struct FlowsView: View {
   @State private var hasUnsavedChanges = false
 
   // Sheets
-  @State private var showDraftPicker = false
   @State private var showCreateFlowSheet = false
   @State private var insertion: StepInsertion?
   @State private var aliasTarget: WorkflowGraphBuilder.Branch?
@@ -66,18 +65,6 @@ struct FlowsView: View {
       } else {
         flowEditorWorkspace
       }
-    }
-    .toolbar(removing: .title)
-    .toolbar {
-      ToolbarItem(placement: .navigation) {
-        draftPickerButton
-      }
-    }
-    .sheet(isPresented: $showDraftPicker) {
-      NavigationStack {
-        FlowDraftPickerSheet()
-      }
-      .frame(width: 540, height: 460)
     }
     .onAppear { loadStepsFromSelectedWorkflow() }
     .onChange(of: studio.selectedWorkflow?.id) { loadStepsFromSelectedWorkflow() }
@@ -241,27 +228,6 @@ struct FlowsView: View {
     } message: { _ in
       Text("This removes the flow from future selection while preserving existing drafts and published posts.")
     }
-  }
-
-  private var draftPickerButton: some View {
-    let title = studio.activeDraft?.displayTitle ?? "No drafts"
-    return Button {
-      showDraftPicker = true
-    } label: {
-      HStack(spacing: 7) {
-        Image(systemName: "magnifyingglass")
-        Text(title)
-          .lineLimit(1)
-          .frame(maxWidth: 190, alignment: .leading)
-        Image(systemName: "chevron.down")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.secondary)
-      }
-    }
-    .disabled(studio.drafts.isEmpty || studio.isExecutingFlow)
-    .help(studio.drafts.isEmpty ? "Create a draft to use with this flow" : "Choose input draft · \(title)")
-    .accessibilityLabel("Flow draft")
-    .accessibilityValue(title)
   }
 
   private var editorRun: WorkflowRun? {
@@ -669,6 +635,11 @@ struct FlowsView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .lineLimit(1)
+        } else if step.kind == .generateNarrative && step.agentChoosesNarrative == true {
+          Text("Agent decides").font(.caption).foregroundStyle(.secondary)
+        } else if step.kind.isAudioStep, let choice = step.audioSelection {
+          Text(choice == WorkflowStepDefinition.automaticModel ? "Agent decides" : choice)
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         } else if let model = step.modelRef, step.kind.modelKind != nil {
           Text(providers.displayName(model))
             .font(.caption)
@@ -794,6 +765,12 @@ struct FlowsView: View {
         }
       }
     } else {
+      if step.isEditableVideo {
+        Button("Translate Video Project…", systemImage: StepKind.translateVideo.symbolName) {
+          insertStep(kind: .translateVideo, dependsOnPrevious: true,
+                     at: StepInsertion(branch: step.branchPlatform, after: step.id, cardTitle: card?.title))
+        }
+      }
       Button("Add Step After…", systemImage: "plus") {
         insertion = StepInsertion(branch: step.branchPlatform, after: step.id, cardTitle: card?.title)
       }
@@ -916,27 +893,25 @@ struct FlowsView: View {
 
         let outputIDs = Set(editorRun?.result(for: step.id)?.outputMediaAssetIDs ?? [])
         let allMedia = studio.mediaAssets.filter { outputIDs.contains($0.id) }
-        // Keep the main video visible while scrolling through its generation or export settings.
-        // An agent film also saves its voice and score, which stay in the form below.
-        let mainVideo = step.kind == .generateVideo || step.kind == .compose
+        // Show the final video first, leaving any voice and score in Media Output.
+        let mainVideo = step.kind.outputType == .video || step.kind == .compose
           ? allMedia.first { $0.kind.isVideoCompatible && $0.id == editorRun?.result(for: step.id)?.outputMediaAssetIDs.last } : nil
         let media = allMedia.filter { $0.id != mainVideo?.id }
-        if let mainVideo {
-          VStack(alignment: .leading, spacing: 8) {
-            StepMediaOutput(assets: [mainVideo])
-            if let used = editorRun?.frozenSteps.first(where: { $0.id == step.id }),
-               used.configurationFingerprint != step.configurationFingerprint {
-              Label("This video uses earlier settings (\(used.videoLabel)). Rerun to apply your changes.", systemImage: "clock.arrow.circlepath")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-          }
-          .padding(.horizontal, 18)
-          .padding(.top, 14)
-        }
 
         Form {
+          if let mainVideo {
+            Section {
+              StepMediaOutput(assets: [mainVideo])
+              if let used = editorRun?.frozenSteps.first(where: { $0.id == step.id }),
+                 used.configurationFingerprint != step.configurationFingerprint {
+                Label("This video uses earlier settings (\(used.videoLabel)). Rerun to apply your changes.", systemImage: "clock.arrow.circlepath")
+                  .font(.caption)
+                  .foregroundStyle(.orange)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+          }
+
           if step.kind == .rewrite, let platform = step.branchPlatform {
             Section("Composer destination") {
               LabeledContent("Alias", value: step.alias ?? platform.displayName)
@@ -949,14 +924,22 @@ struct FlowsView: View {
           if let parent = WorkflowGraphBuilder.deriveEdges(from: draftSteps, orderOnly: true).first(where: { $0.toStepID == step.id }),
              let previous = draftSteps.first(where: { $0.id == parent.fromStepID }), previous.kind != .splitByPlatform {
             Section("Step input") {
-              StepDependencyToggle(previous: previous, branch: step.branchPlatform, depends: Binding(
-                get: { step.usesPreviousOutput },
-                set: { value in
-                  guard let index = draftSteps.firstIndex(where: { $0.id == step.id }) else { return }
-                  draftSteps[index].dependsOnPrevious = value
-                  hasUnsavedChanges = true
+              if step.kind == .translateVideo {
+                if previous.isEditableVideo {
+                  Label(previous.displayLabel, systemImage: previous.kind.symbolName)
+                } else {
+                  Text(WorkflowValidationError.invalidVideoInput.localizedDescription).foregroundStyle(.orange)
                 }
-              ))
+              } else {
+                StepDependencyToggle(previous: previous, branch: step.branchPlatform, depends: Binding(
+                  get: { step.usesPreviousOutput },
+                  set: { value in
+                    guard let index = draftSteps.firstIndex(where: { $0.id == step.id }) else { return }
+                    draftSteps[index].dependsOnPrevious = value
+                    hasUnsavedChanges = true
+                  }
+                ))
+              }
             }
           }
 
@@ -1037,7 +1020,7 @@ struct FlowsView: View {
       rerunButton(step: step, result: result, run: run)
         .buttonStyle(.bordered)
     }
-    if step.kind == .generateVideo, !step.usesVideoModel { refineButton(step) }
+    if step.isEditableVideo { refineButton(step) }
   }
 
   private func rerunButton(step: WorkflowStepDefinition, result: StepResult, run: WorkflowRun) -> some View {
@@ -1090,8 +1073,14 @@ struct FlowsView: View {
         }
       }
 
-      if step.usesVideoModel, let model = result.modelID {
-        LabeledContent("Video model", value: model).font(.caption)
+      if let model = result.modelID {
+        if step.usesVideoModel {
+          LabeledContent("Video model", value: model).font(.caption)
+        } else if step.kind.isAudioStep {
+          LabeledContent(step.isMusic ? "Music model" : "Narration", value: model).font(.caption)
+        } else if step.kind == .generateNarrative {
+          LabeledContent("Script model", value: model).font(.caption)
+        }
       }
 
       if let error = result.errorMessage {
@@ -1325,9 +1314,9 @@ struct FlowsView: View {
         return
       }
     }
-    if kind == .translate {
+    if kind.isTranslation {
       step.targetLanguageCode = "ja"
-      step.title = "Translate → Japanese"
+      step.title = step.displayLabel
     }
     if kind == .splitByPlatform {
       step.splitPlatforms = resolvedBranchPlatforms.isEmpty ? [.x, .linkedin, .youtube] : resolvedBranchPlatforms
@@ -1393,74 +1382,6 @@ struct FlowsView: View {
     case .failed: .red
     case .waiting, .skipped: .secondary
     }
-  }
-}
-
-private struct FlowDraftPickerSheet: View {
-  @Environment(StudioController.self) private var studio
-  @Environment(\.dismiss) private var dismiss
-  @State private var searchText = ""
-
-  var body: some View {
-    let query = searchText.trimmed
-    let drafts = query.isEmpty ? studio.drafts : studio.drafts.filter {
-      $0.displayTitle.localizedStandardContains(query) || $0.originalText.localizedStandardContains(query)
-    }
-    let currentID = studio.activeDraft?.id
-
-    VStack(spacing: 0) {
-      LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
-        List(drafts) { draft in
-          Button {
-            choose(draft)
-          } label: {
-            HStack(spacing: 12) {
-              VStack(alignment: .leading, spacing: 4) {
-                Text(draft.displayTitle)
-                  .font(.headline)
-                let preview = draft.plainText.trimmed
-                Text(preview.isEmpty ? "Empty draft" : preview)
-                  .foregroundStyle(.secondary)
-              }
-              .lineLimit(1)
-              Spacer()
-              Text(draft.updatedAt, format: .relative(presentation: .named))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-              Image(systemName: "checkmark")
-                .foregroundStyle(.tint)
-                .opacity(draft.id == currentID ? 1 : 0)
-                .accessibilityHidden(true)
-            }
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityAddTraits(draft.id == currentID ? .isSelected : [])
-        }
-        .disabled(studio.isExecutingFlow)
-        .overlay {
-          if drafts.isEmpty { ContentUnavailableView.search(text: query) }
-        }
-      }
-      .onSubmit {
-        if let draft = drafts.first { choose(draft) }
-      }
-      Divider()
-      HStack {
-        Spacer()
-        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-      }
-      .padding()
-    }
-    .frame(maxHeight: .infinity)
-    .navigationTitle("Choose Draft")
-  }
-
-  private func choose(_ draft: ContentDraft) {
-    guard !studio.isExecutingFlow else { return }
-    studio.selectFlowDraft(draft)
-    dismiss()
   }
 }
 
@@ -1691,17 +1612,33 @@ private struct StepConfiguration: View {
     if let kind = step.kind.modelKind, step.filmStudioImage != true {
       Section {
         let textPurpose: Preferences.Purpose = step.kind == .translate ? .translate : .rewrite
-        StepModelPicker(
-          kind: kind, purpose: kind == .image ? .image : textPurpose,
-          selected: step.modelRef, inline: true, label: step.kind == .generateNarrative ? "Model or agent" : nil
-        ) { step.modelRef = $0 }
+        if step.kind == .generateNarrative {
+          let auto = step.agentChoosesNarrative == true
+          StepModelPicker(kind: .text, purpose: .rewrite, selected: auto ? nil : step.modelRef, inline: true,
+                          label: "Script model", agentChooses: auto, onAuto: {
+            if !auto { step.modelRef = nil }
+            step.agentChoosesNarrative = true
+          }) { ref in
+            step.agentChoosesNarrative = nil
+            step.modelRef = ref
+          }
+          if auto {
+            StepModelPicker(kind: .text, purpose: .rewrite, selected: step.modelRef, inline: true,
+                            label: "Choosing agent", defaultTitle: "Last rewrite model") { step.modelRef = $0 }
+          }
+        } else {
+          StepModelPicker(kind: kind, purpose: kind == .image ? .image : textPurpose,
+                          selected: step.modelRef, inline: true) { step.modelRef = $0 }
+        }
 
-        if step.kind == .translate {
+        if step.kind.isTranslation {
           Picker("Target language", selection: Binding(
             get: { step.targetLanguageCode ?? "ja" },
             set: {
-              step.targetLanguageCode = $0
-              step.title = "Translate → \(Language.named(code: $0).name)"
+              var updated = step
+              updated.targetLanguageCode = $0
+              updated.title = updated.displayLabel
+              step = updated
             }
           )) {
             ForEach(Language.all) { language in
@@ -1737,7 +1674,34 @@ private struct StepConfiguration: View {
       }
     }
 
-    if step.kind == .generateVideo {
+    if step.kind == .translateVideo {
+      Section {
+        ForEach(VideoTranslationPart.allCases, id: \.self) { part in
+          Toggle(part.title, isOn: Binding(
+            get: { step.translatedParts.contains(part) },
+            set: { selected in
+              var parts = step.translatedParts
+              if selected { parts.insert(part) } else { parts.remove(part) }
+              if !parts.isEmpty { step.translationParts = parts }
+            }
+          ))
+          .toggleStyle(.checkbox)
+          .disabled(step.translatedParts == [part])
+        }
+      } header: {
+        HStack {
+          Text("Translate")
+          Spacer()
+          Button("Select All") { step.translationParts = nil }
+            .buttonStyle(.link)
+            .disabled(step.translatedParts.count == VideoTranslationPart.allCases.count)
+        }
+      } footer: {
+        Text(step.translatedParts.contains(.narration)
+             ? "Re-recording existing narration uses Film Studio credits. Music stays unchanged."
+             : "Keeps the original voice and music.")
+      }
+    } else if step.kind == .generateVideo {
       VideoStepConfiguration(step: $step, siblings: siblings)
         .id(step.id)
     } else if step.kind.isAudioStep {
@@ -1748,13 +1712,26 @@ private struct StepConfiguration: View {
             Text("Music").tag(true)
           }
         }
+        if step.isMusic {
+          FilmModelPicker(capability: .music, selection: $step.musicModelID)
+        } else {
+          SpeechProviderPicker(selection: $step.speechProvider)
+        }
         Toggle("Use an agent for direction", isOn: Binding(get: { step.usesAudioAgent }, set: {
           step.directAudioWithAgent = $0
-          if !$0 { step.modelRef = nil }
+          if !$0 && !step.choosesAudioModel { step.modelRef = nil }
         }))
-        if step.usesAudioAgent {
+        .onChange(of: step.choosesAudioModel) { _, choosing in
+          if !choosing && !step.usesAudioAgent { step.modelRef = nil }
+        }
+        if step.usesAudioAgent || step.choosesAudioModel {
           StepModelPicker(kind: .text, purpose: .rewrite, selected: step.modelRef, inline: true,
-                          label: "Model or agent") { step.modelRef = $0 }
+                          label: step.usesAudioAgent ? "Directing agent" : "Choosing agent",
+                          defaultTitle: "Last rewrite model") { ref in
+            // A chooser alone should never turn on prompt writing for legacy steps.
+            step.directAudioWithAgent = step.usesAudioAgent
+            step.modelRef = ref
+          }
         }
         if step.isMusic {
           Stepper(value: Binding(get: { step.durationSeconds ?? 15 }, set: { step.durationSeconds = $0 }),
@@ -1765,9 +1742,12 @@ private struct StepConfiguration: View {
       } header: {
         Text("Film Studio")
       } footer: {
+        if step.choosesAudioModel {
+          Text(step.usesAudioAgent ? "The directing agent also chooses the generator." : "The agent chooses the generator and keeps your instructions unchanged.")
+        }
         Text(step.isMusic
-          ? "The agent can score the script with a music prompt. Film Studio generates a 30 or 60 second track."
-          : "The agent can direct tone and pacing. Film Studio speaks the script as written.")
+          ? "Film Studio generates a 30 or 60 second track."
+          : "Film Studio speaks the script as written.")
       }
     }
 
@@ -1806,6 +1786,8 @@ private struct StepConfiguration: View {
       } footer: {
         if step.usesVideoModel {
           Text("Describe the subject, action and camera movement. Film Studio receives these directions with the draft text.")
+        } else if step.kind == .translateVideo {
+          Text("Add terminology or style preferences for the selected parts.")
         } else if step.usesMotionAgent {
           Text("Describe scenes, movement, transitions and the pace of your story.")
         } else if step.kind == .generateVideo {
@@ -1847,13 +1829,8 @@ struct FilmRenderControls: View {
 }
 
 private struct VideoStepConfiguration: View {
-  private enum Creation { case template, agent, model }
-  @Environment(StudioController.self) private var studio
   @Binding var step: WorkflowStepDefinition
   let siblings: [WorkflowStepDefinition]
-  @State private var models: [FilmVideoModel] = []
-  @State private var loadError: String?
-  @State private var loading = false
   @State private var customLength = false
 
   private var hasNarrationStep: Bool { siblings.contains { $0.kind.isAudioStep && !$0.isMusic } }
@@ -1869,41 +1846,46 @@ private struct VideoStepConfiguration: View {
     updated.agentMotion = nil
     updated.generationLocation = updated.effectiveLocation
     updated.modelRef = nil
-    if !updated.videoDurations.contains(updated.videoSeconds) { updated.durationSeconds = 8 }
+    if !updated.supportsVideoDuration { updated.durationSeconds = 8 }
     if !updated.videoAspects.contains(updated.videoAspect) { updated.aspectRatio = nil }
     step = updated
   }
 
   var body: some View {
     Section {
-      Picker("Create with", selection: Binding<Creation>(
-        get: { step.usesVideoModel ? .model : step.usesMotionAgent ? .agent : .template },
-        set: { mode in
-          choose(mode == .model ? WorkflowStepDefinition.agentVideoModel : nil)
-          step.agentMotion = mode == .agent
-          // A separate step in the same branch already provides that track.
-          step.motionNarration = mode == .agent ? !hasNarrationStep : nil
-          step.motionMusic = mode == .agent ? !hasMusicStep : nil
-          step.motion3D = nil
-          if mode == .model { step.renderSettings = nil }
-        }
-      )) {
-        Text("Template").tag(Creation.template)
-        Text("Agent composition").tag(Creation.agent)
-        Text("Video model").tag(Creation.model)
+      Picker("Video mode", selection: Binding(get: { step.usesVideoModel }, set: { useModel in
+        guard useModel != step.usesVideoModel else { return }
+        choose(useModel ? WorkflowStepDefinition.automaticModel : nil)
+        if useModel { step.renderSettings = nil }
+      })) {
+        Text("Video model").tag(true)
+        Text("Remotion video").tag(false)
       }
       if step.usesVideoModel {
-        modelPicker
+        FilmModelPicker(capability: .video, selection: Binding(get: { step.videoModelID }, set: choose))
         if step.videoModelID == WorkflowStepDefinition.agentVideoModel {
           StepModelPicker(kind: .text, purpose: .rewrite, selected: step.modelRef, inline: true,
-                          label: "Choosing agent") { step.modelRef = $0 }
+                          label: "Choosing agent", defaultTitle: "Last rewrite model") { step.modelRef = $0 }
         }
-      } else if step.usesMotionAgent {
-        StepModelPicker(kind: .text, purpose: .rewrite, selected: step.modelRef, inline: true,
-                        label: "Model or agent") { step.modelRef = $0 }
       } else {
-        Picker("Style", selection: Binding(get: { step.videoMode }, set: { step.filmStudioMode = $0 })) {
-          ForEach(FilmStudioMode.allCases, id: \.self) { Text($0.title).tag($0) }
+        Picker("Composition", selection: Binding(get: { step.usesMotionAgent }, set: { agent in
+          step.agentMotion = agent
+          step.modelRef = nil
+          if agent {
+            step.motionNarration = step.motionNarration ?? !hasNarrationStep
+            step.motionMusic = step.motionMusic ?? !hasMusicStep
+          }
+        })) {
+          Text("Template").tag(false)
+          Text("Agent design").tag(true)
+        }
+        if step.usesMotionAgent {
+          StepModelPicker(kind: .text, purpose: .rewrite, selected: step.modelRef, inline: true,
+                          label: "Design agent") { step.modelRef = $0 }
+        } else {
+          Picker("Style", selection: Binding(get: { step.videoMode }, set: { step.filmStudioMode = $0 })) {
+            ForEach(FilmStudioMode.allCases, id: \.self) { Text($0.title).tag($0) }
+          }
         }
       }
       Picker("Aspect ratio", selection: Binding(get: { step.videoAspect }, set: { step.aspectRatio = $0 })) {
@@ -1912,7 +1894,7 @@ private struct VideoStepConfiguration: View {
       let duration = Binding(get: { step.videoSeconds }, set: { step.durationSeconds = $0 })
       if step.usesVideoModel {
         Picker("Duration", selection: duration) {
-          ForEach(step.videoDurations, id: \.self) { Text("\($0)s").tag($0) }
+          ForEach(step.modelVideoDurations, id: \.self) { Text("\($0)s").tag($0) }
         }
       } else {
         Picker("Length", selection: Binding(
@@ -1931,9 +1913,10 @@ private struct VideoStepConfiguration: View {
           }
         }
         if customLength || step.videoLength == .custom {
-          Stepper(value: duration, in: 1...300, step: 5) {
-            LabeledContent("Custom length", value: Duration.seconds(step.videoSeconds).formatted(.time(pattern: .minuteSecond)))
-          }
+          CustomVideoLengthField(seconds: Binding(
+            get: { step.videoSeconds },
+            set: { customLength = true; step.durationSeconds = $0 }
+          ))
         }
       }
     } header: {
@@ -1941,7 +1924,7 @@ private struct VideoStepConfiguration: View {
     } footer: {
       if step.usesVideoModel {
         Text(step.videoModelID == WorkflowStepDefinition.agentVideoModel
-          ? "The agent chooses a compatible model at run time. Automatic uses your last rewrite model. Cloud generation uses Film Studio credits. Set export options in Compose."
+          ? "The agent chooses a compatible model for each run. Cloud generation uses Film Studio credits. Set export options in Compose."
           : "Cloud generation uses Film Studio credits. Set export options in Compose.")
       } else if step.usesMotionAgent {
         Text("The agent designs original motion for your text. Length is a rough target and grows to fit the narration.")
@@ -1955,7 +1938,9 @@ private struct VideoStepConfiguration: View {
   private var soundAndDepth: some View {
     Section {
       Toggle("Narration", isOn: option(\.motionNarration))
+      if step.includesNarration { SpeechProviderPicker(selection: $step.speechProvider) }
       Toggle("Music", isOn: option(\.motionMusic))
+      if step.includesMusic { FilmModelPicker(capability: .music, selection: $step.musicModelID) }
       Toggle("3D models", isOn: option(\.motion3D))
     } header: {
       Text("Include")
@@ -1970,16 +1955,78 @@ private struct VideoStepConfiguration: View {
     }
     .toggleStyle(.switch)
   }
+}
 
-  @ViewBuilder private var modelPicker: some View {
+private struct CustomVideoLengthField: View {
+  @Binding var seconds: Int
+  @State private var draft: String?
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    LabeledContent("Custom length") {
+      HStack(spacing: 6) {
+        TextField("Custom length", text: Binding(
+          get: { draft ?? VideoLength.formatted(seconds) },
+          set: { text in
+            draft = text
+            if let value = VideoLength.parse(text) { seconds = value }
+          }
+        ))
+        .labelsHidden()
+        .textFieldStyle(.roundedBorder)
+        .monospacedDigit()
+        .multilineTextAlignment(.trailing)
+        .frame(width: 100)
+        .focused($focused)
+        .onSubmit { focused = false }
+        .onChange(of: focused) { _, editing in
+          if !editing { draft = nil }
+        }
+        .help("Enter seconds, minutes:seconds, or hours:minutes:seconds.")
+        Stepper("Adjust length", value: $seconds, in: VideoLength.validSeconds)
+          .labelsHidden()
+          .onChange(of: seconds) { _, value in
+            if draft.flatMap(VideoLength.parse) != value { draft = nil }
+          }
+      }
+    }
+    if let draft, VideoLength.parse(draft) == nil {
+      Text("Enter a positive duration, such as 90, 12:30, or 1:02:03.")
+        .font(.caption)
+        .foregroundStyle(.red)
+    }
+  }
+}
+
+private struct SpeechProviderPicker: View {
+  @Binding var selection: String?
+
+  var body: some View {
+    Picker("Speech provider", selection: $selection) {
+      Text("Film Studio default").tag(nil as String?)
+      Text("Auto · Agent decides").tag(WorkflowStepDefinition.automaticModel)
+      ForEach(SpeechProvider.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
+    }
+  }
+}
+
+private struct FilmModelPicker: View {
+  @Environment(StudioController.self) private var studio
+  let capability: FilmModelCapability
+  @Binding var selection: String?
+  @State private var models: [FilmGenerationModel] = []
+  @State private var loadError: String?
+  @State private var loading = false
+
+  var body: some View {
     let installed = FilmStudioInstallation.shared.installed
-    let auto = WorkflowStepDefinition.agentVideoModel
-    let selected = step.videoModelID ?? auto
-    let missing = selected != auto && !models.contains { $0.id == selected }
+    let auto = WorkflowStepDefinition.automaticModel
+    let missing = selection != nil && selection != auto && !models.contains { $0.id == selection }
     HStack {
-      Picker("Video model", selection: Binding(get: { step.videoModelID ?? auto }, set: { choose($0) })) {
-        Text("Agent decides").tag(auto)
-        if missing { Text(selected).tag(selected).disabled(true) }
+      Picker(capability == .video ? "Video model" : "Music model", selection: $selection) {
+        if capability == .music { Text("Film Studio default").tag(nil as String?) }
+        Text("Auto · Agent decides").tag(auto)
+        if missing, let selection { Text(selection).tag(selection).disabled(true) }
         ForEach(models) { model in
           Text(model.displayName).tag(model.id)
         }
@@ -1996,7 +2043,7 @@ private struct VideoStepConfiguration: View {
       if installed { await loadModels(refresh: false) }
       else { models = []; loadError = nil }
     }
-    if installed, let warning = loadError ?? (missing && !loading ? "Model unavailable. Choose another video model." : nil) {
+    if installed, let warning = loadError ?? (missing && !loading ? "Model unavailable. Choose another model." : nil) {
       Label(warning, systemImage: "exclamationmark.triangle")
         .font(.caption).foregroundStyle(.orange)
     }
@@ -2007,7 +2054,7 @@ private struct VideoStepConfiguration: View {
     loadError = nil
     defer { loading = false }
     do {
-      models = try await studio.filmStudio.videoModels(refresh: refresh)
+      models = try await studio.filmStudio.models(for: capability, refresh: refresh)
     } catch {
       if !Task.isCancelled { loadError = error.localizedDescription }
     }
@@ -2023,6 +2070,9 @@ struct StepModelPicker: View {
   let selected: ModelRef?
   var inline = false
   var label: String?
+  var defaultTitle = "Automatic"
+  var agentChooses = false
+  var onAuto: (() -> Void)?
   let onPick: (ModelRef?) -> Void
 
   private var modelLabel: String { label ?? LocalizableKey.model.string }
@@ -2047,12 +2097,15 @@ struct StepModelPicker: View {
   }
 
   private var menu: some View {
-    LazyPullDownMenu(title: selected.map(providers.displayName) ?? "Automatic") {
+    let fallback = onAuto == nil ? defaultTitle : "Last rewrite model"
+    let automatic = "Auto · Agent decides"
+    return LazyPullDownMenu(title: agentChooses ? automatic : selected.map(providers.displayName) ?? fallback) {
       let menu = ModelMenuEntries(providers: providers, preferences: preferences, openSettings: openSettings)
-      return [
-        .action("Automatic", checked: selected == nil) { onPick(nil) },
-        .separator,
-      ] + menu.entries(kind: kind, purpose: purpose, selected: selected) { onPick($0) }
+      var entries: [MenuEntry] = []
+      if let onAuto { entries.append(.action(automatic, checked: agentChooses) { onAuto() }) }
+      entries.append(.action(fallback, checked: selected == nil && !agentChooses) { onPick(nil) })
+      entries.append(.separator)
+      return entries + menu.entries(kind: kind, purpose: purpose, selected: selected) { onPick($0) }
     }
     .accessibilityLabel(modelLabel)
     .help(selected?.modelID ?? "Use the default model for this step")
@@ -2253,6 +2306,7 @@ struct AddStepSheet: View {
         ForEach(StepCategory.allCases) { category in
           let kinds = StepKind.addableKinds.filter { kind in
             kind.category == category
+              && (kind != .translateVideo || (previous?.isEditableVideo == true && depends))
               && (targetBranch == nil && allowsSplit || kind != .splitByPlatform)
               && (searchText.trimmed.isEmpty || kind.title.localizedCaseInsensitiveContains(searchText) || kind.subtitle.localizedCaseInsensitiveContains(searchText))
           }

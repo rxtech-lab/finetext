@@ -18,14 +18,14 @@ struct InsightsView: View {
 
   private var turns: [InsightReport] {
     guard let activeReport else { return [] }
-    return studio.insightReports.filter {
+    return studio.analyticsReports.filter {
       ($0.conversationID ?? $0.id) == (activeReport.conversationID ?? activeReport.id)
     }.reversed()
   }
 
   private var conversations: [InsightReport] {
     var seen = Set<UUID>()
-    return studio.insightReports.filter { seen.insert($0.conversationID ?? $0.id).inserted }
+    return studio.analyticsReports.filter { seen.insert($0.conversationID ?? $0.id).inserted }
   }
 
   private var engines: [(id: String, name: String)] {
@@ -58,9 +58,10 @@ struct InsightsView: View {
       }
       .frame(minWidth: 375, maxWidth: .infinity)
     }
-    .onAppear {
-      activeReport = activeReport ?? studio.insightReports.first
-      if activeReport == nil, !studio.publishedPosts.isEmpty, task == nil, question.isEmpty, engine == "local" {
+    .onChange(of: studio.analyticsDraft?.id, initial: true) {
+      task?.cancel()
+      activeReport = studio.analyticsReports.first
+      if studio.analyticsDraft == nil, activeReport == nil, !studio.analyticsPosts.isEmpty, task == nil, question.isEmpty, engine == "local" {
         question = "Do shorter openings get more replies on X?"
         send()
       }
@@ -80,13 +81,13 @@ struct InsightsView: View {
     .sheet(isPresented: $showSupportingPostsSheet) {
       if let report = activeReport {
         EvidencePostsSheet(title: "Supporting Posts (\(report.supportingPostIDs.count))",
-          posts: studio.publishedPosts.filter { report.supportingPostIDs.contains($0.id) })
+          posts: studio.analyticsPosts.filter { report.supportingPostIDs.contains($0.id) })
       }
     }
     .sheet(isPresented: $showExcludedPostsSheet) {
       if let report = activeReport {
         EvidencePostsSheet(title: "Excluded Posts (\(report.excludedPostIDs.count))",
-          posts: studio.publishedPosts.filter { report.excludedPostIDs.contains($0.id) }, reasons: report.exclusionReasons)
+          posts: studio.analyticsPosts.filter { report.excludedPostIDs.contains($0.id) }, reasons: report.exclusionReasons)
       }
     }
   }
@@ -267,6 +268,9 @@ struct InsightsView: View {
           }
         }.padding(20)
       }.id(report.id).background(.background.secondary.opacity(0.45))
+    } else if studio.analyticsDraft != nil && studio.analyticsPosts.isEmpty {
+      ContentUnavailableView("No Published Posts", systemImage: "chart.bar.xaxis",
+        description: Text("Choose another draft or All Drafts to compare published posts."))
     } else {
       ContentUnavailableView("Performance dashboard", systemImage: "chart.bar.xaxis",
         description: Text("Ask a question to compare posts 24 hours after publishing and review the evidence here."))

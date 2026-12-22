@@ -13,12 +13,12 @@ struct MediaLibraryView: View {
   @State private var pendingDeleteAsset: MediaAsset?
 
   private var filteredAssets: [MediaAsset] {
-    guard let filterKind else { return studio.mediaAssets }
-    return studio.mediaAssets.filter { $0.kind == filterKind }
+    guard let filterKind else { return studio.libraryAssets }
+    return studio.libraryAssets.filter { $0.kind == filterKind }
   }
 
   private var selectedAsset: MediaAsset? {
-    if let id = selectedAssetID { return filteredAssets.first { $0.id == id } }
+    if let id = selectedAssetID, let asset = filteredAssets.first(where: { $0.id == id }) { return asset }
     return filteredAssets.first
   }
 
@@ -58,7 +58,7 @@ struct MediaLibraryView: View {
       HSplitView {
         if filteredAssets.isEmpty {
           ContentUnavailableView(
-            "No Media Assets Yet",
+            studio.mediaDraft == nil ? "No Media Assets Yet" : "No Matching Media for This Draft",
             systemImage: "photo.on.rectangle.angled",
             description: Text("Generate visuals via a workflow or import images, video clips, narration, and background music.")
           )
@@ -83,7 +83,7 @@ struct MediaLibraryView: View {
       VideoPreviewSheet(title: asset.title, url: asset.localURL())
     }
     .sheet(isPresented: $showComposeVideoSheet) {
-      ComposeVideoSheet(assets: studio.mediaAssets) { renderedAsset in
+      ComposeVideoSheet(assets: studio.libraryAssets) { renderedAsset in
         studio.context.insert(renderedAsset)
         try? studio.context.save()
         studio.reloadAll()

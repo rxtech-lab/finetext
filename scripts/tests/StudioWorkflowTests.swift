@@ -121,20 +121,31 @@ actor MockFilmStudioTransport: FilmStudioTransport {
   var tracks: [String] = []
   var motionSource: String?
   var musicPrompt: String?
+  var musicModel: String?
+  var speechProvider: String?
   var narrationDirection: String?
   var sequenceRates: [Int] = []
   let tempDir: URL
   init(tempDir: URL) { self.tempDir = tempDir }
   nonisolated func isInstalled() -> Bool { true }
-  func videoModels(refresh: Bool) async throws -> [FilmVideoModel] {
+  func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel] {
+    if capability == .music {
+      return ["piano", "orchestra"].map {
+        FilmGenerationModel(id: $0, displayName: $0, provider: nil, creditsPerUnit: nil, unit: nil, isDefault: nil)
+      }
+    }
     let models = try FilmFixture.call("models_list", ["capability": "video"])["models"]!
-    return try JSONDecoder().decode([FilmVideoModel].self, from: JSONSerialization.data(withJSONObject: models))
+    return try JSONDecoder().decode([FilmGenerationModel].self, from: JSONSerialization.data(withJSONObject: models))
   }
 
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String] {
     if name == "film_list", let id = arguments["film"] as? String { requestedFilmIDs.append(id) }
     let fields = arguments["fields"] as? [String: any Sendable]
-    if let prompt = fields?["promptText"] as? String { musicPrompt = prompt }
+    if let prompt = fields?["promptText"] as? String {
+      musicPrompt = prompt
+      musicModel = fields?["subscriptionModel"] as? String
+    }
+    if fields?["sceneDescription"] != nil { speechProvider = fields?["provider"] as? String }
     if let direction = fields?["sceneDescription"] as? String { narrationDirection = direction }
     if let fps = arguments["fps"] as? Int { sequenceRates.append(fps) }
     switch name {
@@ -198,13 +209,13 @@ actor MockFilmStudioTransport: FilmStudioTransport {
   }
 }
 
-/// A Film Studio project with one composition, for the full agent pipeline.
+/// A Film Studio project with separate source and localized compositions.
 actor AgentFilmTransport: FilmStudioTransport {
   let film: URL
   var generated: [String] = []
   var clips: [String] = []
   var volume: Double?
-  private var fields: [String: String] = [:]
+  var compositions: [String: [String: String]] = [:]
   private var failRender = false
   private var rejectSource = false
   private var rejectFrame = true
@@ -212,7 +223,7 @@ actor AgentFilmTransport: FilmStudioTransport {
   func setFailRender(_ value: Bool) { failRender = value }
   func setRejectSource(_ value: Bool) { rejectSource = value }
   nonisolated func isInstalled() -> Bool { true }
-  func videoModels(refresh: Bool) async throws -> [FilmVideoModel] { [] }
+  func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel] { [] }
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {
     precondition(sourceID == "music:take")
     self.volume = volume
@@ -223,12 +234,13 @@ actor AgentFilmTransport: FilmStudioTransport {
     case "film_list", "film_create": return ["id": "film", "path": film.path]
     case "footage_create":
       let kind = arguments["kind"] as! String
-      return kind == "remotion" ? ["id": "item", "sourceId": "remotion:item"] : ["id": kind]
+      let item = (arguments["name"] as? String)?.contains("Spanish") == true ? "spanish" : "item"
+      return kind == "remotion" ? ["id": item, "sourceId": "remotion:" + item] : ["id": kind]
     case "footage_update":
-      guard id == "item" else { return [:] }
-      for (key, value) in arguments["fields"] as! [String: any Sendable] { fields[key] = "\(value)" }
+      guard let id, id == "item" || id == "spanish" else { return [:] }
+      for (key, value) in arguments["fields"] as! [String: any Sendable] { compositions[id, default: [:]][key] = "\(value)" }
       return [:]
-    case "footage_get": return fields
+    case "footage_get": return compositions[id!] ?? [:]
     case "remotion_take_screenshots":
       if rejectSource { throw FilmStudioError.toolError("Composition.tsx: unexpected token") }
       return [:]
@@ -704,7 +716,7 @@ actor SendCounter {
     let text = ModelRef(providerID: UUID(), modelID: "writer")
     let image = ModelRef(providerID: UUID(), modelID: "illustrator")
     let kinds: [StepKind] = [.grammarFix, .webCheck, .newsCheck, .referenceCheck, .sourcePageCheck, .findReferences, .factCheck, .translate, .rewrite, .humanize, .generateNarrative]
-    precondition(Set(StepKind.allCases.filter { $0.modelKind == .text }) == Set(kinds))
+    precondition(Set(StepKind.allCases.filter { $0.modelKind == .text }) == Set(kinds + [.translateVideo]))
     precondition(StepKind.allCases.filter { $0.modelKind == .image } == [.generateImage])
     var steps = kinds.map { WorkflowStepDefinition(kind: $0, modelRef: text) }
     steps.append(WorkflowStepDefinition(kind: .generateImage, branchPlatform: .x, modelRef: image))
@@ -875,6 +887,64 @@ actor SendCounter {
     precondition(FilmFixture.videoCalls.withLock { $0 } == 3)
     FilmFixture.interruptVideo.withLock { $0 = false }
     print("PASS: catalog, pinned and agent-selected video, narration, invalid choices and resume without resubmission")
+    var music = WorkflowStepDefinition(kind: .generateMusic, instructions: "Quiet strings")
+    let original = music.configurationFingerprint
+    music.musicModelID = "piano"
+    let pinned = try await director.execute(input(music))
+    let actual = await transport.musicModel
+    precondition(actual == "piano" && pinned.modelID == actual && original != music.configurationFingerprint)
+    let frozen = WorkflowVersion(workflowID: UUID(), versionNumber: 1, steps: [music])
+    music.musicModelID = "auto"
+    precondition(frozen.steps[0].musicModelID == "piano" && frozen.steps[0].configurationFingerprint != music.configurationFingerprint)
+    let selection = LiveWorkflowStepExecutor(filmStudio: filmStudio, narrativeModels: {
+      [NarrativeModel(ref: ModelRef(providerID: UUID(), modelID: "other"), name: "Other"),
+       NarrativeModel(ref: text, name: "Writer")]
+    }, textGenerator: { prompt, ref in
+      if ref == text { return ("A script", "writer", 0.2) }
+      precondition(ref == nil && prompt.contains("Draft"))
+      if prompt.contains("Quiet strings") { return ("orchestra", "chooser", 0.1) }
+      if prompt.contains("Gemini") { return ("Azure", "chooser", 0.1) }
+      precondition(prompt.contains("Writer") && !prompt.contains(text.providerID.uuidString))
+      return ("2", "chooser", 0.1)
+    }, imageGenerator: { _, _, _ in preconditionFailure() })
+    let score = try await selection.execute(input(music))
+    let chosen = await transport.musicModel
+    precondition(chosen == "orchestra" && score.modelID == chosen && score.costUSD == 0.1)
+    var chooserOnly = music
+    chooserOnly.directAudioWithAgent = false
+    chooserOnly.modelRef = text
+    let customChooser = LiveWorkflowStepExecutor(filmStudio: filmStudio, textGenerator: { prompt, ref in
+      precondition(ref == text && prompt.contains("orchestra"))
+      return ("piano", "chooser", nil)
+    }, imageGenerator: { _, _, _ in preconditionFailure() })
+    _ = try await customChooser.execute(input(chooserOnly))
+    let unchanged = await transport.musicPrompt
+    precondition(unchanged == "Quiet strings")
+    var voice = WorkflowStepDefinition(kind: .generateAudio)
+    voice.speechProvider = "auto"
+    _ = try await selection.execute(input(voice))
+    let spoken = await transport.speechProvider
+    precondition(spoken == "Azure")
+    voice.audioIsMusic = true
+    voice.musicModelID = "piano"
+    let switched = try await director.execute(input(voice))
+    precondition(switched.modelID == "piano")
+    var script = WorkflowStepDefinition(kind: .generateNarrative)
+    script.agentChoosesNarrative = true
+    let written = try await selection.execute(input(script))
+    precondition(written.text == "A script" && written.modelID == "writer")
+    let calls = FilmFixture.projectCalls.withLock { $0.count }
+    do {
+      _ = try await invalid.execute(input(music))
+      preconditionFailure("Unknown agent selection must stop before creating footage")
+    } catch FilmStudioError.toolError {}
+    music.musicModelID = "removed"
+    do {
+      _ = try await director.execute(input(music))
+      preconditionFailure("Removed models must not be substituted")
+    } catch WorkflowEngineError.modelUnavailable {}
+    precondition(FilmFixture.projectCalls.withLock { $0.count } == calls)
+    print("PASS: music catalog and pinned models, speech provider, agent-selected writer and invalid selection checks")
     try await verifyMotionAndAudio(tempDir: tempDir, text: text)
     print("PASS: per-step model selection, frozen versions, provider changes and fallback policy")
   }
@@ -966,7 +1036,49 @@ actor SendCounter {
     let trimmed = try FilmCaptions.srt(script: "One. Two.", duration: 10, trim: 6)
     precondition(trimmed.contains("00:00:05,000 --> 00:00:06,000\nTwo."))
     print("PASS: agent motion, Film Studio cutaways, audio direction, render overrides and SRT inheritance")
+    try await verifyVideoLengths()
     try await verifyAgentFilm(tempDir: tempDir, text: text)
+    try await verifyVideoTranslation(tempDir: tempDir, text: text)
+  }
+
+  static func verifyVideoLengths() async throws {
+    for (input, expected) in [("1", 1), ("301", 301), ("12:34", 754), ("65:00", 3900),
+                              ("1:02:03", 3723), ("25:00:00", 90000)] {
+      precondition(VideoLength.parse(input) == expected)
+      precondition(VideoLength.parse(VideoLength.formatted(expected)) == expected)
+    }
+    for bad in ["", "0", "-1", "0:00", "1:60", "1:60:00", "1::5", "2:", "1.5", "a", "1:2:3:4", String(Int.max)] {
+      precondition(VideoLength.parse(bad) == nil)
+    }
+    var step = WorkflowStepDefinition(kind: .generateVideo, durationSeconds: 3723)
+    precondition(step.supportsVideoDuration && step.videoLength == .custom)
+    let template = try FilmStudioComposition(step: step, text: "Long film")
+    let source = try template.source()
+    precondition(source.contains("COMPOSITION_DURATION_IN_FRAMES = 111690;"))
+    step.agentMotion = true
+    step.durationSeconds = 300
+    var film = try FilmStudioComposition(step: step, text: "Long film")
+    try film.fit(narration: 611.3)
+    precondition(film.seconds == 613)
+    try film.applySource(motionSample, visuals: [])
+    let client = FilmStudioClient(transport: AgentFilmTransport(film: FilmFixture.film))
+    let clip = try await client.stage(film, filmID: nil)
+    let original = try await client.composition(clip)
+    precondition(original.seconds == 613)
+    try await client.save(motionSample, seconds: 3723, allows3D: false, in: original, visuals: [])
+    let revised = try await client.composition(clip)
+    precondition(revised.seconds == 3723 && revised.source.contains("COMPOSITION_DURATION_IN_FRAMES = 111690;"))
+    let captions = try FilmCaptions.srt(script: "End", duration: 90000, trim: 90000)
+    precondition(captions.contains("25:00:00,000"))
+    for bad in [0, -1, Int.max] {
+      step.durationSeconds = bad
+      precondition(!step.supportsVideoDuration)
+      precondition((try? FilmStudioComposition(step: step, text: "Invalid")) == nil)
+    }
+    step.videoModelID = WorkflowStepDefinition.agentVideoModel
+    step.durationSeconds = 301
+    precondition(!step.supportsVideoDuration)
+    print("PASS: custom durations, extended narration, long composition edits and captions")
   }
 
   static let motionSample = """
@@ -999,6 +1111,8 @@ actor SendCounter {
     let transport = AgentFilmTransport(film: FilmFixture.film)
     let prompts = Mutex<[String]>([])
     let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
+      let reply = await AgentActivity.shared.request(prompt, model: "director")
+      precondition(reply == nil, "Film prompts and source must not be logged as chat replies")
       prompts.withLock { $0.append(prompt) }
       if prompt.contains("before any picture is made") {
         return (#"{"concept":"Paper city","narration":"First line. Second line.","voice":"Calm","music":"Slow piano"}"#, "director", 0.01)
@@ -1024,9 +1138,23 @@ actor SendCounter {
     await transport.setFailRender(true)
     _ = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
     precondition(run.result(for: motion.id)?.state == .failed)
+    let key = AgentActivity.Key(runID: run.id, stepID: motion.id)
+    let entries = AgentActivity.shared.entries(for: key)
+    let cards = entries.filter { if case .tool = $0.kind { return true }; return false }
+    precondition(cards.map(\.kind) == [
+      .tool(.scriptAndScore, attempt: 1, state: .completed),
+      .tool(.motionDesign, attempt: 1, state: .retried),
+      .tool(.motionDesign, attempt: 2, state: .failed)
+    ])
+    precondition(cards[0].productionNotes?.concept == "Paper city" && cards[0].productionNotes?.narration == nil)
+    precondition(entries.allSatisfy { $0.kind != .request && $0.kind != .reply })
+    precondition(cards.allSatisfy { $0.text.isEmpty })
     await transport.setFailRender(false)
     let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent, scope: .failedOnly)
     precondition(run.status == .completed)
+    precondition(AgentActivity.shared.entries(for: key).contains {
+      $0.kind == .tool(.motionDesign, attempt: 3, state: .completed)
+    })
     let generated = await transport.generated
     precondition(generated == ["narration_generate", "music_generate"], "A retry must reuse paid audio")
     let result = run.result(for: motion.id)!
@@ -1072,6 +1200,146 @@ actor SendCounter {
     precondition(FilmStudioClient.savedProject(id.uuidString.lowercased(), in: tempDir)?.lastPathComponent == package.lastPathComponent)
     precondition(FilmStudioClient.savedProject(UUID().uuidString, in: tempDir) == nil)
     print("PASS: agent film script, score, self-correction, paid audio reuse, looping mix, refinement and saved project lookup")
+  }
+
+  @MainActor static func verifyVideoTranslation(tempDir: URL, text: ModelRef) async throws {
+    var video = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, modelRef: text, durationSeconds: 20)
+    video.agentMotion = true
+    video.motionNarration = true
+    video.motionMusic = true
+    video.renderSettings = FilmRenderSettings(exportCaptions: true)
+    let translation = WorkflowStepDefinition(kind: .translateVideo, branchPlatform: .youtube, orderIndex: 1,
+      instructions: "Use informal Spanish", targetLanguageCode: "es", modelRef: text)
+    let data = try JSONEncoder().encode(translation)
+    let restored = try JSONDecoder().decode(WorkflowStepDefinition.self, from: data)
+    precondition(restored == translation && restored.displayLabel.contains("Spanish"))
+    var cloud = video
+    cloud.videoModelID = "auto"
+    var independent = translation
+    independent.dependsOnPrevious = false
+    for steps in [[translation], [cloud, translation], [video, independent]] {
+      do {
+        _ = try WorkflowGraphValidator.topologicalOrder(steps: steps, edges: WorkflowGraphBuilder.deriveEdges(from: steps))
+        preconditionFailure("Translation requires an editable video input")
+      } catch WorkflowValidationError.invalidVideoInput {}
+    }
+    var missing = translation
+    missing.targetLanguageCode = nil
+    let invalid = [video, missing]
+    do {
+      _ = try WorkflowGraphValidator.topologicalOrder(steps: invalid, edges: WorkflowGraphBuilder.deriveEdges(from: invalid))
+      preconditionFailure("A language is required")
+    } catch WorkflowValidationError.missingVideoLanguage {}
+
+    let transport = AgentFilmTransport(film: FilmFixture.film)
+    let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, ref in
+      if prompt.contains("before any picture is made") {
+        return (#"{"concept":"City","narration":"Open the window.","voice":"Warm","music":"Piano"}"#, "director", nil)
+      }
+      if prompt.hasPrefix("Localize") {
+        precondition(ref == text && prompt.contains("Spanish (es)") && prompt.contains("Use informal Spanish"))
+        precondition(prompt.contains("Open the window.") && prompt.contains("00:00:") && prompt.contains("MyComposition"))
+        let source = motionSample.replacingOccurrences(of: "Open the window. Fetch it", with: "Abre la ventana.")
+        return ("""
+        ```json
+        {"script":"Borrador","narration":"Abre la ventana.","captions":["Abre la ventana."]}
+        ```
+        ```tsx
+        \(source)
+        ```
+        """, "translator", 0.02)
+      }
+      return (motionSample, "director", nil)
+    }, imageGenerator: { _, _, _ in nil })
+    let store = StudioPersistence.makeContainer(simulatePersistentFailure: true)
+    let context = store.container.mainContext
+    let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: tempDir)
+    let draft = ContentDraft(title: "Film", originalText: "Draft", enabledPlatforms: [.youtube])
+    context.insert(draft)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [video, translation])
+    let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
+    let result = run.result(for: translation.id)!
+    precondition(result.state == .completed && result.outputText == "Borrador" && result.modelID == "translator")
+    let assets = try context.fetch(FetchDescriptor<MediaAsset>())
+    let output = result.outputMediaAssetIDs.compactMap { id in assets.first { $0.id == id } }
+    precondition(output.map(\.kind) == [.music, .narration, .video])
+    let movie = output.last!
+    precondition(movie.filmStudioAssetID == "remotion:spanish" && posts.first?.mediaAssetIDs == [movie.id])
+    precondition(posts.first?.languageCode == "es" && posts.first?.caption == "Borrador")
+    let captions = try String(contentsOf: movie.captionURL(in: tempDir), encoding: .utf8)
+    precondition(captions.contains("Abre la ventana.") && !captions.contains("Open the window"))
+    let files = await transport.compositions
+    precondition(files["item"]?["compositionSource"]?.contains("Open the window") == true)
+    precondition(files["spanish"]?["compositionSource"]?.contains("Abre la ventana.") == true)
+    let generated = await transport.generated
+    precondition(generated == ["narration_generate", "music_generate", "narration_generate"])
+    let clips = await transport.clips
+    precondition(clips.suffix(4) == ["remotion:spanish 0-41", "narration:take 0-40", "music:take 0-30", "music:take 30-41"])
+    var subset = translation
+    subset.translationParts = []
+    let empty = [video, subset]
+    do {
+      _ = try WorkflowGraphValidator.topologicalOrder(steps: empty, edges: WorkflowGraphBuilder.deriveEdges(from: empty))
+      preconditionFailure("A translation must include at least one part")
+    } catch WorkflowValidationError.missingTranslationParts {}
+
+    let sourceIDs = run.result(for: video.id)!.outputMediaAssetIDs
+    let original = try engine.filmClips(for: sourceIDs, run: run, includeSourceCaptions: true)
+    let selections: [Set<VideoTranslationPart>] = [
+      [.remotion], [.captions], [.narration], [.remotion, .captions], [.remotion, .narration], [.captions, .narration],
+    ]
+    for parts in selections {
+      subset.translationParts = parts
+      let decoded = try JSONDecoder().decode(WorkflowStepDefinition.self, from: JSONEncoder().encode(subset))
+      precondition(decoded.translatedParts == parts && decoded.configurationFingerprint != translation.configurationFingerprint)
+      let partial = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
+        precondition(prompt.contains("Component:\n") == parts.contains(.remotion))
+        precondition(prompt.contains("Caption cues:") == parts.contains(.captions))
+        precondition(prompt.contains("Narration:") == parts.contains(.narration))
+        var reply = ""
+        if parts != [.remotion] {
+          reply = "```json\n{\"script\":\"Borrador\",\"narration\":\"Nueva voz.\",\"captions\":[\"Subtítulo.\"]}\n```\n"
+        }
+        if parts.contains(.remotion) {
+          let source = motionSample.replacingOccurrences(of: "Open the window. Fetch it", with: "Abre la ventana.")
+          reply += "```tsx\n\(source)\n```"
+        }
+        return (reply, "translator", nil)
+      }, imageGenerator: { _, _, _ in nil })
+      let before = await transport.generated.count
+      let response = try await partial.execute(StepExecutionInput(runID: run.id, draftID: draft.id,
+        originalText: "Draft", upstreamText: "Draft", step: subset, upstreamReferences: [], upstreamMediaIDs: sourceIDs,
+        filmClips: original, existingFilmID: "film", existingItemID: nil, existingJobID: nil))
+      let after = await transport.generated.count
+      precondition(after - before == (parts.contains(.narration) ? 1 : 0))
+      precondition(response.text == (parts.contains(.narration) ? "Borrador" : "Draft"))
+      let srt = response.mediaAssets.last!.captions!
+      precondition(srt.contains(parts.contains(.captions) ? "Subtítulo." : "Open the window."))
+      precondition(srt.contains("00:00:00,000 --> 00:00:40,000"))
+      let rendered = await transport.compositions["spanish"]!["compositionSource"]!
+      precondition(rendered.contains(parts.contains(.remotion) ? "Abre la ventana." : "Open the window."))
+    }
+    // A later Compose must not replace translated subtitles with the original voice transcript.
+    subset.translationParts = [.captions]
+    let compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 2)
+    let captionsOnly = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport),
+      textGenerator: { prompt, _ in
+        if prompt.hasPrefix("Localize") { return (#"{"captions":["Subtítulo."]}"#, "translator", nil) }
+        if prompt.contains("before any picture is made") {
+          return (#"{"narration":"Open the window.","music":"Piano"}"#, "director", nil)
+        }
+        return (motionSample, "director", nil)
+      }, imageGenerator: { _, _, _ in nil })
+    let editor = WorkflowExecutionEngine(context: context, executor: captionsOnly, mediaDirectory: tempDir)
+    let second = try editor.createRun(for: draft, workflow: nil, baseSteps: [video, subset, compose])
+    let localized = try await editor.execute(run: second, originalText: "Draft", storageHealth: .persistent)
+    precondition(second.status == .completed && localized.first?.caption == "Draft")
+    let originalVoice = second.result(for: video.id)!.outputMediaAssetIDs.first!
+    precondition(second.result(for: subset.id)!.outputMediaAssetIDs.contains(originalVoice))
+    let export = try context.fetch(FetchDescriptor<MediaAsset>()).first { $0.id == localized.first?.mediaAssetIDs.first }!
+    let exportedSRT = try String(contentsOf: export.captionURL(in: tempDir), encoding: .utf8)
+    precondition(exportedSRT.contains("Subtítulo.") && !exportedSRT.contains("Open the window"))
+    print("PASS: all seven Film Studio translation selections, source isolation, voice reuse, timed captions and post")
   }
 
   @MainActor static func verifyChecks() async throws {
@@ -1168,6 +1436,24 @@ actor SendCounter {
     precondition(post.captionLimit == 25_000 && lengthIssue(nil) == nil && lengthIssue(account) == nil)
     let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
     precondition(plan.composedText == post.caption + "\n\n#Launch")
+    precondition(plan.url.absoluteString == "https://x.com/compose/post")
+    precondition(!plan.prefillsTextInURL && plan.copiesTextToClipboard)
+
+    // Even a short caption can exceed the intent budget after percent encoding.
+    post.caption = String(repeating: "文", count: 225)
+    let encodedPlan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
+    precondition(encodedPlan.url == plan.url && encodedPlan.copiesTextToClipboard)
+    precondition(encodedPlan.composedText == post.caption + "\n\n#Launch")
+
+    let prefix = "https://x.com/intent/tweet?text="
+    post.caption = String(repeating: "a", count: 2_048 - prefix.utf8.count - "%0A%0A%23Launch".utf8.count)
+    let atLimit = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
+    precondition(atLimit.url.absoluteString.utf8.count == 2_048)
+    precondition(atLimit.prefillsTextInURL && !atLimit.copiesTextToClipboard)
+    post.caption += "a"
+    let overLimit = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
+    precondition(overLimit.url == plan.url && overLimit.copiesTextToClipboard)
+    precondition(overLimit.composedText == post.caption + "\n\n#Launch")
 
     post.caption = String(repeating: "a", count: 25_000)
     precondition(lengthIssue(nil) == nil && lengthIssue(account) == nil)
@@ -1591,7 +1877,7 @@ actor SendCounter {
     var selections = StudioDraftSelections()
     selections.reconcile(with: [first, second, third])
     selections.selectDraft(second)
-    selections.usingFlows = true
+    selections.editor = .flows
     precondition(selections.active.draftID == first.id)
     precondition(selections.active.workflowID == first.selectedWorkflowID)
 
@@ -1599,13 +1885,22 @@ actor SendCounter {
     selections.reconcile(with: [second, first, third])
     precondition(selections.active.draftID == third.id)
     precondition(selections.active.workflowID == first.selectedWorkflowID)
-    selections.usingFlows = false
+    selections.selectComposerDraft(first)
+    selections.mediaDraftID = first.id
+    selections.analyticsDraftID = third.id
+    precondition(selections.active.draftID == first.id)
+    precondition(selections.flows.draftID == third.id && selections.drafts.draftID == second.id)
+    selections.selectComposerDraft(third)
+    selections.editor = .drafts
     precondition(selections.active.draftID == second.id)
     precondition(selections.active.workflowID == second.selectedWorkflowID)
 
     selections.reconcile(with: [first, second])
     precondition(selections.flows.draftID == first.id && selections.drafts.draftID == second.id)
+    precondition(selections.composer.draftID == second.id && selections.analyticsDraftID == nil)
+    precondition(selections.mediaDraftID == first.id)
     selections.reconcile(with: [])
+    precondition(selections.mediaDraftID == nil)
     precondition(selections.flows.draftID == nil && selections.drafts.draftID == nil)
     selections.reconcile(with: [third])
     precondition(selections.flows.draftID == third.id && selections.drafts.draftID == third.id)
@@ -1658,6 +1953,7 @@ actor SendCounter {
       precondition(accounts.count == 8 && accounts.allSatisfy(\.isSimulated))
       precondition(flows.count == 5 && flows.allSatisfy(\.isStarter))
       precondition(drafts.count == 1 && drafts[0].id != originalID && compositions.count == 3)
+      precondition(demoPosts.filter { $0.draftID == drafts[0].id }.count == 1)
       context.delete(accounts[0])
       try context.save()
     }
@@ -1961,7 +2257,7 @@ actor SendCounter {
       precondition(connector.platform == platform)
     }
 
-    // Browser sharing needs no account and must keep the whole caption in one query value.
+    // Short X shares need no account and keep the whole caption in one query value.
     let caption = "C++ & 100% #Swift\n你好 🚀 https://example.com/?a=1&b=2#part"
     let browserPost = PlatformComposition(draftID: draft.id, platform: .x, caption: caption)
     browserPost.hashtags = ["#swift", "#Launch"]
@@ -2157,6 +2453,20 @@ actor SendCounter {
     precondition(report.comparablePostCount == 12, "Expected 12 comparable X posts, got \(report.comparablePostCount)")
     precondition(report.excludedPostCount == 2, "Expected 2 excluded gap posts, got \(report.excludedPostCount)")
     precondition(!report.caveatText.isEmpty && report.hasSuggestedRevision)
+
+    let draftScope = UUID()
+    firstXPost.draftID = draftScope
+    let scopedReport = await insightsService.analyze(
+      question: report.question, posts: allPosts, workflows: analyticsWorkflows,
+      draftID: draftScope, platformFilter: .x, conversationID: UUID(), history: ""
+    )
+    precondition(report.draftID == nil && scopedReport.draftID == draftScope)
+    precondition(scopedReport.supportingPostIDs == [firstXPost.id] && scopedReport.excludedPostIDs.isEmpty)
+    let emptyReport = await insightsService.analyze(
+      question: report.question, posts: allPosts, workflows: analyticsWorkflows,
+      draftID: UUID(), conversationID: UUID(), history: ""
+    )
+    precondition(emptyReport.comparablePostCount == 0 && emptyReport.excludedPostCount == 0)
 
     let vBefore = analyticsML.currentVersionNumber
     let vCountBefore = analyticsML.versions.count
@@ -2399,8 +2709,10 @@ private func testFilmCLI(in directory: URL) async throws {
     precondition(models.first?.creditsPerUnit == 2 && models.first?.id == "video-fixture")
     let id = video.filmID
     let still = try await cloud.generateImage(filmID: id, prompt: "Sunset", aspectRatio: "16:9")
-    let voice = try await cloud.generateNarration(filmID: id, script: "Welcome", instructions: "Upbeat")
-    let music = try await cloud.generateMusic(filmID: id, prompt: "Piano", durationSeconds: 30)
+    let voice = try await cloud.generateNarration(filmID: id, script: "Welcome", instructions: "Upbeat", provider: .azure)
+    let musicModels = try await cloud.models(for: .music)
+    precondition(musicModels.first?.id == "music-fixture")
+    let music = try await cloud.generateMusic(filmID: id, prompt: "Piano", durationSeconds: 30, modelID: musicModels[0].id)
     let score = FilmStudioClip(kind: .music, filmID: id, sourceID: music.sourceID!,
                                duration: music.durationSeconds, loops: true)
     let scoredVideo = try await cloud.render(composition, video: video, audio: [score])

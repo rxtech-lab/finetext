@@ -216,7 +216,17 @@ enum MediaGenerationLocation: String, CaseIterable, Codable, Hashable, Sendable 
   }
 }
 
-struct FilmVideoModel: Codable, Identifiable, Sendable {
+enum FilmModelCapability: String, Sendable {
+  case video, music
+}
+
+// Film Studio routes synthesis by provider, independently of the writing model.
+enum SpeechProvider: String, CaseIterable, Sendable {
+  case gemini = "Gemini"
+  case azure = "Azure"
+}
+
+struct FilmGenerationModel: Codable, Identifiable, Sendable {
   let id: String
   let displayName: String
   let provider: String?
@@ -260,6 +270,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case humanize
   case generateImage
   case generateVideo
+  case translateVideo
   case generateAudio
   case generateNarrative
   case generateNarration
@@ -286,6 +297,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Humanize"
     case .generateImage: "Generate Image"
     case .generateVideo: "Generate Video"
+    case .translateVideo: "Translate Video Project"
     case .generateAudio: "Generate Audio"
     case .generateNarrative: "Generate Narrative"
     case .generateNarration: "Generate Narration"
@@ -312,6 +324,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
     case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
+    case .translateVideo: "Choose what to translate in a new Film Studio composition. The original stays unchanged."
     case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
@@ -338,6 +351,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "wand.and.sparkles"
     case .generateImage: "photo.badge.plus"
     case .generateVideo: "film"
+    case .translateVideo: "captions.bubble"
     case .generateAudio: "waveform"
     case .generateNarrative: "text.book.closed"
     case .generateNarration: "mic.fill"
@@ -353,7 +367,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     switch self {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize:
       return .text
-    case .generateImage, .generateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
+    case .generateImage, .generateVideo, .translateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
     case .originalText, .splitByPlatform, .compose, .review, .sendEmail:
       return .workflow
@@ -362,18 +376,19 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var modelKind: ModelKind? {
     switch self {
-    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative: .text
+    case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .translateVideo: .text
     case .generateImage: .image
     case .originalText, .splitByPlatform, .compose, .review, .sendEmail,
          .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
 
+  var isTranslation: Bool { self == .translate || self == .translateVideo }
   var isAudioStep: Bool { self == .generateMusic || self == .generateAudio || self == .generateNarration }
 
   var requiresFilmStudio: Bool {
     switch self {
-    case .generateVideo, .generateNarration, .generateMusic, .generateAudio:
+    case .generateVideo, .translateVideo, .generateNarration, .generateMusic, .generateAudio:
       return true
     default:
       return false
@@ -397,7 +412,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .references
     case .generateImage:
       return .image
-    case .generateVideo:
+    case .generateVideo, .translateVideo:
       return .video
     case .generateAudio:
       return .audio
@@ -443,6 +458,18 @@ struct FilmRenderSettings: Codable, Hashable, Sendable {
   }
 }
 
+enum VideoTranslationPart: String, CaseIterable, Codable, Sendable {
+  case remotion, captions, narration
+
+  var title: String {
+    switch self {
+    case .remotion: "Remotion text"
+    case .captions: "Captions (SRT)"
+    case .narration: "Narration and script"
+    }
+  }
+}
+
 struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var id: UUID
   var kind: StepKind
@@ -452,6 +479,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var orderIndex: Int
   var instructions: String
   var targetLanguageCode: String?
+  var translationParts: Set<VideoTranslationPart>?
+  var translatedParts: Set<VideoTranslationPart> { translationParts ?? Set(VideoTranslationPart.allCases) }
   var toneRaw: String?
   var presetID: String?
 
@@ -481,6 +510,10 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var filmStudioMode: FilmStudioMode?
   /// Nil keeps existing editable compositions local, even for old flows with a stale modelRef.
   var videoModelID: String?
+  // Nil preserves Film Studio defaults and the saved rewrite model in older flows.
+  var musicModelID: String?
+  var speechProvider: String?
+  var agentChoosesNarrative: Bool?
   // Optional so saved workflows keep their legacy rendering and direct synthesis behavior.
   var agentMotion: Bool?
   /// Agent compositions only. Nil in older flows, so they never start paid generation on their own.
@@ -497,16 +530,24 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var includesNarration: Bool { usesMotionAgent && motionNarration == true }
   var includesMusic: Bool { usesMotionAgent && motionMusic == true }
   var includes3D: Bool { usesMotionAgent && motion3D == true }
-  static let agentVideoModel = "auto"
+  static let automaticModel = "auto"
+  static let agentVideoModel = automaticModel
+  var audioSelection: String? { isMusic ? musicModelID : speechProvider }
+  var choosesAudioModel: Bool { kind.isAudioStep && audioSelection == Self.automaticModel }
   var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
+  var isEditableVideo: Bool { (kind == .generateVideo && !usesVideoModel) || kind == .translateVideo }
   var videoLabel: String {
+    if kind == .translateVideo { return displayLabel }
     guard let videoModelID else { return usesMotionAgent ? "Agent composition" : videoMode.title }
     return videoModelID == Self.agentVideoModel ? "Agent decides" : videoModelID
   }
-  var videoDurations: [Int] {
-    guard let id = videoModelID else { return Array(1...300) }
+  var modelVideoDurations: [Int] {
+    guard let id = videoModelID else { return [] }
     if id == Self.agentVideoModel { return Array(3...15) }
-    return FilmVideoModel.durations(for: id)
+    return FilmGenerationModel.durations(for: id)
+  }
+  var supportsVideoDuration: Bool {
+    usesVideoModel ? modelVideoDurations.contains(videoSeconds) : VideoLength.validSeconds.contains(videoSeconds)
   }
   var videoSeconds: Int { durationSeconds ?? (usesVideoModel ? 8 : 10) }
   var videoLength: VideoLength { VideoLength(seconds: videoSeconds) }
@@ -607,9 +648,9 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
 
   var displayLabel: String {
     if let alias { return "Rewrite · \(alias)" }
-    if kind == .translate, let code = targetLanguageCode {
+    if kind.isTranslation, let code = targetLanguageCode {
       let langName = Language.named(code: code).name
-      return "Translate → \(langName)"
+      return kind == .translateVideo ? "Translate Video → \(langName)" : "Translate → \(langName)"
     }
     if kind == .sendEmail, let to = emailTo?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty {
       let first = to.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
@@ -643,12 +684,18 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       emailBcc ?? "",
       emailSubject ?? "",
     ]
+    if kind == .translateVideo {
+      values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
+    }
     if !usesPreviousOutput { values.append("independent") }
     if usesMotionAgent { values.append("motion") }
     if includesNarration { values.append("motionNarration") }
     if includesMusic { values.append("motionMusic") }
     if includes3D { values.append("motion3D") }
     if filmStudioImage == true { values.append("filmImage") }
+    if (isMusic || includesMusic), let musicModelID { values.append("musicModel:" + musicModelID) }
+    if ((kind.isAudioStep && !isMusic) || includesNarration), let speechProvider { values.append("speech:" + speechProvider) }
+    if kind == .generateNarrative && agentChoosesNarrative == true { values.append("chooseNarrative") }
     if audioIsMusic == true { values.append("music") }
     if kind.isAudioStep && usesAudioAgent { values.append("direction") }
     if let settings = renderSettings, settings != FilmRenderSettings() {
@@ -734,7 +781,7 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
       } else if step.kind == .translate, let code = step.targetLanguageCode {
         parts.append("Translate \(code.uppercased())")
       } else {
-        parts.append(step.title)
+        parts.append(step.kind == .translateVideo ? step.displayLabel : step.title)
       }
     }
     if parts.isEmpty {
@@ -920,6 +967,28 @@ enum WorkflowGraphBuilder {
 enum VideoLength: String, CaseIterable, Identifiable, Sendable {
   case short, medium, long, custom
   var id: Self { self }
+
+  // Keep frame counts and caption milliseconds exactly representable in JSON and JavaScript.
+  static let validSeconds = 1...(((1 << 53) - 1) / 1000)
+
+  static func parse(_ input: String) -> Int? {
+    let fields = input.trimmed.split(separator: ":", omittingEmptySubsequences: false)
+    guard (1...3).contains(fields.count) else { return nil }
+    var total = 0
+    for (index, field) in fields.enumerated() {
+      guard field.allSatisfy(\.isNumber), let value = Int(field),
+            index == 0 || value < 60, value <= validSeconds.upperBound else { return nil }
+      total = total * 60 + value
+      guard total <= validSeconds.upperBound else { return nil }
+    }
+    return validSeconds.contains(total) ? total : nil
+  }
+
+  static func formatted(_ seconds: Int) -> String {
+    let minutes = seconds / 60
+    let prefix = minutes < 60 ? String(minutes) : "\(minutes / 60):" + String(format: "%02d", minutes % 60)
+    return prefix + String(format: ":%02d", seconds % 60)
+  }
 
   var seconds: Int? {
     switch self {

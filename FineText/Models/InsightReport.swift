@@ -33,6 +33,8 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
 /// Evidence-based analysis report produced by the Insights agent, with an optional proposed flow revision diff.
 @Model final class InsightReport {
   var id = UUID()
+  /// Existing reports have no draft filter and appear under All Drafts.
+  var draftID: UUID?
   var conversationID: UUID?
   var dashboardData: Data?
   var generationError: String?

@@ -29,6 +29,8 @@ enum StarterFlows {
     )
     initial.selectedWorkflowVersionNumber = starter?.currentVersionNumber
     context.insert(initial)
+    let launch = FetchDescriptor<PublishedPost>(predicate: #Predicate { $0.remotePostID == "demo_x_1" })
+    if let post = try? context.fetch(launch).first { post.draftID = initial.id }
     // Seed an initial realistic multi-platform Composer batch (X ready, YouTube needs video, TikTok export-only)
     let xComp = PlatformComposition(
       draftID: initial.id,
