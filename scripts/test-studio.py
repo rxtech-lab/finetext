@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Publishing/Outlook/OutlookPublishingConnector.swift',
         'FineText/Services/PerformanceTracking/PerformanceTrackingService.swift',
         'FineText/Services/Insights/InsightsAgentService.swift',
+        'FineText/Services/Agent/AgentActivity.swift',
         'FineText/Services/Agent/AgentUISpec.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
