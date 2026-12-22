@@ -440,6 +440,31 @@ extension Workspace {
     await executeFlow(run, draft: draft, scope: scope)
   }
 
+  /// Bring the saved flow's edited settings into this run, then rerun from the edited step.
+  func rerunWithEdits(_ run: WorkflowRun, from stepID: UUID) async {
+    guard !isExecutingFlow, activeRun?.id == run.id, let workflow = selectedWorkflow,
+          let draft = drafts.first(where: { $0.id == run.draftID }) else { return }
+    do {
+      guard storageHealth.isPersistent else { throw WorkflowEngineError.temporaryStorageBlocksExternalOperation }
+      try workflowEngine.extendRun(run, draft: draft, workflow: workflow, allowingEdits: true)
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+      return
+    }
+    // An edited earlier step has to finish first. Resume reaches this step in order.
+    await resumeRun(run, scope: run.canRerunStep(stepID) ? .step(stepID) : .resume)
+  }
+
+  func openFilmStudioProject(_ filmID: String) async {
+    showOverlay("Opening Film Studio…", symbol: "film", isWorking: true)
+    do {
+      try await filmStudio.openProject(filmID)
+      showOverlay("Opened project in Film Studio", symbol: "checkmark.circle")
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
   private func executeFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope = .resume) async {
     executingRun = run
     defer {
@@ -758,25 +783,34 @@ extension Workspace {
       return ("", nil, nil)
     }
     let messages = [ChatMessage(role: "user", content: prompt)]
-    if providers.isAgent(resolved) {
-      let text = try await AgentTextSession.chat(
-        client: providers.agentClient(for: resolved), messages: messages,
-        model: CLIModels.explicitModel(resolved.modelID), status: "Generating…",
-        onStatus: { _ in }, onDelta: { _ in }
-      )
-      return (text, resolved.modelID, nil)
+    // Show the exchange live in the step inspector.
+    let activity = AgentActivity.shared
+    let reply = activity.request(prompt, model: resolved.modelID)
+    let onDelta: @MainActor @Sendable (String) -> Void = { activity.stream($0, into: reply) }
+    do {
+      let text: String
+      var cost: Double?
+      if providers.isAgent(resolved) {
+        text = try await AgentTextSession.chat(
+          client: providers.agentClient(for: resolved), messages: messages,
+          model: CLIModels.explicitModel(resolved.modelID), status: "Generating…",
+          onStatus: { _ in }, onDelta: onDelta
+        )
+      } else if resolved.isLocal {
+        text = try await LocalLLM.shared.streamChat(model: resolved.modelID, messages: messages, onLoading: {}, onDelta: onDelta)
+        cost = 0
+      } else if providers.isFlowcy(resolved) {
+        text = try await providers.flowcy.streamChat(modelID: resolved.modelID, messages: messages, onDelta: onDelta)
+      } else {
+        let client = try providers.client(for: resolved)
+        text = try await client.streamChat(model: resolved.modelID, messages: messages, onUsage: { _ in }, onDelta: onDelta)
+      }
+      activity.finish(reply, text: text)
+      return (text, resolved.modelID, cost)
+    } catch {
+      activity.finish(reply, text: nil, error: error)
+      throw error
     }
-    if resolved.isLocal {
-      let text = try await LocalLLM.shared.streamChat(model: resolved.modelID, messages: messages, onLoading: {}, onDelta: { _ in })
-      return (text, resolved.modelID, 0)
-    }
-    if providers.isFlowcy(resolved) {
-      let text = try await providers.flowcy.streamChat(modelID: resolved.modelID, messages: messages, onDelta: { _ in })
-      return (text, resolved.modelID, nil)
-    }
-    let client = try providers.client(for: resolved)
-    let text = try await client.streamChat(model: resolved.modelID, messages: messages, onUsage: { _ in }, onDelta: { _ in })
-    return (text, resolved.modelID, nil)
   }
 
   @MainActor

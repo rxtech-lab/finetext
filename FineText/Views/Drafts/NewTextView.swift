@@ -5,40 +5,25 @@ struct NewTextView: View {
   @State private var checkWriting = false
   @State private var showAddTemporaryBranch = false
 
-  @State private var showFlow = false
+  nonisolated static let inspectorWidth: CGFloat = 300
   let draft: ContentDraft
+  let showInspector: Bool
   let onDelete: () -> Void
 
   var body: some View {
-    GeometryReader { geometry in
-      let compact = geometry.size.width < 740
-      HSplitView {
-        editor(compact: compact)
-          .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
-        if !compact {
-          inspector(for: draft)
-            .frame(minWidth: 280, idealWidth: 310, maxWidth: 380, maxHeight: .infinity)
-        }
+    HStack(spacing: 0) {
+      editor
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      if showInspector {
+        Divider()
+        inspector(for: draft)
+          .frame(width: Self.inspectorWidth)
       }
     }
     .sheet(isPresented: $checkWriting) { WritingCheckSheet(draft: draft) }
-    .sheet(isPresented: $showFlow) {
-      VStack(spacing: 0) {
-        HStack {
-          Text(draft.displayTitle).font(.headline).lineLimit(1)
-          Spacer()
-          Button("Done") { showFlow = false }
-            .keyboardShortcut(.cancelAction)
-        }
-        .padding()
-        Divider()
-        inspector(for: draft)
-      }
-      .frame(width: 380, height: 580)
-    }
   }
 
-  private func editor(compact: Bool) -> some View {
+  private var editor: some View {
     @Bindable var draft = self.draft
 
     return VStack(spacing: 0) {
@@ -51,9 +36,6 @@ struct NewTextView: View {
           Spacer()
           Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
             .disabled(draft.plainText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
-          if compact {
-            Button("Flow", systemImage: "arrow.triangle.branch") { showFlow = true }
-          }
           Menu {
             Text("Updated \(draft.updatedAt.formatted(date: .long, time: .shortened))")
             Button("Export Markdown…") { studio.exportDraft(draft) }
@@ -87,9 +69,12 @@ struct NewTextView: View {
       Divider()
 
       HStack(spacing: 10) {
-        Text(LocalizableKey.characterCount.format(draft.plainText.count))
-          .font(.callout.monospacedDigit())
-          .foregroundStyle(.secondary)
+        ViewThatFits(in: .horizontal) {
+          Text(LocalizableKey.characterCount.format(draft.plainText.count))
+          Text(draft.plainText.count, format: .number)
+        }
+        .font(.callout.monospacedDigit())
+        .foregroundStyle(.secondary)
         Spacer()
         if studio.activeRun?.draftID == draft.id {
           Button("Review Results") { studio.selectedDestination = .composer }
@@ -227,7 +212,6 @@ struct NewTextView: View {
       HStack {
         if [.interrupted, .paused, .stopped, .failed].contains(run.status) {
           Button("Resume Flow") {
-            showFlow = false
             Task { await studio.resumeRun(run) }
           }
           .disabled(studio.isExecutingFlow)

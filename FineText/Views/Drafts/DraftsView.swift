@@ -36,6 +36,14 @@ struct DraftsView: View {
   @Environment(StudioController.self) private var studio
   @State private var searchText = ""
   @State private var pendingDeleteDraft: ContentDraft?
+  @SceneStorage("drafts.showList") private var showList = true
+  @SceneStorage("drafts.showInspector") private var showInspector = true
+  @State private var fitsBothPanels = false
+
+  private let listWidth: CGFloat = 240
+  private var inspectorVisible: Bool {
+    showInspector && (fitsBothPanels || !showList) && studio.activeDraft != nil
+  }
 
   private var filteredDrafts: [ContentDraft] {
     let q = searchText.trimmed
@@ -59,48 +67,14 @@ struct DraftsView: View {
   }
 
   var body: some View {
-    let drafts = filteredDrafts
     HStack(spacing: 0) {
-      LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
-        List(drafts, selection: selection) { draft in
-          VStack(alignment: .leading, spacing: 6) {
-            Text(draft.displayTitle)
-              .font(.headline)
-              .lineLimit(1)
-            Text(draft.plainText.trimmed.isEmpty ? "Empty draft" : draft.plainText)
-              .foregroundStyle(.secondary)
-              .lineLimit(2)
-            HStack {
-              Text(draft.updatedAt, format: .relative(presentation: .named))
-              Spacer()
-              if let run = studio.runs.first(where: { $0.id == draft.latestRunID }) {
-                Label(run.status.displayName, systemImage: "circle.fill")
-                  .foregroundStyle(statusColor(run.status))
-              }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-          }
-          .padding(.vertical, 8)
-          .tag(draft.id)
-          .contextMenu {
-            Button("Export Markdown…") { studio.exportDraft(draft) }
-            Divider()
-            Button("Delete Draft", role: .destructive) { pendingDeleteDraft = draft }
-          }
-        }
-        .overlay {
-          if drafts.isEmpty && !searchText.trimmed.isEmpty {
-            ContentUnavailableView.search(text: searchText)
-          }
-        }
+      if showList {
+        draftList.frame(width: listWidth)
+        Divider()
       }
-      .frame(width: 240)
-
-      Divider()
 
       if let draft = studio.activeDraft {
-        NewTextView(draft: draft) { pendingDeleteDraft = draft }
+        NewTextView(draft: draft, showInspector: inspectorVisible) { pendingDeleteDraft = draft }
           .id(draft.id)
       } else {
         ContentUnavailableView {
@@ -111,6 +85,31 @@ struct DraftsView: View {
           Button("New Draft") { studio.createNewDraft() }
             .buttonStyle(.borderedProminent)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .onGeometryChange(for: Bool.self) { geometry in
+      // Leave space for the editor controls and both dividers.
+      geometry.size.width >= listWidth + NewTextView.inspectorWidth + 440 + 2
+    } action: { fitsBothPanels = $0 }
+    .toolbar {
+      ToolbarItemGroup(placement: .primaryAction) {
+        Button("Draft List", systemImage: "list.bullet.rectangle") {
+          if !fitsBothPanels { showInspector = false }
+          showList.toggle()
+        }
+        .help(showList ? "Hide draft list" : "Show draft list")
+        .accessibilityValue(showList ? "Shown" : "Hidden")
+
+        Button("Flow Inspector", systemImage: "sidebar.right") {
+          let show = !inspectorVisible
+          if show && !fitsBothPanels { showList = false }
+          showInspector = show
+        }
+        .help(inspectorVisible ? "Hide flow inspector" : "Show flow inspector")
+        .accessibilityValue(inspectorVisible ? "Shown" : "Hidden")
+        .disabled(studio.activeDraft == nil)
       }
     }
     .onChange(of: studio.activeDraft?.id) { _, id in
@@ -132,6 +131,44 @@ struct DraftsView: View {
       }
     } message: {
       Text("The draft and its unsent edits will be removed. Published posts remain in Published history.")
+    }
+  }
+
+  private var draftList: some View {
+    let drafts = filteredDrafts
+    return LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
+      List(drafts, selection: selection) { draft in
+        VStack(alignment: .leading, spacing: 6) {
+          Text(draft.displayTitle)
+            .font(.headline)
+            .lineLimit(1)
+          Text(draft.plainText.trimmed.isEmpty ? "Empty draft" : draft.plainText)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+          HStack {
+            Text(draft.updatedAt, format: .relative(presentation: .named))
+            Spacer()
+            if let run = studio.runs.first(where: { $0.id == draft.latestRunID }) {
+              Label(run.status.displayName, systemImage: "circle.fill")
+                .foregroundStyle(statusColor(run.status))
+            }
+          }
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 8)
+        .tag(draft.id)
+        .contextMenu {
+          Button("Export Markdown…") { studio.exportDraft(draft) }
+          Divider()
+          Button("Delete Draft", role: .destructive) { pendingDeleteDraft = draft }
+        }
+      }
+      .overlay {
+        if drafts.isEmpty && !searchText.trimmed.isEmpty {
+          ContentUnavailableView.search(text: searchText)
+        }
+      }
     }
   }
 

@@ -33,6 +33,10 @@ struct FilmStudioClip: Sendable {
   var script: String?
   var settings: FilmRenderSettings?
   var brief: String?
+  /// Generated scores are 30 or 60 seconds long. Repeat them under a longer agent film.
+  var loops = false
+  /// Timed captions saved with narration that was written for the film.
+  var captions: String?
   var isCutaway: Bool { kind == .image || (kind == .video && sourceID.hasPrefix("video:")) }
 }
 
@@ -57,6 +61,8 @@ enum FilmStudioError: LocalizedError, Sendable {
   case cloudTimeout(filmID: String, itemID: String, jobID: String)
   case localRenderInterrupted(filmID: String, itemID: String, reason: String)
   case toolError(String)
+  /// Agent-written motion that needs a correction before it can render.
+  case invalidComposition(String)
 
   enum Recovery {
     case install, connection, selectFilm, inspectStep
@@ -95,6 +101,8 @@ enum FilmStudioError: LocalizedError, Sendable {
       return "Local render was interrupted (\(reason)). Restart locally to begin rendering again."
     case .toolError(let message):
       return message
+    case .invalidComposition(let problem):
+      return "The agent’s animation couldn’t be used. \(problem)"
     }
   }
 }
@@ -134,10 +142,12 @@ protocol FilmStudioTransport: Sendable {
   func createLegacyFilm() async throws -> FilmStudioDocument?
   func videoModels(refresh: Bool) async throws -> [FilmVideoModel]
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String]
+  func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws
 }
 
 extension FilmStudioTransport {
   func createLegacyFilm() async throws -> FilmStudioDocument? { nil }
+  func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {}
 }
 
 /// Live local MCP client for Film Studio (`film-workflow`).
@@ -209,10 +219,29 @@ struct LiveFilmStudioTransport: FilmStudioTransport {
       return try await recoverVideoJob(name, arguments.compactMapValues { $0 as? String })
     }
     let slow = ["video_generate", "sequence_render", "narration_generate", "music_generate", "image_generate"]
-    let result = try await call(name, arguments, timeout: slow.contains(name) ? 7200 : 60)
+    let timeout: TimeInterval = slow.contains(name) ? 7200 : name == "remotion_take_screenshots" ? 300 : 60
+    let result = try await call(name, arguments, timeout: timeout)
     return result.compactMapValues { value in
       (value as? String) ?? (value as? NSNumber)?.stringValue
     }
+  }
+
+  func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {
+    let target = ["film": film, "sequence_id": sequence]
+    guard var timeline = try await call("sequence_get", target)["timeline"] as? [String: Any],
+          let tracks = timeline["tracks"] as? [[String: Any]] else {
+      throw FilmStudioError.mcpUnavailable("Missing sequence timeline.")
+    }
+    timeline["tracks"] = tracks.map { track in
+      var track = track
+      track["clips"] = (track["clips"] as? [[String: Any]])?.map { clip in
+        var clip = clip
+        if (clip["source"] as? [String: Any])?["id"] as? String == sourceID { clip["volume"] = volume }
+        return clip
+      }
+      return track
+    }
+    _ = try await call("sequence_set_timeline", ["film": film, "sequence_id": sequence, "timeline": timeline])
   }
 
   private func listedFilm(id: String?) async throws -> FilmStudioDocument {
@@ -444,10 +473,18 @@ final class FilmStudioClient: Sendable {
       ])
       return try validatedDocument(created)
     }
+    // Preserve legacy active-film selection for unbound runs only.
+    if id == nil {
+      do {
+        return try validatedDocument(await transport.callTool(name: "film_list", arguments: [:]))
+      } catch FilmStudioError.noActiveFilm {
+        // A supported legacy build can open a new empty package.
+      }
+    }
+    try Task.checkCancellation()
     if let created = try await transport.createLegacyFilm() { return created }
-    // Never redirect a stale workflow to an unrelated active project.
     if let id { throw FilmStudioError.filmUnavailable(id) }
-    return try validatedDocument(await transport.callTool(name: "film_list", arguments: [:]))
+    throw FilmStudioError.noActiveFilm
   }
 
   private func validatedDocument(_ raw: [String: String], expectedID: String? = nil) throws -> FilmStudioDocument {
@@ -534,23 +571,133 @@ final class FilmStudioClient: Sendable {
 
   func generateVideo(filmID: String?, composition: FilmStudioComposition,
                      audio: [FilmStudioClip] = []) async throws -> FilmStudioMediaResponse {
+    let video = try await stage(composition, filmID: filmID, audio: audio)
+    return try await render(composition, video: video, audio: audio)
+  }
+
+  /// Save the composition in Film Studio and compile it. Pass `replacing` to correct an earlier
+  /// attempt in place, so a rejected draft never leaves extra items in the project.
+  func stage(_ composition: FilmStudioComposition, filmID: String?, audio: [FilmStudioClip] = [],
+             replacing previous: FilmStudioClip? = nil) async throws -> FilmStudioClip {
     let tools = ["footage_create", "footage_update"] + Self.sequenceTools
-    let film = try await document(filmID, requiring: composition.cuts.isEmpty ? tools : tools + ["sequence_add_track"],
-                                  canCreate: composition.cuts.isEmpty && audio.isEmpty)
-    return try await renderQueue.enqueue(label: film.id) {
-      let item = try await self.createItem("remotion", in: film, fields: [
-        "prompt": composition.instructions, "text": composition.script,
-        "durationSeconds": composition.seconds, "compositionWidth": composition.width,
-        "compositionHeight": composition.height, "compositionFps": composition.fps,
-        "compositionSource": try composition.source()
+    let film = try await document(previous?.filmID ?? filmID,
+                                  requiring: composition.cuts.isEmpty ? tools : tools + ["sequence_add_track"],
+                                  canCreate: previous == nil && composition.cuts.isEmpty && audio.isEmpty)
+    let fields: [String: any Sendable] = [
+      "prompt": composition.instructions, "text": composition.script,
+      "durationSeconds": composition.seconds, "compositionWidth": composition.width,
+      "compositionHeight": composition.height, "compositionFps": composition.fps,
+      "compositionSource": try composition.source()
+    ]
+    let source: String
+    if let previous {
+      source = previous.sourceID
+      _ = try await transport.callTool(name: "footage_update", arguments: [
+        "film": film.id, "footage_id": Self.itemID(source), "fields": fields
       ])
-      guard let source = item.source, source.hasPrefix("remotion:") else {
+    } else {
+      let item = try await createItem("remotion", in: film, fields: fields)
+      guard let created = item.source, created.hasPrefix("remotion:") else {
         throw FilmStudioError.toolError("Film Studio didn’t return a Remotion timeline source.")
       }
-      let video = FilmStudioClip(kind: .video, filmID: film.id, sourceID: source,
-                                 duration: Double(composition.seconds))
-      return try await self.render(film, title: "FineText " + composition.mode.title, video: video,
-        audio: audio, width: composition.width, height: composition.height, fps: composition.fps, cuts: composition.cuts)
+      source = created
+    }
+    return FilmStudioClip(kind: .video, filmID: film.id, sourceID: source, duration: Double(composition.seconds))
+  }
+
+  func render(_ composition: FilmStudioComposition, video: FilmStudioClip,
+              audio: [FilmStudioClip]) async throws -> FilmStudioMediaResponse {
+    let film = try await document(video.filmID, requiring: Self.sequenceTools)
+    return try await renderQueue.enqueue(label: film.id) {
+      try await self.render(film, title: "FineText " + composition.mode.title, video: video, audio: audio,
+        width: composition.width, height: composition.height, fps: composition.fps, cuts: composition.cuts)
+    }
+  }
+
+  private static func itemID(_ source: String) -> String { String(source.dropFirst("remotion:".count)) }
+
+  /// Render test frames so the agent can fix compile and runtime errors before the full export.
+  func checkComposition(_ video: FilmStudioClip) async throws {
+    guard try await transport.listTools().contains("remotion_take_screenshots") else { return }
+    try await renderQueue.enqueue(label: video.filmID) {
+      do {
+        _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: [
+          "film": video.filmID, "footage_id": Self.itemID(video.sourceID), "count": 6
+        ])
+      } catch FilmStudioError.toolError(let message) {
+        throw FilmStudioError.invalidComposition(MotionSource.problem(message) ?? message)
+      }
+    }
+  }
+
+  struct EditableComposition: Sendable {
+    let video: FilmStudioClip
+    let source: String
+    let width, height, fps, seconds: Int
+  }
+
+  func composition(_ video: FilmStudioClip) async throws -> EditableComposition {
+    guard video.sourceID.hasPrefix("remotion:") else {
+      throw FilmStudioError.toolError("Only Film Studio compositions can be edited. Rerun this step with Agent composition.")
+    }
+    let film = try await document(video.filmID, requiring: ["footage_get", "footage_update"])
+    let item = try await transport.callTool(name: "footage_get", arguments: ["film": film.id, "footage_id": Self.itemID(video.sourceID)])
+    guard let source = item["compositionSource"], let width = item["compositionWidth"].flatMap(Int.init),
+          let height = item["compositionHeight"].flatMap(Int.init) else {
+      throw FilmStudioError.toolError("Film Studio returned an incomplete composition.")
+    }
+    let seconds = item["durationSeconds"].flatMap(Double.init) ?? video.duration ?? 10
+    return EditableComposition(video: video, source: source, width: width, height: height,
+      fps: item["compositionFps"].flatMap(Int.init) ?? 30, seconds: max(1, Int(seconds.rounded())))
+  }
+
+  /// Save an edit only if it compiles. Otherwise restore the version that works.
+  func save(_ code: String, seconds: Int, allows3D: Bool, in current: EditableComposition,
+            visuals: [FilmStudioClip]) async throws {
+    guard (1...300).contains(seconds) else { throw FilmStudioError.invalidComposition("Choose a duration from 1 to 300 seconds.") }
+    try MotionSource.check(code, allows3D: allows3D)
+    let cuts = try MotionCut.read(source: current.source, visuals: visuals, seconds: Double(seconds))
+    let source = try MotionSource.assemble(code, width: current.width, height: current.height, fps: current.fps,
+                                           seconds: seconds, cuts: cuts)
+    func update(_ source: String, _ seconds: Int) async throws {
+      _ = try await transport.callTool(name: "footage_update", arguments: [
+        "film": current.video.filmID, "footage_id": Self.itemID(current.video.sourceID),
+        "fields": ["compositionSource": source, "durationSeconds": seconds] as [String: any Sendable]
+      ])
+    }
+    try await update(source, seconds)
+    do {
+      try await checkComposition(current.video)
+    } catch {
+      try await update(current.source, current.seconds)
+      throw error
+    }
+  }
+
+  /// Find a saved project without Film Studio running, then ask Film Studio for projects stored elsewhere.
+  func openProject(_ filmID: String) async throws {
+    guard let app = LiveFilmStudioTransport.applicationURL else { throw FilmStudioError.notInstalled }
+    let package: URL
+    if let saved = Self.savedProject(filmID) {
+      package = saved
+    } else {
+      try await transport.launchIfNeeded()
+      let film = try await transport.callTool(name: "film_list", arguments: ["film": filmID])
+      guard let path = film["path"], FileManager.default.fileExists(atPath: path) else {
+        throw FilmStudioError.filmUnavailable(filmID)
+      }
+      package = URL(fileURLWithPath: path)
+    }
+    _ = try await NSWorkspace.shared.open([package], withApplicationAt: app, configuration: .init())
+  }
+
+  static func savedProject(_ filmID: String, in directory: URL = .moviesDirectory) -> URL? {
+    let packages = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+    return packages.first { package in
+      guard package.pathExtension == "rxfilmstudio",
+            let data = try? Data(contentsOf: package.appending(path: "Document.json")),
+            let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+      return (metadata["id"] as? String)?.caseInsensitiveCompare(filmID) == .orderedSame
     }
   }
 
@@ -563,8 +710,7 @@ final class FilmStudioClient: Sendable {
     var sourceFPS = video.settings?.fps
     var editList: [MotionCut] = []
     if editable {
-      let id = String(video.sourceID.dropFirst("remotion:".count))
-      let item = try await transport.callTool(name: "footage_get", arguments: ["film": film.id, "footage_id": id])
+      let item = try await transport.callTool(name: "footage_get", arguments: ["film": film.id, "footage_id": Self.itemID(video.sourceID)])
       size = (item["compositionWidth"].flatMap(Int.init), item["compositionHeight"].flatMap(Int.init))
       sourceFPS = item["compositionFps"].flatMap(Int.init) ?? sourceFPS
       editList = try MotionCut.read(source: item["compositionSource"] ?? "",
@@ -609,6 +755,19 @@ final class FilmStudioClient: Sendable {
                                           "track": track, "start": 0]
       if let duration = video.duration { args["duration"] = min(duration, clip.duration ?? duration) }
       _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
+      guard clip.loops, let total = video.duration, let length = clip.duration, length >= 1 else { continue }
+      var start = length
+      while total - start > 0.1 {
+        try Task.checkCancellation()
+        args["start"] = start
+        args["duration"] = min(length, total - start)
+        _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
+        start += length
+      }
+    }
+    // Keep the score under the voice. A mix at full volume is still better than losing the render.
+    if let music = audio.first(where: { $0.kind == .music }), audio.contains(where: { $0.kind == .narration }) {
+      try? await transport.setVolume(0.2, of: music.sourceID, sequence: id, film: film.id)
     }
     for cut in cuts {
       try Task.checkCancellation()
@@ -626,6 +785,10 @@ final class FilmStudioClient: Sendable {
       response.width = response.width ?? width
       response.height = response.height ?? height
       return response
+    } catch FilmStudioError.toolError(let message) where video.sourceID.hasPrefix("remotion:") {
+      // Test frames can miss a frame that fails, so report those errors like compile errors.
+      if let problem = MotionSource.problem(message) { throw FilmStudioError.invalidComposition(problem) }
+      throw FilmStudioError.toolError(message)
     } catch FilmStudioError.mcpUnavailable(let detail) {
       throw FilmStudioError.localRenderInterrupted(filmID: film.id, itemID: id, reason: detail)
     }

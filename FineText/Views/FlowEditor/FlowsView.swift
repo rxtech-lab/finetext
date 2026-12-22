@@ -6,6 +6,7 @@ import SwiftUI
 struct FlowsView: View {
   @Environment(StudioController.self) private var studio
   @Environment(ProviderStore.self) private var providers
+  @Environment(\.openWindow) private var openWindow
   @State private var mode: FlowViewMode = .editor
   @State private var draftSteps: [WorkflowStepDefinition] = []
   @State private var hasUnsavedChanges = false
@@ -28,6 +29,7 @@ struct FlowsView: View {
   @State private var hoveredStepID: UUID?
   @State private var dropTargetID: UUID?
   @State private var pendingSavedRerun: WorkflowStepDefinition?
+  @State private var viewingChat: AgentActivity.Key?
 
   private struct StepInsertion: Identifiable {
     let id = UUID()
@@ -94,17 +96,18 @@ struct FlowsView: View {
         insertStep(kind: kind, dependsOnPrevious: depends, at: target)
       }
     }
-    .alert("Rerun the saved version?", isPresented: Binding(
+    .alert("Your edits can’t be added to this run", isPresented: Binding(
       get: { pendingSavedRerun != nil },
       set: { if !$0 { pendingSavedRerun = nil } }
     ), presenting: pendingSavedRerun) { step in
-      Button("Rerun from Here") {
+      Button(hasUnsavedChanges ? "Save & Run Entire Flow" : "Run Entire Flow", action: runEntireFlow)
+      Button("Rerun Without Edits") {
         guard let run = editorRun else { return }
         Task { await studio.resumeRun(run, scope: .step(step.id)) }
       }
       Button("Cancel", role: .cancel) {}
     } message: { step in
-      Text("This reruns “\(step.displayLabel)” and following steps in version \(editorRun?.workflowVersionNumber ?? 1). Changes since that run won’t be included.")
+      Text("The draft or earlier steps changed since version \(editorRun?.workflowVersionNumber ?? 1) ran. Run the entire flow to use your changes, or rerun “\(step.displayLabel)” with its previous settings.")
     }
     .confirmationDialog(
       removalTitle,
@@ -165,6 +168,9 @@ struct FlowsView: View {
         }
         studio.showOverlay("Moved \(preview.step.title) into \(selectedPlatforms.count) branch(es)", symbol: "arrow.triangle.branch")
       }
+    }
+    .sheet(item: $viewingChat) { key in
+      AgentActivityView(key: key, title: draftSteps.first { $0.id == key.stepID }?.displayLabel ?? "Agent Chat")
     }
     .sheet(item: $reviewing) { result in
       if let run = studio.activeRun, run.id == result.runID, let markup = result.correctionMarkup {
@@ -249,6 +255,13 @@ struct FlowsView: View {
   private var pendingExtension: WorkflowExecutionEngine.FlowExtension? {
     guard let run = editorRun, let draft = studio.activeDraft, let workflow = studio.selectedWorkflow else { return nil }
     return WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: workflow, steps: draftSteps)
+  }
+
+  /// Edited settings that can join the current run. Checked only when a rerun is requested or shown.
+  private func canApplyEdits(to run: WorkflowRun) -> Bool {
+    guard let draft = studio.activeDraft, let workflow = studio.selectedWorkflow else { return false }
+    return WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: workflow, steps: draftSteps,
+                                                 allowingEdits: true) != nil
   }
 
   private var topHeader: some View {
@@ -822,25 +835,39 @@ struct FlowsView: View {
   private var stepInspectorPane: some View {
     VStack(spacing: 0) {
       if let step = draftSteps.first(where: { $0.id == studio.selectedStepID }) {
-        HStack(spacing: 12) {
-          Image(systemName: step.kind.symbolName)
-            .font(.system(size: 19, weight: .medium))
-            .foregroundStyle(.tint)
-            .frame(width: 40, height: 40)
-            .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
-          VStack(alignment: .leading, spacing: 3) {
-            Text(step.displayLabel)
-              .font(.title3.weight(.semibold))
-              .accessibilityAddTraits(.isHeader)
-            Text(step.kind.subtitle)
-              .font(.callout)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
-            if let run = editorRun, let result = run.result(for: step.id),
-               [.completed, .failed, .outdated].contains(result.state) {
-              rerunButton(step: step, result: result, run: run)
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(alignment: .top, spacing: 12) {
+            Image(systemName: step.kind.symbolName)
+              .font(.system(size: 19, weight: .medium))
+              .foregroundStyle(.tint)
+              .frame(width: 40, height: 40)
+              .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+            VStack(alignment: .leading, spacing: 3) {
+              Text(step.displayLabel)
+                .font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+              Text(step.kind.subtitle)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { runActions(step) }
+            VStack(alignment: .leading, spacing: 8) { runActions(step) }
+          }
+          let chat = agentChatKey(for: step)
+          let film = savedFilmID(for: step)
+          if chat != nil || film != nil {
+            HStack(spacing: 8) {
+              if let chat { agentChatButton(chat) }
+              if let film {
+                Button("Open in Film Studio", systemImage: "arrow.up.forward.app") {
+                  Task { await studio.openFilmStudioProject(film) }
+                }
                 .buttonStyle(.bordered)
-                .padding(.top, 5)
+                .help("Open the saved project in Film Studio")
+              }
             }
           }
         }
@@ -849,14 +876,25 @@ struct FlowsView: View {
         Divider()
 
         let outputIDs = Set(editorRun?.result(for: step.id)?.outputMediaAssetIDs ?? [])
-        let media = studio.mediaAssets.filter { outputIDs.contains($0.id) }
+        let allMedia = studio.mediaAssets.filter { outputIDs.contains($0.id) }
         // Keep the main video visible while scrolling through its generation or export settings.
-        let pinVideo = (step.kind == .generateVideo || step.kind == .compose)
-          && media.count == 1 && media.first?.kind.isVideoCompatible == true
-        if pinVideo {
-          StepMediaOutput(assets: media)
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
+        // An agent film also saves its voice and score, which stay in the form below.
+        let mainVideo = step.kind == .generateVideo || step.kind == .compose
+          ? allMedia.first { $0.kind.isVideoCompatible && $0.id == editorRun?.result(for: step.id)?.outputMediaAssetIDs.last } : nil
+        let media = allMedia.filter { $0.id != mainVideo?.id }
+        if let mainVideo {
+          VStack(alignment: .leading, spacing: 8) {
+            StepMediaOutput(assets: [mainVideo])
+            if let used = editorRun?.frozenSteps.first(where: { $0.id == step.id }),
+               used.configurationFingerprint != step.configurationFingerprint {
+              Label("This video uses earlier settings (\(used.videoLabel)). Rerun to apply your changes.", systemImage: "clock.arrow.circlepath")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          .padding(.horizontal, 18)
+          .padding(.top, 14)
         }
 
         Form {
@@ -891,7 +929,7 @@ struct FlowsView: View {
               draftSteps[index] = updated
               hasUnsavedChanges = true
             }
-          ))
+          ), siblings: draftSteps.filter { $0.id != step.id && $0.branchPlatform == step.branchPlatform })
 
           if let platform = step.branchPlatform, step.kind != .sendEmail,
              let destination = WorkflowGraphBuilder.destinations(for: platform, in: draftSteps).first(where: {
@@ -900,7 +938,7 @@ struct FlowsView: View {
             publishingAccountPicker(for: step, platform: platform, destination: destination)
           }
 
-          if !pinVideo && !media.isEmpty {
+          if !media.isEmpty {
             Section("Media Output") {
               StepMediaOutput(assets: media)
             }
@@ -933,18 +971,70 @@ struct FlowsView: View {
     .accessibilityLabel("Step Inspector")
   }
 
+  /// A step that talked to a model or agent in this session, or is doing so now.
+  private func agentChatKey(for step: WorkflowStepDefinition) -> AgentActivity.Key? {
+    guard let run = editorRun else { return nil }
+    let key = AgentActivity.Key(runID: run.id, stepID: step.id)
+    let activity = AgentActivity.shared
+    return activity.isLive(key) || !activity.entries(for: key).isEmpty ? key : nil
+  }
+
+  private func agentChatButton(_ key: AgentActivity.Key) -> some View {
+    let live = AgentActivity.shared.isLive(key)
+    return Button {
+      viewingChat = key
+    } label: {
+      Label(live ? "Live Agent Chat" : "Agent Chat", systemImage: "bubble.left.and.text.bubble.right")
+        .symbolEffect(.pulse, isActive: live)
+    }
+    .buttonStyle(.bordered)
+    .tint(live ? .green : nil)
+    .help("See what this step asked the agent and how it replied")
+  }
+
+  @ViewBuilder private func runActions(_ step: WorkflowStepDefinition) -> some View {
+    if let run = editorRun, let result = run.result(for: step.id),
+       [.completed, .failed, .outdated].contains(result.state) {
+      rerunButton(step: step, result: result, run: run)
+        .buttonStyle(.bordered)
+    }
+    if step.kind == .generateVideo, !step.usesVideoModel { refineButton(step) }
+  }
+
   private func rerunButton(step: WorkflowStepDefinition, result: StepResult, run: WorkflowRun) -> some View {
     let recovering = result.externalJobID != nil && [.interrupted, .needsVerification].contains(result.state)
-    return Button(recovering ? "Check & Resume Job" : "Rerun from Here", systemImage: "arrow.clockwise") {
+    let title = recovering ? "Check & Resume Job" : hasUnsavedChanges ? "Save & Rerun from Here" : "Rerun from Here"
+    return Button(title, systemImage: "arrow.clockwise") {
       inspect(step)
-      if canUseSavedInputs {
+      if canUseSavedInputs || recovering {
         Task { await studio.resumeRun(run, scope: .step(step.id)) }
+      } else if canApplyEdits(to: run) {
+        guard !hasUnsavedChanges || saveChanges() else { return }
+        Task { await studio.rerunWithEdits(run, from: step.id) }
       } else {
         pendingSavedRerun = step
       }
     }
     .disabled(studio.isExecutingFlow || !studio.storageHealth.isPersistent || !run.canRerunStep(step.id))
     .help("Run this step again, then all following steps and dependent branches.")
+  }
+
+  private func refineButton(_ step: WorkflowStepDefinition) -> some View {
+    let run = editorRun
+    let video = VideoRefinement.editableVideo(in: run?.result(for: step.id), assets: studio.mediaAssets)
+    return Button("Refine with Agent", systemImage: "sparkles") {
+      guard let run else { return }
+      openWindow(id: AppNavigation.videoAgentWindowID, value: VideoRefinementTarget(runID: run.id, stepID: step.id))
+    }
+    .buttonStyle(.bordered)
+    .disabled(video == nil)
+    .help(video == nil ? "Run this step first, then refine its video by chat" : "Chat with an agent to change this video")
+  }
+
+  private func savedFilmID(for step: WorkflowStepDefinition) -> String? {
+    guard step.kind.requiresFilmStudio || step.kind == .generateImage || step.kind == .compose,
+          let film = editorRun?.result(for: step.id)?.externalFilmID, !film.isEmpty else { return nil }
+    return film
   }
 
   private func executionDetails(step: WorkflowStepDefinition, result: StepResult, run: WorkflowRun) -> some View {
@@ -1398,6 +1488,7 @@ private struct StepMediaOutput: View {
 private struct StepConfiguration: View {
   @Environment(StudioController.self) private var studio
   @Binding var step: WorkflowStepDefinition
+  let siblings: [WorkflowStepDefinition]
 
   private var emailAccounts: [PublishingAccount] {
     studio.accounts.filter { $0.platform.isEmail }
@@ -1540,7 +1631,7 @@ private struct StepConfiguration: View {
     }
 
     if step.kind == .generateVideo {
-      VideoStepConfiguration(step: $step)
+      VideoStepConfiguration(step: $step, siblings: siblings)
         .id(step.id)
     } else if step.kind.isAudioStep {
       Section {
@@ -1652,9 +1743,18 @@ private struct VideoStepConfiguration: View {
   private enum Creation { case template, agent, model }
   @Environment(StudioController.self) private var studio
   @Binding var step: WorkflowStepDefinition
+  let siblings: [WorkflowStepDefinition]
   @State private var models: [FilmVideoModel] = []
   @State private var loadError: String?
   @State private var loading = false
+  @State private var customLength = false
+
+  private var hasNarrationStep: Bool { siblings.contains { $0.kind.isAudioStep && !$0.isMusic } }
+  private var hasMusicStep: Bool { siblings.contains { $0.isMusic } }
+
+  private func option(_ path: WritableKeyPath<WorkflowStepDefinition, Bool?>) -> Binding<Bool> {
+    Binding(get: { step[keyPath: path] == true }, set: { step[keyPath: path] = $0 })
+  }
 
   private func choose(_ id: String?) {
     var updated = step
@@ -1674,6 +1774,10 @@ private struct VideoStepConfiguration: View {
         set: { mode in
           choose(mode == .model ? WorkflowStepDefinition.agentVideoModel : nil)
           step.agentMotion = mode == .agent
+          // A separate step in the same branch already provides that track.
+          step.motionNarration = mode == .agent ? !hasNarrationStep : nil
+          step.motionMusic = mode == .agent ? !hasMusicStep : nil
+          step.motion3D = nil
           if mode == .model { step.renderSettings = nil }
         }
       )) {
@@ -1704,8 +1808,25 @@ private struct VideoStepConfiguration: View {
           ForEach(step.videoDurations, id: \.self) { Text("\($0)s").tag($0) }
         }
       } else {
-        Stepper(value: duration, in: 1...300) {
-          LabeledContent("Duration", value: "\(step.videoSeconds)s")
+        Picker("Length", selection: Binding(
+          get: { customLength ? .custom : step.videoLength },
+          set: { length in
+            customLength = length == .custom
+            if let seconds = length.seconds { step.durationSeconds = seconds }
+          }
+        )) {
+          ForEach(VideoLength.allCases) { length in
+            if let detail = length.detail {
+              Text("\(length.title) · \(detail)").tag(length)
+            } else {
+              Text(length.title).tag(length)
+            }
+          }
+        }
+        if customLength || step.videoLength == .custom {
+          Stepper(value: duration, in: 1...300, step: 5) {
+            LabeledContent("Custom length", value: Duration.seconds(step.videoSeconds).formatted(.time(pattern: .minuteSecond)))
+          }
         }
       }
     } header: {
@@ -1716,11 +1837,31 @@ private struct VideoStepConfiguration: View {
           ? "The agent chooses a compatible model at run time. Automatic uses your last rewrite model. Cloud generation uses Film Studio credits. Set export options in Compose."
           : "Cloud generation uses Film Studio credits. Set export options in Compose.")
       } else if step.usesMotionAgent {
-        Text("Add Film Studio images or video clips first for cutaways. Include narration and music here or mix them later in Compose. Automatic uses your last rewrite model.")
+        Text("The agent designs original motion for your text. Length is a rough target and grows to fit the narration.")
       } else {
         Text("Film Studio creates a project for the flow and renders an editable composition on this Mac.")
       }
     }
+    if step.usesMotionAgent { soundAndDepth }
+  }
+
+  private var soundAndDepth: some View {
+    Section {
+      Toggle("Narration", isOn: option(\.motionNarration))
+      Toggle("Music", isOn: option(\.motionMusic))
+      Toggle("3D models", isOn: option(\.motion3D))
+    } header: {
+      Text("Include")
+    } footer: {
+      if (step.includesNarration && hasNarrationStep) || (step.includesMusic && hasMusicStep) {
+        Label("This branch also has a separate audio step. Turn off one of them to avoid paying for both.",
+              systemImage: "exclamationmark.triangle")
+          .foregroundStyle(.orange)
+      } else {
+        Text("Narration and music use Film Studio credits. The agent builds 3D models from shapes, lights and materials.")
+      }
+    }
+    .toggleStyle(.switch)
   }
 
   @ViewBuilder private var modelPicker: some View {

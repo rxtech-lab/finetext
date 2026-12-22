@@ -483,6 +483,10 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var videoModelID: String?
   // Optional so saved workflows keep their legacy rendering and direct synthesis behavior.
   var agentMotion: Bool?
+  /// Agent compositions only. Nil in older flows, so they never start paid generation on their own.
+  var motionNarration: Bool?
+  var motionMusic: Bool?
+  var motion3D: Bool?
   var filmStudioImage: Bool?
   var audioIsMusic: Bool?
   var directAudioWithAgent: Bool?
@@ -490,6 +494,9 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var isMusic: Bool { kind == .generateMusic || (kind == .generateAudio && audioIsMusic == true) }
   var usesAudioAgent: Bool { directAudioWithAgent ?? (modelRef != nil) }
   var usesMotionAgent: Bool { kind == .generateVideo && videoModelID == nil && agentMotion == true }
+  var includesNarration: Bool { usesMotionAgent && motionNarration == true }
+  var includesMusic: Bool { usesMotionAgent && motionMusic == true }
+  var includes3D: Bool { usesMotionAgent && motion3D == true }
   static let agentVideoModel = "auto"
   var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
   var videoLabel: String {
@@ -502,6 +509,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     return FilmVideoModel.durations(for: id)
   }
   var videoSeconds: Int { durationSeconds ?? (usesVideoModel ? 8 : 10) }
+  var videoLength: VideoLength { VideoLength(seconds: videoSeconds) }
   var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
   var effectiveLocation: MediaGenerationLocation {
     kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
@@ -637,6 +645,9 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     ]
     if !usesPreviousOutput { values.append("independent") }
     if usesMotionAgent { values.append("motion") }
+    if includesNarration { values.append("motionNarration") }
+    if includesMusic { values.append("motionMusic") }
+    if includes3D { values.append("motion3D") }
     if filmStudioImage == true { values.append("filmImage") }
     if audioIsMusic == true { values.append("music") }
     if kind.isAudioStep && usesAudioAgent { values.append("direction") }
@@ -902,5 +913,35 @@ enum WorkflowGraphBuilder {
       }
     }
     return edges
+  }
+}
+
+/// Rough lengths for rendered and agent-made videos. The agent treats them as targets.
+enum VideoLength: String, CaseIterable, Identifiable, Sendable {
+  case short, medium, long, custom
+  var id: Self { self }
+
+  var seconds: Int? {
+    switch self {
+    case .short: 15
+    case .medium: 30
+    case .long: 60
+    case .custom: nil
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .short: String(localized: "Short")
+    case .medium: String(localized: "Medium")
+    case .long: String(localized: "Long")
+    case .custom: String(localized: "Custom length")
+    }
+  }
+
+  var detail: String? { seconds.map { String(localized: "About \($0) seconds") } }
+
+  init(seconds: Int) {
+    self = Self.allCases.first { $0.seconds == seconds } ?? .custom
   }
 }

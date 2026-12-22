@@ -56,6 +56,8 @@ import RxAgentSDK
 
   let studio: StudioController
   let providers: ProviderStore
+  /// Set when this chat refines one video instead of the whole workspace.
+  let video: VideoRefinement?
   let local = StudioLocalAgents()
 
   var source: Source = .local
@@ -97,9 +99,10 @@ import RxAgentSDK
       .appending(path: "agent-chat.json")
   }
 
-  init(studio: StudioController, providers: ProviderStore) {
+  init(studio: StudioController, providers: ProviderStore, video: VideoRefinement? = nil) {
     self.studio = studio
     self.providers = providers
+    self.video = video
 
     if let data = DefaultsKey.store.data(forKey: Self.preferenceKey),
        let saved = try? JSONDecoder().decode(SavedPreference.self, from: data) {
@@ -416,7 +419,7 @@ import RxAgentSDK
     attachments: [AgentAttachment],
     history: [AgentMessage]
   ) async throws -> AgentMessage {
-    let tools = StudioAgentTools.makeTools(studio: studio, host: self)
+    let tools = video?.tools(host: self) ?? StudioAgentTools.makeTools(studio: studio, host: self)
     let toolNames = tools.map(\.name)
     let threadID = AgentThreadID()
     try FileManager.default.createDirectory(at: StudioLocalAgents.workingDirectory, withIntermediateDirectories: true)
@@ -426,6 +429,10 @@ import RxAgentSDK
     let client: any AgentClient
     let request: AgentSendRequest
     var publishedLocalServer = false
+
+    var attachments = attachments
+    // Coding agents accept images. Hosted Flowcy models may be text only.
+    if source == .local, let frames = await video?.frames() { attachments.append(frames) }
 
     switch source {
     case .flowcy:
@@ -548,18 +555,22 @@ import RxAgentSDK
   }
 
   private func buildContextText(history: [AgentMessage]) -> String {
-    var parts: [String] = [StudioAgentTools.instructions]
+    var parts: [String] = [video?.instructions ?? StudioAgentTools.instructions]
 
     // Snapshot of current active workspace focus so the agent knows what the user is looking at.
     var focus: [String] = []
-    if let draft = studio.activeDraft {
+    if video != nil {
+      // The video tools return everything this chat needs.
+    } else if let draft = studio.activeDraft {
       focus.append("Active draft: \"\(draft.displayTitle)\" (id: \(draft.id.uuidString)).")
     }
-    if let flow = studio.selectedWorkflow {
+    if video == nil, let flow = studio.selectedWorkflow {
       focus.append("Selected flow: \"\(flow.name)\" v\(flow.currentVersionNumber) (id: \(flow.id.uuidString)).")
     }
-    focus.append("Connected accounts: \(studio.accounts.count). Saved flows: \(studio.activeWorkflows.count). Drafts: \(studio.drafts.count).")
-    parts.append("Current Workspace Context:\n" + focus.joined(separator: "\n"))
+    if video == nil {
+      focus.append("Connected accounts: \(studio.accounts.count). Saved flows: \(studio.activeWorkflows.count). Drafts: \(studio.drafts.count).")
+      parts.append("Current Workspace Context:\n" + focus.joined(separator: "\n"))
+    }
 
     if !history.isEmpty {
       let recent = history.suffix(12).compactMap { msg -> String? in
@@ -617,7 +628,7 @@ import RxAgentSDK
   // MARK: - Persistence
 
   private func persistChat() {
-    guard FineTextSession.current == .normal else { return }
+    guard FineTextSession.current == .normal, video == nil else { return }
     if messages.isEmpty {
       try? FileManager.default.removeItem(at: chatFileURL)
       return
@@ -637,7 +648,7 @@ import RxAgentSDK
   }
 
   private func loadPersistedChat() {
-    guard FineTextSession.current == .normal,
+    guard FineTextSession.current == .normal, video == nil,
           let data = try? Data(contentsOf: chatFileURL),
           let saved = try? JSONDecoder().decode(PersistedChat.self, from: data) else {
       return

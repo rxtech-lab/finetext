@@ -137,7 +137,7 @@ struct AgentWindowView: View {
       FineTextAgentBadge(size: 30)
       VStack(alignment: .leading, spacing: 1) {
         HStack(spacing: 6) {
-          Text("FineText Agent").font(.headline)
+          Text(chat.video == nil ? "FineText Agent" : "Video Agent").font(.headline)
           if FineTextSession.current != .normal {
             Text("Demo")
               .font(.caption2.weight(.semibold))
@@ -184,9 +184,11 @@ struct AgentWindowView: View {
       VStack(spacing: 20) {
         VStack(spacing: 8) {
           FineTextAgentBadge(size: 48).padding(.bottom, 4)
-          Text("What would you like to work on?")
+          Text(chat.video == nil ? "What would you like to work on?" : "What would you like to change?")
             .font(.title3.bold())
-          Text("Create or edit drafts and flows, connect accounts, publish with confirmation, or inspect visual summaries.")
+          Text(chat.video == nil
+               ? "Create or edit drafts and flows, connect accounts, publish with confirmation, or inspect visual summaries."
+               : "Describe changes to the motion, pacing, colours, voice or music. The agent renders a new version when it’s done.")
             .font(.callout)
             .foregroundStyle(.secondary)
             .frame(maxWidth: 320)
@@ -198,7 +200,7 @@ struct AgentWindowView: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.leading, 4)
-          ForEach(AgentPromptSuggestion.featured) { suggestion in
+          ForEach(chat.video == nil ? AgentPromptSuggestion.featured : AgentPromptSuggestion.video) { suggestion in
             Button {
               chat.draft = suggestion.prompt
             } label: {
@@ -337,7 +339,7 @@ struct AgentWindowView: View {
         .padding(.horizontal, 14)
       }
 
-      if let activeDraft = studio.activeDraft, !chat.busy {
+      if chat.video == nil, let activeDraft = studio.activeDraft, !chat.busy {
         HStack(spacing: 6) {
           Label(activeDraft.displayTitle, systemImage: "doc.text")
             .lineLimit(1)
@@ -368,7 +370,7 @@ struct AgentWindowView: View {
       text: chat.busy ? .constant("") : $chat.draft,
       attachments: chat.busy ? [] : chat.attachments,
       isStreaming: chat.busy,
-      placeholder: "Ask to create a flow, edit drafts, publish, or add an account…",
+      placeholder: chat.video == nil ? "Ask to create a flow, edit drafts, publish, or add an account…" : "Describe a change to this video…",
       history: chat.messages.filter { $0.role == .user }.map(\.plainText),
       onSend: { chat.send() },
       onStop: { chat.stop() },
@@ -377,7 +379,7 @@ struct AgentWindowView: View {
     ) {
       HStack(spacing: 6) {
         Menu {
-          ForEach(AgentPromptSuggestion.all) { suggestion in
+          ForEach(chat.video == nil ? AgentPromptSuggestion.all : AgentPromptSuggestion.video) { suggestion in
             Button(suggestion.title, systemImage: suggestion.icon) {
               chat.draft = suggestion.prompt
             }
@@ -543,6 +545,16 @@ private struct AgentPromptSuggestion: Identifiable {
     icon: "slider.horizontal.3"
   )
 
+  static let video = [
+    AgentPromptSuggestion(title: "Make the opening stronger",
+      prompt: "Redesign the first three seconds with a bolder hook and faster movement.", icon: "bolt"),
+    AgentPromptSuggestion(title: "Improve the pacing",
+      prompt: "Tighten the slow scenes, add smoother transitions and keep every scene moving.", icon: "metronome"),
+    AgentPromptSuggestion(title: "Try a new visual style",
+      prompt: "Suggest three visual styles that suit this video and let me choose one.", icon: "paintpalette"),
+    AgentPromptSuggestion(title: "Change the music",
+      prompt: "Replace the music with something calmer that leaves more room for the voice.", icon: "music.note"),
+  ]
   static let featured = [createFlow, overview, publish, addAccount]
   static let all = [createFlow, overview, publish, addAccount, draftPost, updateFlow]
 }

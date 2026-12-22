@@ -85,9 +85,10 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
     modifying or deleting items when IDs are unknown.
   - Use `add_draft`, `update_draft`, `delete_draft` for drafts; `add_composition`, `update_composition`, \
     `delete_composition` for platform posts; `create_flow`, `update_flow`, `delete_flow`, `run_flow` for flows.
-  - For custom motion, use generateNarrative then generateVideo with agent_motion true. Put optional
-    generateImage (film_studio_image true) or video model shots before it for cutaways. Add generateNarration
-    and generateMusic, then compose for the final mix. Set export options on compose. Only request paid
+  - For custom motion, use generateVideo with agent_motion true. It writes its own script and score when
+    include_narration and include_music are true, and models objects when include_3d is true. Do not add separate
+    narration or music steps to the same branch then. Put optional generateImage (film_studio_image true) or
+    video model shots before it for cutaways. Only request paid
     Film Studio media when authorized. Use film_studio_mode for templates. For generated footage, call
     list_video_models and choose a compatible video_model_id for the brief, platform and credit budget.
     Use video_model_id "auto" for a fresh choice on each run. Cloud generation spends Film Studio credits.
@@ -936,7 +937,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
 
   // MARK: - Question Tool
 
-  private static func askUserTool(host: any StudioAgentInteractionHost) -> AnyAgentTool {
+  static func askUserTool(host: any StudioAgentInteractionHost) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "ask_user",
       description: "Ask the user one or more structured questions with 2–4 concise options (the user can also enter a custom answer) and wait for their response.",
@@ -1018,6 +1019,9 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "target_language_code": .object(["type": .string("string")]),
         "tone": .object(["type": .string("string"), "enum": .array(Tone.allCases.map { .string($0.rawValue) })]),
         "agent_motion": .object(["type": .string("boolean"), "description": .string("Design original motion graphics with the rewrite agent. Omit video_model_id and film_studio_mode.")]),
+        "include_narration": .object(["type": .string("boolean"), "description": .string("agent_motion only. Write and speak a script for the film. Uses Film Studio credits.")]),
+        "include_music": .object(["type": .string("boolean"), "description": .string("agent_motion only. Compose an instrumental score. Uses Film Studio credits.")]),
+        "include_3d": .object(["type": .string("boolean"), "description": .string("agent_motion only. Build and animate 3D models.")]),
         "film_studio_image": .object(["type": .string("boolean")]),
         "audio_is_music": .object(["type": .string("boolean"), "description": .string("generateAudio only. Defaults to narration.")]),
         "agent_direction": .object(["type": .string("boolean"), "description": .string("Ask the rewrite agent for music or narration direction.")]),
@@ -1101,7 +1105,13 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         dependsOnPrevious: item["depends_on_previous"]?.boolValue ?? existing?.dependsOnPrevious,
         splitPlatforms: splitPlatforms
       )
-      if motion { step.agentMotion = true }
+      if motion {
+        step.agentMotion = true
+        let before = existing?.usesMotionAgent == true ? existing : nil
+        step.motionNarration = item["include_narration"]?.boolValue ?? before?.motionNarration
+        step.motionMusic = item["include_music"]?.boolValue ?? before?.motionMusic
+        step.motion3D = item["include_3d"]?.boolValue ?? before?.motion3D
+      }
       if kind == .generateImage {
         step.filmStudioImage = item["film_studio_image"]?.boolValue
         if step.filmStudioImage == true { step.modelRef = nil }
@@ -1218,7 +1228,12 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         ]
         if step.kind == .generateVideo {
           if let id = step.videoModelID { s["video_model_id"] = id }
-          else if step.usesMotionAgent { s["agent_motion"] = true }
+          else if step.usesMotionAgent {
+            s["agent_motion"] = true
+            s["include_narration"] = step.includesNarration
+            s["include_music"] = step.includesMusic
+            s["include_3d"] = step.includes3D
+          }
           else { s["film_studio_mode"] = step.videoMode.rawValue }
         }
         s["resolution"] = step.renderSettings?.shortEdge
@@ -1276,7 +1291,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
     ]
   }
 
-  nonisolated private static func encodeJSON(_ object: Any) -> String {
+  nonisolated static func encodeJSON(_ object: Any) -> String {
     guard JSONSerialization.isValidJSONObject(object),
           let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
           let text = String(data: data, encoding: .utf8) else {

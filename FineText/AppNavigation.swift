@@ -5,6 +5,7 @@ import SwiftUI
   static let shared = AppNavigation()
   static let workspaceID = "main"
   static let agentWindowID = "agent"
+  static let videoAgentWindowID = "video-agent"
   struct Request {
     let id = UUID()
     /// A Dock reopen has no new destination. Keep the current workspace selection.

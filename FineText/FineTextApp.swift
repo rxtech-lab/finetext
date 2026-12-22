@@ -11,6 +11,7 @@ import SwiftUI
   @State private var workspace: Workspace
   @State private var studio: StudioController
   @State private var agentChat: StudioAgentChat
+  @State private var videoChats: VideoAgentChats
   @State private var gemma = TranslationModelManager()
   @State private var updater: AppUpdater
   @State private var detector = AIDetectorManager()
@@ -51,6 +52,7 @@ import SwiftUI
     _workspace = State(initialValue: workspace)
     _studio = State(initialValue: studio)
     _agentChat = State(initialValue: agentChat)
+    _videoChats = State(initialValue: VideoAgentChats(studio: studio, providers: providers))
     _mcp = State(initialValue: MCPServer(tools: MCPTools(workspace: workspace)))
     #if DEBUG
     if let captureIndex = args.firstIndex(of: "-FineTextCaptureDir") {
@@ -124,6 +126,22 @@ import SwiftUI
     }
     .defaultSize(width: 560, height: 760)
     .windowResizability(.contentMinSize)
+
+    WindowGroup("Refine Video", id: AppNavigation.videoAgentWindowID, for: VideoRefinementTarget.self) { $target in
+      VideoAgentWindowView(chats: videoChats, target: target)
+        .environment(studio)
+        .environment(workspace)
+        .environment(providers)
+        .environment(preferences)
+        .environment(presets)
+        .defaultAppStorage(DefaultsKey.store)
+        .modelContainer(container)
+        .preferredColorScheme(forcedColorScheme)
+    }
+    .defaultSize(width: 1120, height: 760)
+    .windowResizability(.contentMinSize)
+    .restorationBehavior(.disabled)
+    .commandsRemoved()
 
     MenuBarExtra {
       MenuContentView()
