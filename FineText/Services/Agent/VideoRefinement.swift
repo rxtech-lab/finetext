@@ -231,7 +231,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
       ? try await studio.filmStudio.generateNarration(filmID: current.video.filmID, script: prompt, instructions: direction ?? "")
       : try await studio.filmStudio.generateMusic(filmID: current.video.filmID, prompt: prompt, durationSeconds: film.seconds)
     guard take.filmID == current.video.filmID, let source = take.sourceID else {
-      throw ToolError("Film Studio saved the audio in a different project. Open the original project and try again.")
+      throw ToolError("Film Studio saved the audio in a different project. Restore the original project to Movies and try again.")
     }
     audio.append(FilmStudioClip(kind: kind, filmID: take.filmID, sourceID: source, duration: take.durationSeconds,
                                 script: kind == .narration ? prompt : nil, brief: kind == .narration ? direction : prompt,

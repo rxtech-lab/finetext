@@ -11,7 +11,8 @@ struct FlowsView: View {
   @State private var draftSteps: [WorkflowStepDefinition] = []
   @State private var hasUnsavedChanges = false
 
-  // Dedicated CUD sheets
+  // Sheets
+  @State private var showDraftPicker = false
   @State private var showCreateFlowSheet = false
   @State private var insertion: StepInsertion?
   @State private var aliasTarget: WorkflowGraphBuilder.Branch?
@@ -65,6 +66,18 @@ struct FlowsView: View {
       } else {
         flowEditorWorkspace
       }
+    }
+    .toolbar(removing: .title)
+    .toolbar {
+      ToolbarItem(placement: .navigation) {
+        draftPickerButton
+      }
+    }
+    .sheet(isPresented: $showDraftPicker) {
+      NavigationStack {
+        FlowDraftPickerSheet()
+      }
+      .frame(width: 540, height: 460)
     }
     .onAppear { loadStepsFromSelectedWorkflow() }
     .onChange(of: studio.selectedWorkflow?.id) { loadStepsFromSelectedWorkflow() }
@@ -158,7 +171,7 @@ struct FlowsView: View {
           studio.selectedStepID = draftSteps.first { $0.kind == .splitByPlatform }?.id
         }
         hasUnsavedChanges = true
-        if let run = studio.activeRun {
+        if let run = editorRun {
           for stepID in result.affectedStepIDs {
             if let existing = run.result(for: stepID), existing.state == .completed {
               existing.state = .outdated
@@ -228,6 +241,27 @@ struct FlowsView: View {
     } message: { _ in
       Text("This removes the flow from future selection while preserving existing drafts and published posts.")
     }
+  }
+
+  private var draftPickerButton: some View {
+    let title = studio.activeDraft?.displayTitle ?? "No drafts"
+    return Button {
+      showDraftPicker = true
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: "magnifyingglass")
+        Text(title)
+          .lineLimit(1)
+          .frame(maxWidth: 190, alignment: .leading)
+        Image(systemName: "chevron.down")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+      }
+    }
+    .disabled(studio.drafts.isEmpty || studio.isExecutingFlow)
+    .help(studio.drafts.isEmpty ? "Create a draft to use with this flow" : "Choose input draft · \(title)")
+    .accessibilityLabel("Flow draft")
+    .accessibilityValue(title)
   }
 
   private var editorRun: WorkflowRun? {
@@ -419,8 +453,10 @@ struct FlowsView: View {
             draft.selectedWorkflowVersionNumber = wf.currentVersionNumber
             draft.enabledPlatforms = wf.targetPlatforms
             studio.saveDraft(draft)
+            studio.editDraft(draft)
+          } else {
+            studio.selectedDestination = .drafts
           }
-          studio.selectedDestination = .drafts
         }
         .buttonStyle(.borderedProminent)
 
@@ -856,17 +892,20 @@ struct FlowsView: View {
             HStack(spacing: 8) { runActions(step) }
             VStack(alignment: .leading, spacing: 8) { runActions(step) }
           }
+          if step.kind.requiresFilmStudio || step.filmStudioImage == true || step.kind == .compose {
+            FilmStudioInstallButton()
+          }
           let chat = agentChatKey(for: step)
           let film = savedFilmID(for: step)
           if chat != nil || film != nil {
             HStack(spacing: 8) {
               if let chat { agentChatButton(chat) }
               if let film {
-                Button("Open in Film Studio", systemImage: "arrow.up.forward.app") {
-                  Task { await studio.openFilmStudioProject(film) }
+                Button("Show Project in Finder", systemImage: "folder") {
+                  studio.revealFilmStudioProject(film)
                 }
                 .buttonStyle(.bordered)
-                .help("Open the saved project in Film Studio")
+                .help("Reveal the saved Film Studio project")
               }
             }
           }
@@ -1354,6 +1393,74 @@ struct FlowsView: View {
     case .failed: .red
     case .waiting, .skipped: .secondary
     }
+  }
+}
+
+private struct FlowDraftPickerSheet: View {
+  @Environment(StudioController.self) private var studio
+  @Environment(\.dismiss) private var dismiss
+  @State private var searchText = ""
+
+  var body: some View {
+    let query = searchText.trimmed
+    let drafts = query.isEmpty ? studio.drafts : studio.drafts.filter {
+      $0.displayTitle.localizedStandardContains(query) || $0.originalText.localizedStandardContains(query)
+    }
+    let currentID = studio.activeDraft?.id
+
+    VStack(spacing: 0) {
+      LibraryColumn(prompt: "Search drafts", searchText: $searchText) {
+        List(drafts) { draft in
+          Button {
+            choose(draft)
+          } label: {
+            HStack(spacing: 12) {
+              VStack(alignment: .leading, spacing: 4) {
+                Text(draft.displayTitle)
+                  .font(.headline)
+                let preview = draft.plainText.trimmed
+                Text(preview.isEmpty ? "Empty draft" : preview)
+                  .foregroundStyle(.secondary)
+              }
+              .lineLimit(1)
+              Spacer()
+              Text(draft.updatedAt, format: .relative(presentation: .named))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Image(systemName: "checkmark")
+                .foregroundStyle(.tint)
+                .opacity(draft.id == currentID ? 1 : 0)
+                .accessibilityHidden(true)
+            }
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityAddTraits(draft.id == currentID ? .isSelected : [])
+        }
+        .disabled(studio.isExecutingFlow)
+        .overlay {
+          if drafts.isEmpty { ContentUnavailableView.search(text: query) }
+        }
+      }
+      .onSubmit {
+        if let draft = drafts.first { choose(draft) }
+      }
+      Divider()
+      HStack {
+        Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+      .padding()
+    }
+    .frame(maxHeight: .infinity)
+    .navigationTitle("Choose Draft")
+  }
+
+  private func choose(_ draft: ContentDraft) {
+    guard !studio.isExecutingFlow else { return }
+    studio.selectFlowDraft(draft)
+    dismiss()
   }
 }
 
@@ -1865,6 +1972,7 @@ private struct VideoStepConfiguration: View {
   }
 
   @ViewBuilder private var modelPicker: some View {
+    let installed = FilmStudioInstallation.shared.installed
     let auto = WorkflowStepDefinition.agentVideoModel
     let selected = step.videoModelID ?? auto
     let missing = selected != auto && !models.contains { $0.id == selected }
@@ -1880,12 +1988,15 @@ private struct VideoStepConfiguration: View {
         Task { await loadModels(refresh: true) }
       }
       .labelStyle(.iconOnly)
-      .disabled(loading)
+      .disabled(loading || !installed)
       .opacity(loading ? 0 : 1)
       .overlay { if loading { ProgressView().controlSize(.small) } }
     }
-    .task { await loadModels(refresh: false) }
-    if let warning = loadError ?? (missing && !loading ? "Model unavailable. Choose another video model." : nil) {
+    .task(id: installed) {
+      if installed { await loadModels(refresh: false) }
+      else { models = []; loadError = nil }
+    }
+    if installed, let warning = loadError ?? (missing && !loading ? "Model unavailable. Choose another video model." : nil) {
       Label(warning, systemImage: "exclamationmark.triangle")
         .font(.caption).foregroundStyle(.orange)
     }

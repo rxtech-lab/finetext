@@ -20,10 +20,7 @@ import RxAuthSwift
   /// First-party rxlab-auth client registered for FineText, injected from the xcconfig.
   static var clientID: String? { infoValue("FlowcyOAuthClientID") }
 
-  /// Every build configuration uses the production Flowcy server.
-  static var baseURL: URL {
-    infoValue("FlowcyBaseURL").flatMap(URL.init(string:)) ?? URL(string: "https://www.flowcy.dev")!
-  }
+  static let baseURL = FlowcyEndpoint.baseURL
 
   /// Passkeys need the `webcredentials:rxlab.app` entitlement, which only builds signed with a
   /// provisioning profile carry. Builds without it show password sign-in only.
@@ -233,7 +230,7 @@ import RxAuthSwift
 
   /// A server 401 can reject a token whose stored expiry still looks fresh, so a forced
   /// refresh marks it expired first; `refreshTokenIfNeeded` coalesces concurrent refreshes.
-  private func accessToken(forceRefresh: Bool) async throws -> String {
+  func accessToken(forceRefresh: Bool) async throws -> String {
     guard isSignedIn else { throw FlowcyError.signedOut }
     if forceRefresh { try? storage.saveExpiresAt(.distantPast) }
     do {

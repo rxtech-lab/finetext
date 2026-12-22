@@ -61,21 +61,39 @@ extension Workspace {
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
 
+  private var selections = StudioDraftSelections()
   var selectedDestination: StudioDestination = .drafts {
     didSet {
-      // Browsing the saved flows library doesn't change the editor's assigned flow.
-      if selectedDestination == .drafts, let draft = activeDraft {
-        selectedWorkflowID = draft.selectedWorkflowID
+      switch selectedDestination {
+      case .drafts:
+        selections.usingFlows = false
+        selections.drafts.workflowID = activeDraft?.selectedWorkflowID
+      case .flows:
+        selections.usingFlows = true
+      default:
+        break
       }
     }
   }
-  var activeDraft: ContentDraft?
-  var activeRun: WorkflowRun?
+
+  var activeDraft: ContentDraft? {
+    let id = selections.active.draftID
+    return drafts.first { $0.id == id }
+  }
+
+  var activeRun: WorkflowRun? {
+    guard let draft = activeDraft, let id = draft.latestRunID else { return nil }
+    return runs.first { $0.id == id && $0.draftID == draft.id }
+  }
+
   private(set) var executingRun: WorkflowRun?
   private var flowTask: Task<Void, Never>?
   var isExecutingFlow: Bool { executingRun != nil }
   private(set) var isStoppingFlow = false
-  var selectedWorkflowID: UUID?
+  var selectedWorkflowID: UUID? {
+    get { selections.active.workflowID }
+    set { selections.active.workflowID = newValue }
+  }
   var selectedStepID: UUID?
   var selectedCompositionPlatform: PublishingPlatform = .x
   var selectedPublishedPostID: UUID?
@@ -101,11 +119,14 @@ extension Workspace {
     container: ModelContainer,
     storageHealth: StorageHealth,
     workspace: Workspace,
-    filmStudio: FilmStudioClient = FilmStudioClient()
+    filmStudio: FilmStudioClient? = nil
   ) {
     self.context = container.mainContext
     self.storageHealth = storageHealth
     self.workspace = workspace
+    let filmStudio = filmStudio ?? FilmStudioClient(transport: LiveFilmStudioTransport(token: {
+      try await workspace.providers.flowcy.accessToken(forceRefresh: false)
+    }))
     self.filmStudio = filmStudio
 
     let liveExecutor = LiveWorkflowStepExecutor(
@@ -134,8 +155,6 @@ extension Workspace {
 
     reloadAll()
 
-    selectDraft(drafts.first)
-
     if selectedPublishedPostID == nil {
       selectedPublishedPostID = publishedPosts.first(where: { $0.title == "FineText launch" })?.id ?? publishedPosts.first?.id
     }
@@ -154,6 +173,7 @@ extension Workspace {
 
   func reloadAll() {
     drafts = (try? context.fetch(FetchDescriptor<ContentDraft>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
+    selections.reconcile(with: drafts)
     workflows = (try? context.fetch(FetchDescriptor<Workflow>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
     runs = (try? context.fetch(FetchDescriptor<WorkflowRun>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
     mediaAssets = (try? context.fetch(FetchDescriptor<MediaAsset>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
@@ -223,10 +243,26 @@ extension Workspace {
 
   // MARK: - Draft CRUD
 
-  func selectDraft(_ draft: ContentDraft?) {
-    activeDraft = draft
-    activeRun = draft?.latestRunID.flatMap { id in runs.first { $0.id == id } }
-    selectedWorkflowID = draft?.selectedWorkflowID ?? activeWorkflows.first?.id
+  func selectDraft(_ draft: ContentDraft) {
+    selections.selectDraft(draft)
+  }
+
+  func selectFlowDraft(_ draft: ContentDraft) {
+    selections.selectFlowDraft(draft)
+  }
+
+  func selectAgentDraft(_ draft: ContentDraft) {
+    selections.active.draftID = draft.id
+  }
+
+  func openFlow(for draft: ContentDraft, workflowID: UUID?) {
+    selections.flows = .init(draftID: draft.id, workflowID: workflowID)
+    selectedDestination = .flows
+  }
+
+  func editDraft(_ draft: ContentDraft) {
+    selectDraft(draft)
+    selectedDestination = .drafts
   }
 
   func createNewDraft(from session: RefinementSession? = nil) {
@@ -249,8 +285,8 @@ extension Workspace {
       return
     }
     drafts.insert(draft, at: 0)
-    selectDraft(draft)
-    selectedDestination = .drafts
+    selections.reconcile(with: drafts)
+    editDraft(draft)
     showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
   }
 
@@ -274,9 +310,6 @@ extension Workspace {
   }
 
   func deleteDraft(_ draft: ContentDraft) {
-    if activeDraft?.id == draft.id {
-      selectDraft(drafts.first { $0.id != draft.id })
-    }
     context.delete(draft)
     try? context.save()
     reloadAll()
@@ -381,9 +414,8 @@ extension Workspace {
       return
     }
     reloadAll()
-    if selectedWorkflowID == workflow.id {
-      selectedWorkflowID = activeWorkflows.first?.id
-    }
+    if selections.flows.workflowID == workflow.id { selections.flows.workflowID = activeWorkflows.first?.id }
+    if selections.drafts.workflowID == workflow.id { selections.drafts.workflowID = activeWorkflows.first?.id }
     showOverlay("Removed “\(workflow.name)” from library", symbol: "trash")
   }
 
@@ -406,8 +438,7 @@ extension Workspace {
     do {
       let run = try workflowEngine.createRun(for: draft, workflow: wf, baseSteps: baseSteps)
       runs.insert(run, at: 0)
-      activeRun = run
-      selectedDestination = .flows
+      openFlow(for: draft, workflowID: wf.id)
       await executeFlow(run, draft: draft)
     } catch {
       showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
@@ -455,14 +486,12 @@ extension Workspace {
     await resumeRun(run, scope: run.canRerunStep(stepID) ? .step(stepID) : .resume)
   }
 
-  func openFilmStudioProject(_ filmID: String) async {
-    showOverlay("Opening Film Studio…", symbol: "film", isWorking: true)
-    do {
-      try await filmStudio.openProject(filmID)
-      showOverlay("Opened project in Film Studio", symbol: "checkmark.circle")
-    } catch {
-      showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+  func revealFilmStudioProject(_ filmID: String) {
+    guard let package = FilmStudioClient.savedProject(filmID) else {
+      showOverlay(FilmStudioError.filmUnavailable(filmID).localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+      return
     }
+    NSWorkspace.shared.activateFileViewerSelecting([package])
   }
 
   private func executeFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope = .resume) async {
@@ -520,12 +549,12 @@ extension Workspace {
   }
 
   func checkFilmStudioConnection(for step: String) async {
-    showOverlay("Checking Film Studio…", symbol: "network", isWorking: true)
+    showOverlay("Checking Film Studio CLI…", symbol: "network", isWorking: true)
     let progressID = actionOverlay?.id
     do {
       try await filmStudio.checkConnection()
       guard actionOverlay?.id == progressID else { return }
-      showOverlay("Connected to Film Studio. Resume the flow from Drafts.", symbol: "checkmark.circle")
+      showOverlay("Film Studio CLI is ready. Resume the flow from Drafts.", symbol: "checkmark.circle")
     } catch let error as FilmStudioError {
       guard actionOverlay?.id == progressID else { return }
       clearOverlay()
@@ -675,6 +704,22 @@ extension Workspace {
     reloadAll()
     if count > 0 {
       showOverlay("Imported \(count) media file\(count == 1 ? "" : "s") into library", symbol: "photo.badge.plus")
+    }
+  }
+
+  func saveVideoToDesktop(_ asset: MediaAsset) {
+    let source = asset.localURL()
+    let title = asset.title
+    showOverlay("Saving video to Desktop…", symbol: "square.and.arrow.down", isWorking: true)
+    Task {
+      do {
+        let saved = try await Task.detached(priority: .userInitiated) {
+          try ManagedMediaStore.exportCopy(from: source, title: title, into: .desktopDirectory)
+        }.value
+        showOverlay("Saved \(saved.lastPathComponent) to Desktop", symbol: "checkmark.circle")
+      } catch {
+        showOverlay("Couldn’t save video to Desktop. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
+      }
     }
   }
 

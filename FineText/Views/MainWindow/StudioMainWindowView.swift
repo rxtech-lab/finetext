@@ -8,7 +8,7 @@ struct StudioMainWindowView: View {
   @Environment(\.openSettings) private var openSettings
   @Environment(\.openWindow) private var openWindow
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
-  @State private var showFilmConnection = false
+  @State private var showFilmCLI = false
 
   var body: some View {
     NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -27,6 +27,9 @@ struct StudioMainWindowView: View {
     .navigationSplitViewStyle(.balanced)
     .navigationTitle(studio.selectedDestination.title)
     .toolbar {
+      if studio.selectedDestination == .flows {
+        ToolbarItem(placement: .automatic) { Spacer() }
+      }
       if let run = studio.executingRun {
         ToolbarItem(placement: .primaryAction) {
           Button("Stop Flow", systemImage: "stop.fill", role: .destructive) {
@@ -67,10 +70,8 @@ struct StudioMainWindowView: View {
       }
     }
     .animation(.snappy(duration: 0.22), value: studio.actionOverlay?.id)
-    .sheet(isPresented: $showFilmConnection) {
-      FilmConnectionSheet {
-        studio.showOverlay("Film Studio connection saved", symbol: "checkmark.circle")
-      }
+    .sheet(isPresented: $showFilmCLI) {
+      FilmStudioCLISheet()
     }
     .alert(
       studio.filmStudioFailure?.step ?? "Film Studio",
@@ -82,18 +83,21 @@ struct StudioMainWindowView: View {
     ) { failure in
       switch failure.error.recovery {
       case .install:
-        Button("Download Film Studio") { NSWorkspace.shared.open(FilmStudioClient.downloadURL) }
+        Button("Install Film Studio CLI…") { showFilmCLI = true }
         Button("Import Existing Video") { studio.importMediaFile() }
       case .connection:
-        Button("Configure Connection…") { showFilmConnection = true }
-      case .selectFilm:
-        Button("Open Film Studio") {
-          if let url = LiveFilmStudioTransport.applicationURL { NSWorkspace.shared.open(url) }
+        Button("Manage Film Studio CLI…") { showFilmCLI = true }
+      case .account:
+        Button("Flowcy Settings…") {
+          DefaultsKey.store.set(SettingsTab.flowcy.rawValue, forKey: DefaultsKey.settingsTab)
+          openSettings()
         }
+      case .selectFilm:
+        Button("Show Movies Folder") { NSWorkspace.shared.open(FilmStudioClient.projectDirectory) }
       case .inspectStep:
         EmptyView()
       }
-      if failure.error.recovery != .inspectStep {
+      if failure.error.recovery == .connection {
         Button("Check Again") {
           Task { await studio.checkFilmStudioConnection(for: failure.step) }
         }

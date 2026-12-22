@@ -209,8 +209,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         do {
           try studio.context.save()
           studio.reloadAll()
-          studio.activeDraft = draft
-          studio.activeRun = nil
+          studio.selectAgentDraft(draft)
           if let flow { studio.selectedWorkflowID = flow.id }
           studio.showOverlay("Created draft “\(draft.displayTitle)”", symbol: "doc.badge.plus")
           return .text(encodeJSON(["created": true, "draft": draftSummary(draft)]))
@@ -671,7 +670,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
                 let match = studio.drafts.first(where: { $0.id == uuid }) else {
             return "Draft \"\(rawDraftID)\" was not found."
           }
-          studio.activeDraft = match
+          studio.selectAgentDraft(match)
         }
         if let rawFlowID = args["flow_id"]?.stringValue, !rawFlowID.isEmpty {
           guard let uuid = UUID(uuidString: rawFlowID),

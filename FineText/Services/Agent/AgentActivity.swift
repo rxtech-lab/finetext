@@ -18,6 +18,17 @@ import Observation
     var text: String
     var streaming = false
     let date = Date.now
+
+    /// Show the fields that arrived, even when a missing track triggers a retry.
+    var productionPlan: FilmProductionPlan? {
+      guard kind == .reply, !streaming else { return nil }
+      let source = text.trimmed
+      guard source.hasPrefix("{") || source.hasPrefix("```json") || source.hasPrefix("```\n"),
+            let plan = try? FilmProductionPlan.parse(source, narration: false, music: false),
+            [plan.concept, plan.narration, plan.voice, plan.music].contains(where: { $0?.trimmed.isEmpty == false })
+      else { return nil }
+      return plan
+    }
   }
 
   /// The step the current task is working for. Set by the engine around each step.

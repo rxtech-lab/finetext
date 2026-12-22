@@ -88,6 +88,23 @@ struct AgentActivityView: View {
         }
         if entry.text.isEmpty {
           Text("Thinking…").foregroundStyle(.secondary)
+        } else if let plan = entry.productionPlan {
+          VStack(alignment: .leading, spacing: 14) {
+            planSection("Concept", symbol: "film", text: plan.concept)
+            planSection("Narration", symbol: "mic", text: plan.narration)
+            planSection("Voice", symbol: "waveform", text: plan.voice)
+            planSection("Music", symbol: "music.note", text: plan.music)
+            DisclosureGroup("Raw response") {
+              Text(verbatim: entry.text)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+          }
+          .padding(.top, 6)
         } else {
           // Long code replies stream for minutes. Show the newest part until the reply is complete.
           Text(entry.streaming && entry.text.count > 4000 ? "…" + entry.text.suffix(4000) : entry.text)
@@ -111,6 +128,21 @@ struct AgentActivityView: View {
       }
       .font(.callout)
       .foregroundStyle(.orange)
+    }
+  }
+
+  @ViewBuilder private func planSection(_ title: LocalizedStringKey, symbol: String, text: String?) -> some View {
+    if let text = text?.trimmed, !text.isEmpty {
+      VStack(alignment: .leading, spacing: 5) {
+        Label(title, systemImage: symbol)
+          .font(.headline)
+          .labelStyle(.titleAndIcon)
+        Text(verbatim: text)
+          .font(.body)
+          .lineSpacing(4)
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
     }
   }
 }

@@ -84,6 +84,47 @@ import SwiftData
   }
 }
 
+/// Session-only selections. Composer and Agent follow the last editor visited.
+struct StudioDraftSelections {
+  struct Selection {
+    var draftID: UUID?
+    var workflowID: UUID?
+  }
+
+  var drafts = Selection()
+  var flows = Selection()
+  var usingFlows = false
+
+  var active: Selection {
+    get { usingFlows ? flows : drafts }
+    set {
+      if usingFlows { flows = newValue }
+      else { drafts = newValue }
+    }
+  }
+
+  mutating func selectDraft(_ draft: ContentDraft) {
+    drafts = Selection(draftID: draft.id, workflowID: draft.selectedWorkflowID)
+  }
+
+  /// Keep the current flow and any unsaved steps when switching inputs.
+  mutating func selectFlowDraft(_ draft: ContentDraft) {
+    flows.draftID = draft.id
+  }
+
+  /// Initialize empty selections and replace deleted drafts without following list reordering.
+  mutating func reconcile(with available: [ContentDraft]) {
+    let first = available.first
+    if !available.contains(where: { $0.id == drafts.draftID }) {
+      drafts = Selection(draftID: first?.id, workflowID: first?.selectedWorkflowID)
+    }
+    if !available.contains(where: { $0.id == flows.draftID }) {
+      flows.draftID = first?.id
+      if flows.workflowID == nil { flows.workflowID = first?.selectedWorkflowID }
+    }
+  }
+}
+
 struct TemporaryBranchOverride: Codable, Hashable, Identifiable, Sendable {
   var id = UUID()
   var platform: PublishingPlatform

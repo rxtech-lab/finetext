@@ -40,6 +40,11 @@ struct GeneralSettingsView: View {
           .buttonStyle(.link)
         }
       }
+      Section("Film Studio") {
+        LabeledContent("Command-line tools") {
+          FilmStudioInstallButton(manage: true)
+        }
+      }
       Section(LocalizableKey.updates.string) {
         Toggle(LocalizableKey.automaticallyCheckForUpdates.string, isOn: $updater.automaticallyChecks)
           .disabled(!updater.isConfigured)

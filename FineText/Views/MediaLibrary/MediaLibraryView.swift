@@ -308,7 +308,7 @@ struct MediaLibraryView: View {
 }
 
 struct VideoThumbnail: View {
-  enum Style { case grid, inspector, step }
+  enum Style { case grid, inspector, step, composer, compact }
 
   let asset: MediaAsset
   let style: Style
@@ -336,25 +336,26 @@ struct VideoThumbnail: View {
   var body: some View {
     let url = asset.localURL()
     if asset.fileExists() {
-      let size: CGFloat = style == .inspector ? 44 : 34
+      let size: CGFloat = style == .inspector ? 44 : (style == .compact ? 24 : 34)
+      let fullTile = style == .step || style == .composer || style == .compact
       ZStack {
         Color.black.overlay {
           if let poster {
             Image(decorative: poster.image, scale: 1)
               .resizable()
-              .aspectRatio(contentMode: style == .grid ? .fill : .fit)
+              .aspectRatio(contentMode: style == .grid || style == .compact ? .fill : .fit)
           }
         }
         Button(action: preview) {
           Image(systemName: "play.fill")
-            .font(style == .inspector ? .title2 : .body)
+            .font(style == .inspector ? .title2 : (style == .compact ? .caption : .body))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
             .background(.black.opacity(0.7), in: Circle())
             .overlay(Circle().stroke(.white.opacity(0.75)))
             .padding(8)
-            .frame(maxWidth: style == .step ? .infinity : nil,
-                   maxHeight: style == .step ? .infinity : nil, alignment: .bottomLeading)
+            .frame(maxWidth: fullTile ? .infinity : nil, maxHeight: fullTile ? .infinity : nil,
+                   alignment: style == .step ? .bottomLeading : .center)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -362,7 +363,7 @@ struct VideoThumbnail: View {
         .help("Preview Video")
       }
       .overlay(alignment: .bottomTrailing) {
-        if let seconds = poster?.duration ?? asset.durationSeconds, seconds.isFinite, seconds > 0 {
+        if style != .compact, let seconds = poster?.duration ?? asset.durationSeconds, seconds.isFinite, seconds > 0 {
           Text(Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)))
             .font(.caption.weight(.medium).monospacedDigit())
             .foregroundStyle(.white)
@@ -404,7 +405,7 @@ struct VideoThumbnail: View {
   }
 }
 
-private struct VideoPreviewSheet: View {
+struct VideoPreviewSheet: View {
   @Environment(\.dismiss) private var dismiss
   let title: String
   let url: URL
@@ -608,10 +609,7 @@ struct ComposeVideoSheet: View {
       Divider()
 
       HStack {
-        Button("Open in Film Studio") {
-          NSWorkspace.shared.open(FilmStudioClient.downloadURL)
-        }
-        .buttonStyle(.bordered)
+        FilmStudioInstallButton()
 
         Spacer()
 

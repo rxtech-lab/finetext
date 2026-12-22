@@ -1,4 +1,3 @@
-import AppKit
 import AVFoundation
 import Foundation
 
@@ -6,7 +5,6 @@ struct FilmStudioDocument: Codable, Identifiable, Hashable, Sendable {
   let id: String
   let title: String
   let path: String?
-  var isOpen = true
 }
 
 struct FilmStudioMediaResponse: Sendable {
@@ -51,11 +49,10 @@ enum FilmStudioJobState: String, Codable, Sendable {
 
 enum FilmStudioError: LocalizedError, Sendable {
   case notInstalled
-  case connectionRefused(port: Int)
   case authenticationRequired
   case noActiveFilm
   case noVideoJob
-  case mcpUnavailable(String)
+  case cliUnavailable(String)
   case filmUnavailable(String)
   case unsupportedGenerator(String)
   case cloudTimeout(filmID: String, itemID: String, jobID: String)
@@ -65,13 +62,14 @@ enum FilmStudioError: LocalizedError, Sendable {
   case invalidComposition(String)
 
   enum Recovery {
-    case install, connection, selectFilm, inspectStep
+    case install, connection, account, selectFilm, inspectStep
   }
 
   var recovery: Recovery {
     switch self {
     case .notInstalled: .install
-    case .connectionRefused, .authenticationRequired, .mcpUnavailable: .connection
+    case .cliUnavailable: .connection
+    case .authenticationRequired: .account
     case .noActiveFilm, .filmUnavailable: .selectFilm
     default: .inspectStep
     }
@@ -80,19 +78,17 @@ enum FilmStudioError: LocalizedError, Sendable {
   var errorDescription: String? {
     switch self {
     case .notInstalled:
-      return "Film Studio is not installed on this Mac."
-    case .connectionRefused(let port):
-      return "FineText couldn’t reach Film Studio on port \(port). Check the port in Film Studio Settings → MCP."
+      return "Install Film Studio CLI to run this step on your Mac."
     case .authenticationRequired:
-      return "Film Studio rejected the connection. Check the bearer token in FineText Settings → MCP → Configure Connection."
+      return "Sign in to Flowcy in FineText Settings to use cloud generation."
     case .noVideoJob:
       return "Film Studio found no pending job or completed take. Retry to start a new video."
     case .noActiveFilm:
-      return "This Film Studio version doesn’t offer automatic project creation. Update Film Studio or open a video project."
-    case .mcpUnavailable(let detail):
-      return "Film Studio MCP server is unavailable: \(detail)"
+      return "This operation requires a saved Film Studio project."
+    case .cliUnavailable(let detail):
+      return "Film Studio CLI is unavailable. \(detail)"
     case .filmUnavailable(let id):
-      return "Film Studio couldn’t find the workflow’s project (\(id))."
+      return "Restore the original project (\(id)) to Movies and try again."
     case .unsupportedGenerator(let tool):
       return "Film Studio does not expose '\(tool)' in this version. Import compatible media instead."
     case .cloudTimeout(_, _, let jobID):
@@ -134,298 +130,22 @@ actor LocalVideoRenderQueue {
   }
 }
 
-/// Protocol abstracting Film Studio MCP tools so both live Film Studio and deterministic test doubles share identical recovery logic.
+/// FineText's workflow operations, independent of the CLI wire format.
 protocol FilmStudioTransport: Sendable {
   func isInstalled() -> Bool
-  func launchIfNeeded() async throws
-  func listTools() async throws -> Set<String>
-  func createLegacyFilm() async throws -> FilmStudioDocument?
+  func checkConnection() async throws
   func videoModels(refresh: Bool) async throws -> [FilmVideoModel]
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String]
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws
 }
 
 extension FilmStudioTransport {
-  func createLegacyFilm() async throws -> FilmStudioDocument? { nil }
+  func checkConnection() async throws {}
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {}
 }
 
-/// Live local MCP client for Film Studio (`film-workflow`).
-struct LiveFilmStudioTransport: FilmStudioTransport {
-  static let downloadURL = URL(string: "https://cut.flowcy.dev")!
-  static let candidateBundleIDs = ["rxlab.film-workflow", "dev.flowcy.film-studio", "app.rxlab.film-studio", "app.rxlab.film-workflow"]
-  static let portKey = "filmStudioMCPPort"
-  static let tokenAccount = "filmStudioMCPToken"
-  static var configuredPort: Int {
-    let port = DefaultsKey.store.integer(forKey: portKey)
-    return (1024...65535).contains(port) ? port : 7711
-  }
-
-  private let port: Int?
-  private let session: URLSession
-
-  init(port: Int? = nil, session: URLSession = .shared) {
-    self.port = port
-    self.session = session
-  }
-
-  static var applicationURL: URL? {
-    for bundleID in Self.candidateBundleIDs {
-      if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) { return url }
-    }
-    return ["/Applications/film-workflow.app", "/Applications/Film Studio.app"]
-      .first { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
-  }
-
-  func isInstalled() -> Bool { Self.applicationURL != nil }
-
-  func launchIfNeeded() async throws {
-    guard let appURL = Self.applicationURL else { throw FilmStudioError.notInstalled }
-    if Self.candidateBundleIDs.contains(where: { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }) {
-      return
-    }
-    do {
-      // Film Studio starts its MCP listener from the welcome or editor window.
-      _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
-    } catch {
-      throw FilmStudioError.toolError("Couldn’t open Film Studio. \(error.localizedDescription)")
-    }
-  }
-
-  func listTools() async throws -> Set<String> {
-    let payload: [String: Any] = ["jsonrpc": "2.0", "id": UUID().uuidString, "method": "tools/list", "params": [:]]
-    let response = try await postRPC(payload, discovery: true)
-    guard let result = response["result"] as? [String: Any],
-          let tools = result["tools"] as? [[String: Any]] else {
-      throw FilmStudioError.mcpUnavailable("Malformed tools/list response")
-    }
-    return Set(tools.compactMap { $0["name"] as? String })
-  }
-
-  func videoModels(refresh: Bool) async throws -> [FilmVideoModel] {
-    let result = try await call("models_list", ["capability": "video", "refresh": refresh])
-    guard let rows = result["models"] as? [[String: Any]] else {
-      throw FilmStudioError.mcpUnavailable("Missing video model catalog.")
-    }
-    return try JSONDecoder().decode([FilmVideoModel].self, from: JSONSerialization.data(withJSONObject: rows))
-  }
-
-  func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String] {
-    if name == "film_list" {
-      let film = try await listedFilm(id: arguments["film"] as? String)
-      return ["id": film.id, "title": film.title, "path": film.path ?? "", "isOpen": String(film.isOpen)]
-    }
-    if ["video_job_status", "video_resume"].contains(name) {
-      return try await recoverVideoJob(name, arguments.compactMapValues { $0 as? String })
-    }
-    let slow = ["video_generate", "sequence_render", "narration_generate", "music_generate", "image_generate"]
-    let timeout: TimeInterval = slow.contains(name) ? 7200 : name == "remotion_take_screenshots" ? 300 : 60
-    let result = try await call(name, arguments, timeout: timeout)
-    return result.compactMapValues { value in
-      (value as? String) ?? (value as? NSNumber)?.stringValue
-    }
-  }
-
-  func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {
-    let target = ["film": film, "sequence_id": sequence]
-    guard var timeline = try await call("sequence_get", target)["timeline"] as? [String: Any],
-          let tracks = timeline["tracks"] as? [[String: Any]] else {
-      throw FilmStudioError.mcpUnavailable("Missing sequence timeline.")
-    }
-    timeline["tracks"] = tracks.map { track in
-      var track = track
-      track["clips"] = (track["clips"] as? [[String: Any]])?.map { clip in
-        var clip = clip
-        if (clip["source"] as? [String: Any])?["id"] as? String == sourceID { clip["volume"] = volume }
-        return clip
-      }
-      return track
-    }
-    _ = try await call("sequence_set_timeline", ["film": film, "sequence_id": sequence, "timeline": timeline])
-  }
-
-  private func listedFilm(id: String?) async throws -> FilmStudioDocument {
-    let list = try await call("film_list", [:])
-    let films: [[String: Any]]
-    if let items = list["items"] as? [[String: Any]], items.allSatisfy({ ($0["id"] as? String)?.isEmpty == false }) {
-      films = items
-    } else if list["items"] == nil, let singleID = list["id"] as? String, !singleID.isEmpty {
-      films = [list]
-    } else {
-      throw FilmStudioError.mcpUnavailable("Malformed film_list response.")
-    }
-    let film: [String: Any]
-    if let id {
-      guard let match = films.first(where: { $0["id"] as? String == id }) else {
-        throw FilmStudioError.filmUnavailable(id)
-      }
-      film = match
-    } else {
-      let open = films.filter { $0["isOpen"] as? Bool != false }
-      guard let active = open.first(where: { $0["isActive"] as? Bool == true || open.count == 1 }) else {
-        throw FilmStudioError.noActiveFilm
-      }
-      film = active
-    }
-    guard let filmID = film["id"] as? String, let path = film["path"] as? String, !path.isEmpty else {
-      throw FilmStudioError.mcpUnavailable("Film Studio returned an incomplete project.")
-    }
-    return FilmStudioDocument(id: filmID, title: film["name"] as? String ?? "Active Film", path: path,
-                              isOpen: film["isOpen"] as? Bool != false)
-  }
-
-  // Film Studio 1.14 opens a new format-2 package from Document.json and
-  // initializes its own database. Never write into an existing package.
-  static func newLegacyPackage(in directory: URL, id: UUID) throws -> URL {
-    let url = directory.appending(path: "FineText \(id.uuidString.prefix(8)).rxfilmstudio", directoryHint: .isDirectory)
-    let metadata: [String: Any] = ["id": id.uuidString, "formatVersion": 2, "appVersion": "1.14.0",
-                                   "createdAt": ISO8601DateFormatter().string(from: Date())]
-    let data = try JSONSerialization.data(withJSONObject: metadata)
-    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-    try data.write(to: url.appending(path: "Document.json"), options: .withoutOverwriting)
-    return url
-  }
-
-  func createLegacyFilm() async throws -> FilmStudioDocument? {
-    guard let app = Self.applicationURL, let bundle = Bundle(url: app),
-          bundle.bundleIdentifier == "rxlab.film-workflow",
-          bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == "1.14.0" else { return nil }
-    let id = UUID()
-    let directory = try FileManager.default.url(for: .moviesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-    let package = try Self.newLegacyPackage(in: directory, id: id)
-    _ = try await NSWorkspace.shared.open([package], withApplicationAt: app, configuration: .init())
-    // LaunchServices can return before the new document is registered.
-    let deadline = ContinuousClock.now + .seconds(10)
-    while true {
-      try Task.checkCancellation()
-      do {
-        let film = try await listedFilm(id: id.uuidString)
-        guard film.isOpen, let path = film.path,
-              URL(fileURLWithPath: path).resolvingSymlinksInPath().path == package.resolvingSymlinksInPath().path else {
-          throw FilmStudioError.toolError("Film Studio opened an unexpected project.")
-        }
-        return film
-      } catch FilmStudioError.filmUnavailable where ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(250))
-      }
-    }
-  }
-
-  private func recoverVideoJob(_ name: String, _ args: [String: String]) async throws -> [String: String] {
-    let film = try await listedFilm(id: args["film_id"])
-    guard film.isOpen else { throw FilmStudioError.filmUnavailable(film.id) }
-    let itemID = args["item_id"] ?? ""
-    let target = ["film": film.id, "footage_id": itemID]
-    var result = ["film_id": film.id, "item_id": itemID]
-    var media: [String: Any]
-    if name == "video_job_status" {
-      let status = try await call(name, target)
-      if status["pending"] as? Bool == true {
-        result["status"] = "running"
-        return result
-      }
-      let item = try await call("footage_get", target)
-      guard let versions = item["versions"] as? [[String: Any]] else {
-        throw FilmStudioError.mcpUnavailable("Missing video take list.")
-      }
-      guard let take = versions.first else { throw FilmStudioError.noVideoJob }
-      media = take
-    } else {
-      try Task.checkCancellation()
-      do {
-        media = try await call(name, target, timeout: 7200)
-      } catch FilmStudioError.mcpUnavailable {
-        // Recovery is addressed by footage ID even when the server never sent a job ID.
-        throw FilmStudioError.cloudTimeout(filmID: film.id, itemID: itemID, jobID: args["job_id"] ?? itemID)
-      }
-    }
-    guard let relative = media["videoPath"] as? String, !relative.isEmpty, let path = film.path else {
-      throw FilmStudioError.toolError("Film Studio returned no video. Check the item in Film Studio.")
-    }
-    let root = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-    let file = root.appending(path: relative).standardizedFileURL.resolvingSymlinksInPath()
-    guard file.path.hasPrefix(root.path + "/"), FileManager.default.fileExists(atPath: file.path) else {
-      throw FilmStudioError.toolError("The rendered video could not be found in the film package.")
-    }
-    result["sourceId"] = media["sourceId"] as? String
-    result["model"] = media["model"] as? String
-    result["width"] = (media["width"] as? NSNumber)?.stringValue
-    result["height"] = (media["height"] as? NSNumber)?.stringValue
-    result["path"] = file.path
-    result["duration"] = (media["durationSeconds"] as? NSNumber)?.stringValue
-    result["status"] = "completed"
-    return result
-  }
-
-  private func call(_ name: String, _ args: [String: Any], timeout: TimeInterval = 20) async throws -> [String: Any] {
-    let response = try await postRPC([
-      "jsonrpc": "2.0", "id": UUID().uuidString, "method": "tools/call",
-      "params": ["name": name, "arguments": args],
-    ], timeout: timeout, discovery: name == "film_list")
-    guard let result = response["result"] as? [String: Any] else {
-      throw FilmStudioError.mcpUnavailable("Missing tool result")
-    }
-    let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String
-    if result["isError"] as? Bool == true { throw FilmStudioError.toolError(text ?? "Film Studio failed.") }
-    if let structured = result["structuredContent"] as? [String: Any] { return structured }
-    if let text, let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) {
-      if let items = json as? [[String: Any]] { return ["items": items] }
-      if let fields = json as? [String: Any] { return fields }
-    }
-    return result
-  }
-
-  private func postRPC(_ body: [String: Any], timeout: TimeInterval = 20, discovery: Bool = false) async throws -> [String: Any] {
-    let endpoint = URL(string: "http://127.0.0.1:\(port ?? Self.configuredPort)/mcp")!
-    var request = URLRequest(url: endpoint, timeoutInterval: timeout)
-    let token = Keychain.get(account: Self.tokenAccount)
-    if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
-    do {
-      let (data, response) = try await send(request, discovery: discovery)
-      if let http = response as? HTTPURLResponse, [401, 403].contains(http.statusCode) {
-        throw FilmStudioError.authenticationRequired
-      }
-      guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        throw FilmStudioError.mcpUnavailable("Invalid JSON from Film Studio MCP server")
-      }
-      if let error = json["error"] as? [String: Any], let message = error["message"] as? String {
-        throw FilmStudioError.toolError(message)
-      }
-      return json
-    } catch let error as FilmStudioError {
-      throw error
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      throw FilmStudioError.mcpUnavailable(error.localizedDescription)
-    }
-  }
-
-  // LaunchServices can return before the MCP listener binds. Only retry read-only
-  // discovery, never footage creation, updates, generation or job resumption.
-  private func send(_ request: URLRequest, discovery: Bool) async throws -> (Data, URLResponse) {
-    let deadline = ContinuousClock.now + .seconds(10)
-    while true {
-      try Task.checkCancellation()
-      do {
-        return try await session.data(for: request)
-      } catch let error as URLError where discovery && error.code == .cannotConnectToHost {
-        guard ContinuousClock.now < deadline else {
-          throw FilmStudioError.connectionRefused(port: request.url?.port ?? Self.configuredPort)
-        }
-        try await Task.sleep(for: .milliseconds(400))
-      }
-    }
-  }
-}
-
-/// Coordinates Film Studio detection, explicit document targeting, tool discovery, cloud resume, local queuing, and local media import.
+/// Coordinates explicit document targeting, cloud recovery and local rendering.
 final class FilmStudioClient: Sendable {
-  static let downloadURL = LiveFilmStudioTransport.downloadURL
-
   let transport: any FilmStudioTransport
   let renderQueue: LocalVideoRenderQueue
 
@@ -437,54 +157,24 @@ final class FilmStudioClient: Sendable {
   var isInstalled: Bool { transport.isInstalled() }
 
   func checkConnection() async throws {
-    try await ensureTool("footage_create")
+    try await transport.checkConnection()
   }
 
-  /// Only independent generation can start in an empty replacement project.
-  /// Timeline sources and pending jobs belong to their original film.
-  private func document(_ id: String?, requiring tools: [String],
-                        canCreate: Bool = false) async throws -> FilmStudioDocument {
-    try await transport.launchIfNeeded()
-    let available = try await transport.listTools()
-    if let missing = tools.first(where: { !available.contains($0) }) {
-      throw FilmStudioError.unsupportedGenerator(missing)
-    }
+  /// Timeline sources and pending jobs always belong to their original film.
+  private func document(_ id: String?, canCreate: Bool = false) async throws -> FilmStudioDocument {
     try Task.checkCancellation()
+    guard isInstalled else { throw FilmStudioError.notInstalled }
     if let id {
-      let listed: [String: String]?
       do {
-        listed = try await transport.callTool(name: "film_list", arguments: ["film": id])
-      } catch FilmStudioError.filmUnavailable where canCreate {
-        listed = nil
-      }
-      if let listed {
-        guard listed["id"] == id else { throw FilmStudioError.filmUnavailable(id) }
-        if listed["isOpen"] != "false" { return try validatedDocument(listed, expectedID: id) }
-        guard available.contains("film_select") else { throw FilmStudioError.filmUnavailable(id) }
-        let selected = try await transport.callTool(name: "film_select", arguments: ["film": id])
-        return try validatedDocument(selected, expectedID: id)
-      }
+        let listed = try await transport.callTool(name: "film_list", arguments: ["film": id])
+        return try validatedDocument(listed, expectedID: id)
+      } catch FilmStudioError.filmUnavailable where canCreate {}
     }
     guard canCreate else { throw FilmStudioError.noActiveFilm }
-    try Task.checkCancellation()
-    if available.contains("film_create") {
-      let created = try await transport.callTool(name: "film_create", arguments: [
-        "name": "FineText " + UUID().uuidString.prefix(8)
-      ])
-      return try validatedDocument(created)
-    }
-    // Preserve legacy active-film selection for unbound runs only.
-    if id == nil {
-      do {
-        return try validatedDocument(await transport.callTool(name: "film_list", arguments: [:]))
-      } catch FilmStudioError.noActiveFilm {
-        // A supported legacy build can open a new empty package.
-      }
-    }
-    try Task.checkCancellation()
-    if let created = try await transport.createLegacyFilm() { return created }
-    if let id { throw FilmStudioError.filmUnavailable(id) }
-    throw FilmStudioError.noActiveFilm
+    let created = try await transport.callTool(name: "film_create", arguments: [
+      "name": "FineText " + UUID().uuidString.prefix(8)
+    ])
+    return try validatedDocument(created)
   }
 
   private func validatedDocument(_ raw: [String: String], expectedID: String? = nil) throws -> FilmStudioDocument {
@@ -514,17 +204,22 @@ final class FilmStudioClient: Sendable {
     return (id, saved["sourceId"] ?? created["sourceId"])
   }
 
-  private func media(_ result: [String: String], pathKey: String, film: FilmStudioDocument,
-                     item: String, source: String?) throws -> FilmStudioMediaResponse {
-    guard let path = film.path, let value = result[pathKey], !value.isEmpty else {
-      throw FilmStudioError.toolError("Film Studio returned no media file. Check the item in Film Studio.")
-    }
-    let root = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
+  static func mediaFile(_ value: String, in package: URL) throws -> URL {
+    let root = URL(fileURLWithPath: package.path, isDirectory: true).resolvingSymlinksInPath()
     let file = URL(fileURLWithPath: value, relativeTo: root).absoluteURL.standardizedFileURL.resolvingSymlinksInPath()
     guard file.path.hasPrefix(root.path + "/"), FileManager.default.isReadableFile(atPath: file.path),
           (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
       throw FilmStudioError.toolError("Couldn’t find the output file inside the selected film.")
     }
+    return file
+  }
+
+  private func media(_ result: [String: String], pathKey: String, film: FilmStudioDocument,
+                     item: String, source: String?) throws -> FilmStudioMediaResponse {
+    guard let path = film.path, let value = result[pathKey], !value.isEmpty else {
+      throw FilmStudioError.toolError("Film Studio returned no media file. Check the item in Film Studio.")
+    }
+    let file = try Self.mediaFile(value, in: URL(fileURLWithPath: path))
     return FilmStudioMediaResponse(filmID: film.id, itemID: item, sourceID: source, jobID: nil,
       localFileURL: file, durationSeconds: (result["duration"] ?? result["durationSeconds"]).flatMap(Double.init),
       status: .completed, message: nil, modelID: result["model"],
@@ -532,10 +227,9 @@ final class FilmStudioClient: Sendable {
   }
 
   func videoModels(refresh: Bool = false) async throws -> [FilmVideoModel] {
-    try await ensureTool("models_list")
     let models = try await transport.videoModels(refresh: refresh)
     guard !models.isEmpty else {
-      throw FilmStudioError.toolError("No video models available. Check your Film Studio sign-in and refresh.")
+      throw FilmStudioError.toolError("No video models available. Check your Flowcy sign-in and refresh.")
     }
     return models
   }
@@ -543,8 +237,7 @@ final class FilmStudioClient: Sendable {
   func generateModelVideo(filmID: String?, model: FilmVideoModel, prompt: String,
                           aspect: String, seconds: Int,
                           checkpoint: StepExecutionInput.VideoCheckpoint?) async throws -> FilmStudioMediaResponse {
-    let film = try await document(filmID, requiring: ["footage_create", "footage_update", "video_generate",
-                                                      "video_job_status", "video_resume"], canCreate: true)
+    let film = try await document(filmID, canCreate: true)
     let item = try await createItem("video", in: film, fields: [
       "generationLocation": "cloud", "googleModel": model.id, "prompt": prompt,
       "googleAspectRatio": aspect, "googleDuration": seconds, "googleResolution": "720p"
@@ -559,15 +252,13 @@ final class FilmStudioClient: Sendable {
       var response = try media(take, pathKey: "videoPath", film: film, item: item.id, source: source)
       response.modelID = response.modelID ?? model.id
       return response
-    } catch FilmStudioError.mcpUnavailable {
+    } catch FilmStudioError.cliUnavailable {
       // Film Studio addresses pending jobs by footage ID even before it returns a provider job ID.
       throw FilmStudioError.cloudTimeout(filmID: film.id, itemID: item.id, jobID: item.id)
     } catch is CancellationError {
       throw FilmStudioError.cloudTimeout(filmID: film.id, itemID: item.id, jobID: item.id)
     }
   }
-
-  private static let sequenceTools = ["sequence_create", "sequence_add_clip", "sequence_render"]
 
   func generateVideo(filmID: String?, composition: FilmStudioComposition,
                      audio: [FilmStudioClip] = []) async throws -> FilmStudioMediaResponse {
@@ -579,9 +270,7 @@ final class FilmStudioClient: Sendable {
   /// attempt in place, so a rejected draft never leaves extra items in the project.
   func stage(_ composition: FilmStudioComposition, filmID: String?, audio: [FilmStudioClip] = [],
              replacing previous: FilmStudioClip? = nil) async throws -> FilmStudioClip {
-    let tools = ["footage_create", "footage_update"] + Self.sequenceTools
     let film = try await document(previous?.filmID ?? filmID,
-                                  requiring: composition.cuts.isEmpty ? tools : tools + ["sequence_add_track"],
                                   canCreate: previous == nil && composition.cuts.isEmpty && audio.isEmpty)
     let fields: [String: any Sendable] = [
       "prompt": composition.instructions, "text": composition.script,
@@ -607,7 +296,7 @@ final class FilmStudioClient: Sendable {
 
   func render(_ composition: FilmStudioComposition, video: FilmStudioClip,
               audio: [FilmStudioClip]) async throws -> FilmStudioMediaResponse {
-    let film = try await document(video.filmID, requiring: Self.sequenceTools)
+    let film = try await document(video.filmID)
     return try await renderQueue.enqueue(label: film.id) {
       try await self.render(film, title: "FineText " + composition.mode.title, video: video, audio: audio,
         width: composition.width, height: composition.height, fps: composition.fps, cuts: composition.cuts)
@@ -618,7 +307,6 @@ final class FilmStudioClient: Sendable {
 
   /// Render test frames so the agent can fix compile and runtime errors before the full export.
   func checkComposition(_ video: FilmStudioClip) async throws {
-    guard try await transport.listTools().contains("remotion_take_screenshots") else { return }
     try await renderQueue.enqueue(label: video.filmID) {
       do {
         _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: [
@@ -640,7 +328,7 @@ final class FilmStudioClient: Sendable {
     guard video.sourceID.hasPrefix("remotion:") else {
       throw FilmStudioError.toolError("Only Film Studio compositions can be edited. Rerun this step with Agent composition.")
     }
-    let film = try await document(video.filmID, requiring: ["footage_get", "footage_update"])
+    let film = try await document(video.filmID)
     let item = try await transport.callTool(name: "footage_get", arguments: ["film": film.id, "footage_id": Self.itemID(video.sourceID)])
     guard let source = item["compositionSource"], let width = item["compositionWidth"].flatMap(Int.init),
           let height = item["compositionHeight"].flatMap(Int.init) else {
@@ -674,24 +362,11 @@ final class FilmStudioClient: Sendable {
     }
   }
 
-  /// Find a saved project without Film Studio running, then ask Film Studio for projects stored elsewhere.
-  func openProject(_ filmID: String) async throws {
-    guard let app = LiveFilmStudioTransport.applicationURL else { throw FilmStudioError.notInstalled }
-    let package: URL
-    if let saved = Self.savedProject(filmID) {
-      package = saved
-    } else {
-      try await transport.launchIfNeeded()
-      let film = try await transport.callTool(name: "film_list", arguments: ["film": filmID])
-      guard let path = film["path"], FileManager.default.fileExists(atPath: path) else {
-        throw FilmStudioError.filmUnavailable(filmID)
-      }
-      package = URL(fileURLWithPath: path)
-    }
-    _ = try await NSWorkspace.shared.open([package], withApplicationAt: app, configuration: .init())
+  static var projectDirectory: URL {
+    FineTextSession.current == .normal ? .moviesDirectory : FineTextSession.supportDirectory.appending(path: "Movies")
   }
 
-  static func savedProject(_ filmID: String, in directory: URL = .moviesDirectory) -> URL? {
+  static func savedProject(_ filmID: String, in directory: URL = projectDirectory) -> URL? {
     let packages = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
     return packages.first { package in
       guard package.pathExtension == "rxfilmstudio",
@@ -705,7 +380,7 @@ final class FilmStudioClient: Sendable {
                       settings: FilmRenderSettings = FilmRenderSettings(),
                       visuals: [FilmStudioClip] = []) async throws -> FilmStudioMediaResponse {
     let editable = video.sourceID.hasPrefix("remotion:")
-    let film = try await document(video.filmID, requiring: editable ? ["footage_get"] + Self.sequenceTools : Self.sequenceTools)
+    let film = try await document(video.filmID)
     var size = (video.width, video.height)
     var sourceFPS = video.settings?.fps
     var editList: [MotionCut] = []
@@ -789,7 +464,7 @@ final class FilmStudioClient: Sendable {
       // Test frames can miss a frame that fails, so report those errors like compile errors.
       if let problem = MotionSource.problem(message) { throw FilmStudioError.invalidComposition(problem) }
       throw FilmStudioError.toolError(message)
-    } catch FilmStudioError.mcpUnavailable(let detail) {
+    } catch FilmStudioError.cliUnavailable(let detail) {
       throw FilmStudioError.localRenderInterrupted(filmID: film.id, itemID: id, reason: detail)
     }
   }
@@ -801,7 +476,7 @@ final class FilmStudioClient: Sendable {
     itemID: String,
     jobID: String
   ) async throws -> FilmStudioMediaResponse {
-    _ = try await document(filmID, requiring: ["video_job_status"])
+    _ = try await document(filmID)
     let statusRaw = try await transport.callTool(
       name: "video_job_status",
       arguments: ["film_id": filmID, "item_id": itemID, "job_id": jobID]
@@ -811,7 +486,6 @@ final class FilmStudioClient: Sendable {
     case .completed:
       return parseMediaResponse(statusRaw, fallbackFilmID: filmID, fallbackItemID: itemID, fallbackJobID: jobID)
     case .interruptedResumable, .running, .queued:
-      try await ensureTool("video_resume")
       let resumed = try await transport.callTool(
         name: "video_resume",
         arguments: ["film_id": filmID, "item_id": itemID, "job_id": jobID]
@@ -830,7 +504,7 @@ final class FilmStudioClient: Sendable {
 
   private func generateAsset(_ kind: String, filmID: String?, fields: [String: any Sendable]) async throws -> FilmStudioMediaResponse {
     let tool = kind + "_generate"
-    let film = try await document(filmID, requiring: ["footage_create", "footage_update", tool], canCreate: true)
+    let film = try await document(filmID, canCreate: true)
     let (id, _) = try await createItem(kind, in: film, fields: fields)
     try Task.checkCancellation()
     let take = try await transport.callTool(name: tool, arguments: ["film": film.id, "footage_id": id])
@@ -942,14 +616,6 @@ final class FilmStudioClient: Sendable {
     exporter.videoComposition = picture
     try await exporter.export(to: outputURL, as: .mov)
     return outputURL
-  }
-
-  private func ensureTool(_ name: String) async throws {
-    try await transport.launchIfNeeded()
-    let available = try await transport.listTools()
-    guard available.contains(name) else {
-      throw FilmStudioError.unsupportedGenerator(name)
-    }
   }
 
   private func parseMediaResponse(

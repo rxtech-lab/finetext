@@ -111,7 +111,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     case .modelUnavailable(let id):
       return "Model \(id) is unavailable. Choose another model or Automatic in the step inspector."
     case .missingFilmStudio(let branch):
-      return "Your \(branch) branch requires Film Studio. Download Film Studio or import existing media."
+      return "Your \(branch) branch requires Film Studio CLI. Install it in Settings → General or import existing media."
     }
   }
 }
@@ -976,7 +976,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
   }
 }
 
-/// Live step executor backed by FineText's existing providers, presets, local translation/humanizer, and Film Studio MCP client.
+/// Live step executor backed by FineText's existing providers, presets, local translation/humanizer, and Film Studio CLI.
 final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
   let filmStudio: FilmStudioClient
   let evidence: EvidenceClient
