@@ -110,13 +110,18 @@ enum FilmStudioError: LocalizedError, Sendable {
 actor LocalVideoRenderQueue {
   static let shared = LocalVideoRenderQueue()
   private var isRendering = false
-  private var waiters: [CheckedContinuation<Void, Never>] = []
+  private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
   private(set) var completedOrder: [String] = []
 
   func enqueue<T: Sendable>(label: String, _ operation: @Sendable () async throws -> T) async throws -> T {
     if isRendering {
-      await withCheckedContinuation { continuation in
-        waiters.append(continuation)
+      let id = UUID()
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          waiters.append((id, continuation))
+        }
+      } onCancel: {
+        Task { await self.cancelWaiter(id) }
       }
     }
     isRendering = true
@@ -124,12 +129,18 @@ actor LocalVideoRenderQueue {
       completedOrder.append(label)
       if !waiters.isEmpty {
         let next = waiters.removeFirst()
-        next.resume()
+        next.continuation.resume()
       } else {
         isRendering = false
       }
     }
+    try Task.checkCancellation()
     return try await operation()
+  }
+
+  private func cancelWaiter(_ id: UUID) {
+    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+    waiters.remove(at: index).continuation.resume(throwing: CancellationError())
   }
 }
 
@@ -318,12 +329,17 @@ final class FilmStudioClient: Sendable {
   private static func itemID(_ source: String) -> String { String(source.dropFirst("remotion:".count)) }
 
   /// Render test frames so the agent can fix compile and runtime errors before the full export.
-  func checkComposition(_ video: FilmStudioClip) async throws {
+  func checkComposition(_ video: FilmStudioClip, frames: Range<Int>? = nil) async throws {
     try await renderQueue.enqueue(label: video.filmID) {
       do {
-        _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: [
+        var arguments: [String: any Sendable] = [
           "film": video.filmID, "footage_id": Self.itemID(video.sourceID), "count": 6
-        ])
+        ]
+        if let frames {
+          arguments["first_frame"] = frames.lowerBound
+          arguments["last_frame"] = frames.upperBound - 1
+        }
+        _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: arguments)
       } catch FilmStudioError.toolError(let message) {
         throw FilmStudioError.invalidComposition(MotionSource.problem(message) ?? message)
       }

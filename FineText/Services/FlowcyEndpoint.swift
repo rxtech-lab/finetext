@@ -22,7 +22,7 @@ enum FlowcyError: LocalizedError, Equatable {
     for case let reason as String in reasons {
       switch reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
       case "length", "max_tokens", "max_output_tokens", "the model reached its output limit.":
-        return "The model reached its output limit."
+        return outputLimit
       case "request too large":
         return "The request is too large. Shorten the input."
       case "context_length_exceeded":
@@ -38,6 +38,12 @@ enum FlowcyError: LocalizedError, Equatable {
     }
     return nil
   }
+
+  /// Flowcy reports a reply that reached its output limit as a bare error, with or without partial text.
+  var mayBeOutputLimit: Bool {
+    self == .interrupted || self == .stream || self == .provider(Self.outputLimit)
+  }
+  private static let outputLimit = "The model reached its output limit."
 
   /// Native chat normally ends with a bare finish or error. A partial reply before
   /// an error indicates interruption, but doesn't establish the cause.

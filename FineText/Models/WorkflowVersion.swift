@@ -324,7 +324,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
     case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
-    case .translateVideo: "Choose what to translate in a new Film Studio composition. The original stays unchanged."
+    case .translateVideo: "Copy the Film Studio project and choose what to translate in the copy. The original stays unchanged."
     case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."

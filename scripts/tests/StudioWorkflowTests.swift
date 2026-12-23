@@ -219,10 +219,13 @@ actor MockFilmStudioTransport: FilmStudioTransport {
 actor AgentFilmTransport: FilmStudioTransport {
   let film: URL
   var generated: [String] = []
+  /// Translated copies of a composition.
+  var copies = 0
   var narrator: [String: String]?
   var clips: [String] = []
   var volume: Double?
   var compositions: [String: [String: String]] = [:]
+  var checkedFrames: [ClosedRange<Int>] = []
   private var failRender = false
   private var rejectSource = false
   private var rejectFrame = true
@@ -244,6 +247,7 @@ actor AgentFilmTransport: FilmStudioTransport {
     case "footage_create":
       let kind = arguments["kind"] as! String
       let item = (arguments["name"] as? String)?.contains("Spanish") == true ? "spanish" : "item"
+      if item == "spanish" && kind == "remotion" { copies += 1 }
       return kind == "remotion" ? ["id": item, "sourceId": "remotion:" + item] : ["id": kind]
     case "footage_update":
       if id == "narration", let fields = arguments["fields"] as? [String: any Sendable] {
@@ -255,6 +259,9 @@ actor AgentFilmTransport: FilmStudioTransport {
       return [:]
     case "footage_get": return compositions[id!] ?? [:]
     case "remotion_take_screenshots":
+      if let first = arguments["first_frame"] as? Int, let last = arguments["last_frame"] as? Int {
+        checkedFrames.append(first...last)
+      }
       if rejectSource { throw FilmStudioError.toolError("Composition.tsx: unexpected token") }
       if let folder = arguments["output_dir"] as? String { try MotionDesignTests.writeFrames(arguments["count"] as! Int, to: folder) }
       return [:]
@@ -1047,7 +1054,12 @@ actor SendCounter {
     precondition(music == "Piano" && narration == "Softly")
     precondition(tracks == ["V2", "A1", "A2", "V1", "V1", "V2", "A1", "A2", "V1", "V1"] && rates == [24, 60])
     precondition(source.contains("COMPOSITION_DURATION_IN_FRAMES = 576") && source.contains("Open"))
-    let videos = try context.fetch(FetchDescriptor<MediaAsset>()).filter { $0.kind.isVideoCompatible && $0.filmStudioAssetID != "video:take" }
+    let assets = try context.fetch(FetchDescriptor<MediaAsset>())
+    let other = run.result(for: motion.id)!.inspectorMedia(from: assets).other
+    precondition(Set(other.map(\.kind)) == [.image, .video])
+    precondition(run.result(for: score.id)!.inspectorMedia(from: assets).other.contains { $0.kind == .music })
+    precondition(run.result(for: speech.id)!.inspectorMedia(from: assets).other.contains { $0.kind == .narration })
+    let videos = assets.filter { $0.kind.isVideoCompatible && $0.filmStudioAssetID != "video:take" }
     precondition(videos.count == 2 && posts.first?.mediaAssetIDs == [videos.first { $0.kind == .renderedVideo }!.id])
     for asset in videos {
       let srt = try String(contentsOf: asset.captionURL(in: tempDir), encoding: .utf8)
@@ -1088,6 +1100,7 @@ actor SendCounter {
     try verifyMotionRevisions()
     try await verifyAgentFilm(tempDir: tempDir, text: text)
     try await MotionDesignTests.verify(tempDir: tempDir, text: text)
+    try await VideoTranslationTests.verify()
     try await verifyVideoTranslation(tempDir: tempDir, text: text)
   }
 
@@ -1354,6 +1367,8 @@ actor SendCounter {
     let assets = try context.fetch(FetchDescriptor<MediaAsset>())
     let kinds = result.outputMediaAssetIDs.compactMap { id in assets.first { $0.id == id }?.kind }
     precondition(kinds == [.narration, .music, .video] && result.outputText == "Draft")
+    let preview = result.inspectorMedia(from: assets)
+    precondition(preview.mainVideo?.id == result.outputMediaAssetIDs.last && preview.other.isEmpty)
     // 40s of speech extends the 20s target, and the 30s score repeats underneath.
     let clips = await transport.clips
     precondition(clips.suffix(4) == ["remotion:item 0-41", "narration:take 0-40", "music:take 0-30", "music:take 30-41"])
@@ -1431,16 +1446,8 @@ actor SendCounter {
       }
       if prompt.hasPrefix("Localize") {
         precondition(ref == text && prompt.contains("Spanish (es)") && prompt.contains("Use informal Spanish"))
-        precondition(prompt.contains("Open the window.") && prompt.contains("00:00:") && prompt.contains("MyComposition"))
-        let source = motionSample.replacingOccurrences(of: "Open the window. Fetch it", with: "Abre la ventana.")
-        return ("""
-        ```json
-        {"script":"Borrador","narration":"Abre la ventana.","captions":["Abre la ventana."]}
-        ```
-        ```tsx
-        \(source)
-        ```
-        """, "translator", 0.02)
+        precondition(prompt.contains("Open the window.") && !prompt.contains("00:00:") && !prompt.contains("MyComposition"))
+        return (VideoTranslationTests.reply(to: prompt) { $0.type == "script" ? "Borrador" : "Abre la ventana." }, "translator", 0.02)
       }
       return (motionSample, "director", nil)
     }, imageGenerator: { _, _, _ in nil })
@@ -1456,6 +1463,7 @@ actor SendCounter {
     let assets = try context.fetch(FetchDescriptor<MediaAsset>())
     let output = result.outputMediaAssetIDs.compactMap { id in assets.first { $0.id == id } }
     precondition(output.map(\.kind) == [.music, .narration, .video])
+    precondition(result.inspectorMedia(from: assets).other.isEmpty)
     let movie = output.last!
     precondition(movie.filmStudioAssetID == "remotion:spanish" && posts.first?.mediaAssetIDs == [movie.id])
     precondition(posts.first?.languageCode == "es" && posts.first?.caption == "Borrador")
@@ -1486,18 +1494,12 @@ actor SendCounter {
       let decoded = try JSONDecoder().decode(WorkflowStepDefinition.self, from: JSONEncoder().encode(subset))
       precondition(decoded.translatedParts == parts && decoded.configurationFingerprint != translation.configurationFingerprint)
       let partial = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
-        precondition(prompt.contains("Component:\n") == parts.contains(.remotion))
-        precondition(prompt.contains("Caption cues:") == parts.contains(.captions))
-        precondition(prompt.contains("Narration:") == parts.contains(.narration))
-        var reply = ""
-        if parts != [.remotion] {
-          reply = "```json\n{\"script\":\"Borrador\",\"narration\":\"Nueva voz.\",\"captions\":[\"Subtítulo.\"]}\n```\n"
-        }
-        if parts.contains(.remotion) {
-          let source = motionSample.replacingOccurrences(of: "Open the window. Fetch it", with: "Abre la ventana.")
-          reply += "```tsx\n\(source)\n```"
-        }
-        return (reply, "translator", nil)
+        let types = Set(VideoTranslationTests.rows(in: prompt).map(\.type))
+        precondition(types.contains("screen") == parts.contains(.remotion))
+        precondition(types.contains("caption") == parts.contains(.captions))
+        precondition(types.isSuperset(of: ["script", "narration"]) == parts.contains(.narration))
+        let words = ["script": "Borrador", "narration": "Nueva voz.", "caption": "Subtítulo.", "screen": "Abre la ventana."]
+        return (VideoTranslationTests.reply(to: prompt) { words[$0.type]! }, "translator", nil)
       }, imageGenerator: { _, _, _ in nil })
       let before = await transport.generated.count
       let response = try await partial.execute(StepExecutionInput(runID: run.id, draftID: draft.id,
@@ -1512,12 +1514,47 @@ actor SendCounter {
       let rendered = await transport.compositions["spanish"]!["compositionSource"]!
       precondition(rendered.contains(parts.contains(.remotion) ? "Abre la ventana." : "Open the window."))
     }
+    // The project is copied before anything is translated. A retry continues with the same copy, text and voice.
+    subset.translationParts = nil
+    let spanish = Mutex(0), reviews = Mutex(0)
+    let copied = await transport.copies
+    let recorded = await transport.generated.count
+    let reviewer = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
+      let original = await transport.compositions["item"]?["compositionSource"].map(MotionSource.body)
+      let copy = await transport.compositions["spanish"]?["compositionSource"].map(MotionSource.body)
+      precondition(original != nil && copy == original, "Translate inside an exact copy of the project")
+      spanish.withLock { $0 += 1 }
+      return (VideoTranslationTests.reply(to: prompt) { $0.type == "script" ? "Borrador" : "Abre la ventana." }, "translator", nil)
+    }, motionDesigner: { session, turn, _ in
+      reviews.withLock { $0 += 1 }
+      precondition(turn.frames.flatMap(NSImage.init(data:)) != nil && turn.prompt.contains("Spanish (es)") && turn.prompt.contains("Use informal Spanish"))
+      precondition(turn.prompt.contains("Abre la ventana.") && turn.prompt.contains("18 frames") && !session.hasCutaways)
+      _ = try await session.edit("Abre la ventana.", with: "Abre ya.", summary: "Shorter title")
+      return .init(text: "Done")
+    }, imageGenerator: { _, _, _ in nil })
+    let request = StepExecutionInput(runID: run.id, draftID: draft.id, originalText: "Draft", upstreamText: "Draft", step: subset,
+      upstreamReferences: [], upstreamMediaIDs: sourceIDs, filmClips: original, existingFilmID: "film", existingItemID: nil, existingJobID: nil)
+    let untouched = await transport.compositions["item"]
+    await transport.setFailRender(true)
+    do {
+      _ = try await reviewer.execute(request)
+      preconditionFailure("The export fails")
+    } catch FilmStudioError.toolError {}
+    await transport.setFailRender(false)
+    let reviewed = try await reviewer.execute(request)
+    let copies = await transport.copies, voices = await transport.generated.count
+    precondition(copies == copied + 1 && voices == recorded + 1 && spanish.withLock { $0 } == 1 && reviews.withLock { $0 } == 2)
+    let polished = await transport.compositions["spanish"]?["compositionSource"]
+    precondition(polished?.contains("Abre ya.") == true && reviewed.text == "Borrador")
+    let source = await transport.compositions["item"]
+    precondition(source == untouched, "The original project never changes")
+
     // A later Compose must not replace translated subtitles with the original voice transcript.
     subset.translationParts = [.captions]
     let compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 2)
     let captionsOnly = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport),
       textGenerator: { prompt, _ in
-        if prompt.hasPrefix("Localize") { return (#"{"captions":["Subtítulo."]}"#, "translator", nil) }
+        if prompt.hasPrefix("Localize") { return (VideoTranslationTests.reply(to: prompt) { _ in "Subtítulo." }, "translator", nil) }
         if prompt.contains("before any picture is made") {
           return (#"{"narration":"Open the window.","music":"Piano"}"#, "director", nil)
         }

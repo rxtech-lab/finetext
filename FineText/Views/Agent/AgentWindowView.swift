@@ -81,6 +81,7 @@ struct AgentWindowView: View {
     .onChange(of: picker, initial: true) { _, open in
       if open { discoverClients = true }
     }
+    .onChange(of: chat.videoModel) { chat.useVideoModel() }
     .task(id: discoverClients || chat.source == .local ? chat.local.configuration : nil) {
       if discoverClients || chat.source == .local {
         await chat.local.prepare()

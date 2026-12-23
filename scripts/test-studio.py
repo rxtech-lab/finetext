@@ -44,7 +44,8 @@ def run_tests(binary, temporary):
     env = os.environ.copy()
     fixture = env.get('FINETEXT_CLI_FLOWCY_FIXTURE')
     if not fixture:
-        subprocess.run(command, check=True, timeout=240 if env.get('FINETEXT_CLI_FIXTURE') else 60)
+        timeout = 240 if env.get('FINETEXT_CLI_FIXTURE') else 60
+        subprocess.run(command, check=True, timeout=1200 if env.get('FINETEXT_RENDER_CLI') else timeout)
         return
     if not env.get('FINETEXT_CLI_FIXTURE'):
         raise ValueError("Set FINETEXT_CLI_FIXTURE to the signed CLI release directory")
@@ -110,11 +111,13 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/FlowcyEndpoint.swift',
         'FineText/Services/FilmStudio/FilmStudioComposition.swift',
         'FineText/Services/FilmStudio/MotionDesignSession.swift',
+        'FineText/Services/FilmStudio/MotionSections.swift',
         'FineText/Services/FilmStudio/FilmContactSheet.swift',
         'FineText/Services/FilmStudio/VideoTranslation.swift',
         'FineText/Services/FilmStudio/FilmStudioCLI.swift',
         'FineText/Services/FilmStudio/FilmStudioTransport.swift',
         'FineText/Services/FilmStudio/FilmStudioClient.swift',
+        'FineText/Services/FilmStudio/VideoRenderTurn.swift',
         'FineText/Services/Publishing/PublishingConnector.swift',
         'FineText/Services/Publishing/SocialOAuthService.swift',
         'FineText/Services/Publishing/X/XPublishingConnector.swift',

@@ -143,4 +143,22 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
       outputMediaAssetIDsRaw = newValue.map(\.uuidString).joined(separator: ",")
     }
   }
+
+  func inspectorMedia(from assets: [MediaAsset]) -> (mainVideo: MediaAsset?, other: [MediaAsset]) {
+    let ids = outputMediaAssetIDs
+    let outputIDs = Set(ids)
+    let media = assets.filter { outputIDs.contains($0.id) }
+    let isVideoStep = stepKind.outputType == .video
+    guard isVideoStep || stepKind == .compose,
+          let video = media.first(where: { $0.id == ids.last && $0.kind.isVideoCompatible }) else {
+      return (nil, media)
+    }
+
+    // The video preview already includes its soundtrack. Keep the tracks in the saved result.
+    let other = media.filter { asset in
+      if isVideoStep && (asset.kind == .music || asset.kind == .narration) { return false }
+      return asset.id != video.id
+    }
+    return (video, other)
+  }
 }

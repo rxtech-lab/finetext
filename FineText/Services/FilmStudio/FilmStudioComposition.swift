@@ -38,7 +38,7 @@ struct FilmStudioComposition: Sendable {
   }
 
   /// Build a new composition from the saved project, keeping the original edit list outside the model's control.
-  init(translating original: FilmStudioClient.EditableComposition, reply: String?, script: String,
+  init(translating original: FilmStudioClient.EditableComposition, code: String?, script: String,
        language: Language, visuals: [FilmStudioClip]) throws {
     width = original.width
     height = original.height
@@ -48,8 +48,8 @@ struct FilmStudioComposition: Sendable {
     mode = allows3D ? .combined : .remotion
     self.script = script
     instructions = "Translated into \(language.name)"
-    if let reply {
-      try applySource(reply, visuals: [])
+    if let code {
+      try applyDraft(code, cuts: [], visuals: [])
     } else {
       authored = MotionSource.body(original.source)
     }
@@ -166,7 +166,7 @@ extension FilmStudioComposition {
 
   /// Write the script and score before the picture, so the animation can follow real audio timing.
   func productionPrompt(narration: Bool, music: Bool, automaticLength: Bool) -> String {
-    var fields = [#""concept": "one paragraph: the visual idea, palette, type style and how it evolves""#]
+    var fields = [#""concept": "One paragraph on the visual idea, palette, type style and how shared objects move from scene to scene.""#]
     if automaticLength {
       fields.append(#""durationSeconds": positive integer"#)
     }
@@ -198,8 +198,10 @@ extension FilmStudioComposition {
     """
   }
 
-  /// Scenes the design should have at least.
-  var sceneCount: Int { max(3, min(12, seconds / 4)) }
+  /// Keep a long film editable in one file. Each section gets a separate model response
+  /// and its own local frame clock. Bound the number of calls for arbitrary custom lengths.
+  var sectionCount: Int { seconds <= 90 ? 1 : min(24, (seconds + 44) / 45) }
+  var sceneCount: Int { sectionCount == 1 ? max(3, min(12, seconds / 4)) : sectionCount * 5 }
 
   /// With `inSteps` the agent builds the file through tools. Otherwise it replies with the complete file.
   func motionPrompt(visuals: [FilmStudioClip], audio: [FilmStudioClip] = [], concept: String? = nil, inSteps: Bool = false) -> String {
@@ -223,8 +225,7 @@ extension FilmStudioComposition {
     - This is a film, not a slide deck. Never page through sentences of the script on a gradient, and never reuse one layout for every scene.
     - Choose a palette and type style that suit this subject. Use strong scale contrast, depth, overlapping layers and deliberate negative space.
     - Keep on-screen text to a few key words per scene, in the language of the script. Never cut a word or sentence short.
-    - Animate with intent: springs, staggered entrances, anticipation, masks, camera pushes and match cuts. Every scene needs movement throughout, \
-    and an exit that carries into the next one. No empty frames.
+    - Keep each scene alive with purposeful motion. Use anticipation, staggered reveals or a gentle camera push to guide the eye. No empty frames.
     - Keep text inside the central 84% of the frame, legible, and never overlapping other text.
     \(allows3D ? """
     - Include real 3D: model at least one object that represents the subject by combining meshes in groups, then light and animate it. \
@@ -239,7 +240,7 @@ extension FilmStudioComposition {
     \(inSteps ? "\n- When the scenes are drawn, call place_cutaways once." : ", followed by one ```json block.")
     \(inSteps ? "It" : "The JSON") places full-frame cutaways from existing Film Studio takes on top of the animation, for example \
     {"cuts":[{"index":0,"start":0.2,"end":0.8}]}. Times are in seconds. Use at least one. \
-    Do not overlap them, exceed clip lengths or cover all of the animation.
+    Keep key scene transitions visible. Do not overlap cutaways, exceed clip lengths or cover all of the animation.
     \(catalog)
     """)
     Creative direction: \(instructions)
@@ -252,7 +253,8 @@ extension FilmStudioComposition {
     How to work
     - Build the film in small steps with the tools. Never put code in a reply.
     - Start with write_video and a short skeleton: imports, palette, shared helpers, one component per scene, and MyComposition \
-    placing every scene in a Sequence with its final timing. Each scene draws only its background and the comment \
+    placing every scene in a Sequence with its final timing. Build the shared objects and their motion in MyComposition now. \
+    Each scene draws only its background and the comment \
     {/* \(MotionDesignSession.placeholder): what this scene will show */}.
     - Then draw one scene per edit_video call. Replace its placeholder and remove the comment. Finish a scene before starting the next.
     - Every call checks the file in the renderer. Fix a reported error before moving on.
@@ -329,15 +331,27 @@ enum MotionSource {
     (#"\bclassName\s*="#, "className. Use inline styles"),
   ]
 
-  static func rules(allows3D: Bool) -> String {
+  static func rules(allows3D: Bool, clipBody: Bool = false) -> String {
     """
+    Scene transitions
+    - For new scenes or requested transition edits, use Apple Keynote’s Magic Move unless the user specifies a different style. \
+    Carry a recognizable object across each scene boundary. For example, the last dot on a chart glides into place as a marker on a map.
+    - Draw each shared object once in \(clipBody ? "the clip" : "MyComposition"), outside and above both scene Sequences. Read useCurrentFrame() there so motion \
+    never resets. Interpolate position, scale and any rotation between layouts with one clamped progress value per transition.
+    - Ease in and out over about 0.5 seconds centered on the boundary. Shorten the move for quick beats and preserve the audio timing. \
+    Keep the shared object visible and the background continuous. Fade only unmatched details. Avoid hard cuts, full-frame slides, wipes and crossfades.
+
     Technical rules
+    \(clipBody ? """
+    - FineText provides the imports and component. Return only its function body. Use only the supplied bindings below.
+    """ : """
     - Export the component with `export const MyComposition = () => {...}`. Keep helpers in the same file. \
     FineText adds the COMPOSITION_WIDTH, COMPOSITION_HEIGHT, COMPOSITION_FPS and COMPOSITION_DURATION_IN_FRAMES exports.
     - It renders natively with MotionSwift, not in a browser. Import only from react, remotion, @remotion/paths, @remotion/shapes, \
     @remotion/transitions (and its /fade, /slide, /wipe)\(allows3D ? ", @remotion/three, @react-three/fiber and three" : "").
     - From remotion use useCurrentFrame, useVideoConfig, AbsoluteFill, Sequence, Series, Loop, Freeze, interpolate, interpolateColors, \
     Easing, spring and random. Always clamp interpolate with extrapolateLeft and extrapolateRight.
+    """)
     - Elements: div, span, p, h1-h6 and inline svg with path, rect, circle, ellipse, line, polyline, polygon, g, gradients, \
     clipPath and mask. No svg text, images, video, audio, canvas or foreignObject.
     - SVG fill, stroke and stopColor accept only hex colors, named colors, none, currentColor or url(#id). Never pass rgb(), rgba(), hsl() \
@@ -563,11 +577,35 @@ enum FilmCaptions {
     private let cues: [[String]]
     var lines: [String] { cues.map { $0.dropFirst(2).joined(separator: "\n") } }
 
+    /// Keep cues that cross a boundary in both clips, with local timing.
+    func excerpt(in span: Range<Int>) -> String {
+      func seconds(_ stamp: Substring) -> Double? {
+        let parts = stamp.replacing(",", with: ".").split(separator: ":").compactMap { Double($0) }
+        guard parts.count == 3 else { return nil }
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+      }
+      let offset = Double(span.lowerBound), limit = Double(span.upperBound)
+      return cues.compactMap { cue -> String? in
+        let stamps = cue[1].split(separator: " --> ")
+        guard stamps.count == 2, let start = seconds(stamps[0]), let end = seconds(stamps[1]),
+              start < limit, end > offset else { return nil }
+        return String(format: "%.2f–%.2fs ", max(0, start - offset), min(limit, end) - offset)
+          + cue.dropFirst(2).joined(separator: " ")
+      }.joined(separator: "\n")
+    }
+
     init(_ srt: String) throws {
       cues = srt.replacingOccurrences(of: "\r\n", with: "\n").trimmed.components(separatedBy: "\n\n")
         .map { $0.components(separatedBy: "\n") }
       guard !cues.isEmpty, cues.allSatisfy({ $0.count >= 3 && $0[1].contains(" --> ") }) else {
         throw FilmStudioError.toolError("The source captions are incomplete. Regenerate captions before translating.")
+      }
+    }
+
+    /// The words without cue breaks. Cues can end in the middle of a sentence.
+    var text: String {
+      lines.map { $0.replacingOccurrences(of: "\n", with: " ") }.reduce(into: "") { text, line in
+        text += (text.last?.isASCII == true ? " " : "") + line
       }
     }
 

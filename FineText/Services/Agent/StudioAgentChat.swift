@@ -63,6 +63,7 @@ import RxAgentSDK
   var source: Source = .local
   var flowcyModel = ""
   private var preferredFlowcyModel: String?
+  private var appliedVideoModel: VideoModel?
 
   var messages: [AgentMessage] = []
   /// Live message being streamed during the active turn (tool calls + text deltas).
@@ -119,6 +120,7 @@ import RxAgentSDK
       source = .flowcy
     }
 
+    useVideoModel()
     syncFlowcyModelSelection()
     loadPersistedChat()
   }
@@ -135,9 +137,11 @@ import RxAgentSDK
     }
   }
 
-  var localEffortLabel: String? {
+  var localEffortLabel: String? { effortLabel(for: local.effort) }
+
+  func effortLabel(for effort: String?) -> String? {
     guard source == .local, !local.levels.isEmpty else { return nil }
-    return local.levels.first { $0.id == local.effort }?.displayName ?? "Default"
+    return local.levels.first { $0.id == effort }?.displayName ?? "Default"
   }
 
   var notice: String? {
@@ -164,7 +168,39 @@ import RxAgentSDK
     }
   }
 
+  /// The model a video chat starts with: the one that made the video.
+  /// Nil when this chat can't run it, such as a model from a custom API.
+  var videoModel: VideoModel? {
+    guard let ref = video?.modelRef else { return nil }
+    if providers.isFlowcy(ref) { return .flowcy(ref.modelID) }
+    guard let id = providers.agentID(for: ref) else { return nil }
+    // Flows identify an installed agent by its profile, this chat by its registry entry.
+    let profile = local.manager.profiles.first { AgentClientID.acp($0.id) == id }
+    return .local(profile?.installation.registryID.map { .acp($0) } ?? id, CLIModels.explicitModel(ref.modelID))
+  }
+
+  enum VideoModel: Equatable {
+    case flowcy(String)
+    case local(AgentClientID, String?)
+  }
+
+  /// Follow the video's model until it is made with another one. A model picked in the chat stays until then.
+  func useVideoModel() {
+    guard let model = videoModel, model != appliedVideoModel else { return }
+    appliedVideoModel = model
+    switch model {
+    case .flowcy(let id):
+      flowcyModel = id
+      source = .flowcy
+    case .local(let client, let id):
+      local.select(client, model: id)
+      source = .local
+    }
+  }
+
   func remember() {
+    // A video's model belongs to that video, not to the workspace chat.
+    guard video == nil else { return }
     if !flowcyModel.isEmpty { preferredFlowcyModel = flowcyModel }
     let pref = SavedPreference(
       source: source.rawValue,
@@ -323,6 +359,7 @@ import RxAgentSDK
     cancelPublish()
     cancelAddAccount()
     turnTask?.cancel()
+    video?.renderTurn.cancel()
     if let cancel = activeTurnCancel {
       Task { await cancel() }
     }
@@ -387,7 +424,7 @@ import RxAgentSDK
         streamingMessage = nil
       }
       do {
-        let reply = try await executeTurn(
+        let reply = try await runTurn(
           prompt: text,
           attachments: turnAttachments,
           history: priorHistory
@@ -414,12 +451,61 @@ import RxAgentSDK
     }
   }
 
+  /// The model can finish its turn (and release its MCP server) as soon as the export
+  /// is queued. Keep Stop and the transcript active until the local task finishes.
+  private func runTurn(prompt: String, attachments: [AgentAttachment], history: [AgentMessage]) async throws -> AgentMessage {
+    var reply: AgentMessage
+    do {
+      reply = try await executeTurn(prompt: prompt, attachments: attachments, history: history)
+    } catch {
+      guard let turn = video?.renderTurn, turn.submitted else {
+        video?.renderTurn.cancel()
+        throw error
+      }
+      // A disconnected model cannot undo an export that FineText has already accepted.
+      reply = streamingMessage ?? AgentMessage(role: .assistant)
+      reply.isStreaming = false
+    }
+    guard let turn = video?.renderTurn else { return reply }
+    activeTurnCancel = nil
+    if turn.submitted { streamingMessage = renderMessage(reply) }
+    do {
+      if let status = try await turn.finish() {
+        reply = renderMessage(reply, result: status)
+        reply.blocks.append(.text(id: UUID(), status))
+      }
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      reply.blocks.append(.text(id: UUID(), "Export failed. \(error.localizedDescription)"))
+      reply = renderMessage(reply, result: error.localizedDescription, failed: true)
+    }
+    return reply
+  }
+
+  /// The MCP receipt is only an acknowledgement. Drive the card from the actual export.
+  private func renderMessage(_ message: AgentMessage, result: String? = nil, failed: Bool = false) -> AgentMessage {
+    var message = message
+    var finalCard: AgentBlock?
+    message.blocks = message.blocks.compactMap { block in
+      guard var call = block.toolCall, MCPToolName.bare(call.name) == "render_video", !call.isError else { return block }
+      call.result = result
+      call.isError = failed
+      // A failed tool followed by a reply looks like a retry. This failure is final.
+      if failed { finalCard = .toolCall(call); return nil }
+      return .toolCall(call)
+    }
+    if let finalCard { message.blocks.append(finalCard) }
+    return message
+  }
+
   private func executeTurn(
     prompt: String,
     attachments: [AgentAttachment],
     history: [AgentMessage]
   ) async throws -> AgentMessage {
     let tools = video?.tools(host: self) ?? StudioAgentTools.makeTools(studio: studio, host: self)
+    try Task.checkCancellation()
     let toolNames = tools.map(\.name)
     let threadID = AgentThreadID()
     try FileManager.default.createDirectory(at: StudioLocalAgents.workingDirectory, withIntermediateDirectories: true)
@@ -521,7 +607,7 @@ import RxAgentSDK
       try Task.checkCancellation()
       _ = reducer.apply(event)
       if let assistant = reducer.messages.last(where: { $0.role == .assistant }) {
-        streamingMessage = assistant
+        streamingMessage = video?.renderTurn.submitted == true ? renderMessage(assistant) : assistant
       }
       switch event {
       case .failed(let err):

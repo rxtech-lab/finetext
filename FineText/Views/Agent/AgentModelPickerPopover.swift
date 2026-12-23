@@ -13,6 +13,9 @@ struct AgentModelPickerPopover: View {
   @State private var choosingModel = false
   @State private var highlight: Choice?
   @FocusState private var listFocused: Bool
+  /// The level under the slider's knob. It is only chosen on release, because the composer's label
+  /// anchors this popover and changing it mid-drag would move the slider under the pointer.
+  @GestureState private var draggedEffort: String?
 
   private var local: StudioLocalAgents { chat.local }
 
@@ -100,11 +103,12 @@ struct AgentModelPickerPopover: View {
   }
 
   private var thinkingSettings: some View {
-    VStack(spacing: 10) {
+    let effort = draggedEffort ?? local.effort
+    return VStack(spacing: 10) {
       VStack(spacing: 2) {
-        Text(chat.localEffortLabel ?? "Fast mode")
+        Text(chat.effortLabel(for: effort) ?? "Fast mode")
           .font(.headline)
-          .foregroundStyle(local.effortTint)
+          .foregroundStyle(local.effortTint(for: effort))
           .lineLimit(1)
           .padding(.horizontal, 28)
           .frame(maxWidth: .infinity)
@@ -152,7 +156,7 @@ struct AgentModelPickerPopover: View {
       .foregroundStyle(.secondary)
 
       if local.levels.count > 1 {
-        AgentEffortSlider(local: local, changed: chat.remember)
+        AgentEffortSlider(local: local, dragged: $draggedEffort, changed: chat.remember)
       } else if let only = local.levels.first {
         Button(only.displayName) {
           local.effort = only.id
@@ -340,28 +344,33 @@ struct AgentModelPickerPopover: View {
 
 private struct AgentEffortSlider: View {
   let local: StudioLocalAgents
+  let dragged: GestureState<String?>
   let changed: () -> Void
   @FocusState private var focused: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  private var selected: Int? { local.levels.firstIndex { $0.id == local.effort } }
+  private var effort: String? { dragged.wrappedValue ?? local.effort }
+  private var selected: Int? { local.levels.firstIndex { $0.id == effort } }
   private var last: Int { max(0, local.levels.count - 1) }
   private var index: Int { selected ?? last / 2 }
 
+  private func level(_ value: Int) -> String? {
+    local.levels.isEmpty ? nil : local.levels[min(max(0, value), last)].id
+  }
+
   private func select(_ value: Int) {
-    guard !local.levels.isEmpty else { return }
-    let id = local.levels[min(max(0, value), last)].id
-    guard id != local.effort else { return }
+    guard let id = level(value), id != local.effort else { return }
     local.effort = id
     changed()
   }
 
   var body: some View {
     let size: CGFloat = 26
-    let tint = local.effortTint
+    let tint = local.effortTint(for: effort)
     GeometryReader { proxy in
       let step = max(1, proxy.size.width - size) / CGFloat(max(1, last))
       let offset = CGFloat(index) * step
+      let position = { (drag: DragGesture.Value) in Int(((drag.location.x - size / 2) / step).rounded()) }
       ZStack(alignment: .leading) {
         Capsule().fill(tint.opacity(0.14))
         if selected != nil {
@@ -385,10 +394,10 @@ private struct AgentEffortSlider: View {
       .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: selected)
       .contentShape(Rectangle())
       .gesture(
-        DragGesture(minimumDistance: 0).onChanged { drag in
-          focused = true
-          select(Int(((drag.location.x - size / 2) / step).rounded()))
-        }
+        DragGesture(minimumDistance: 0)
+          .updating(dragged) { drag, effort, _ in effort = level(position(drag)) }
+          .onChanged { _ in focused = true }
+          .onEnded { select(position($0)) }
       )
     }
     .frame(height: size)

@@ -994,12 +994,7 @@ struct FlowsView: View {
   @ViewBuilder
   private func stepResult(_ step: WorkflowStepDefinition, result: StepResult?) -> some View {
     if let run = editorRun, let result {
-      let outputIDs = Set(result.outputMediaAssetIDs)
-      let allMedia = studio.mediaAssets.filter { outputIDs.contains($0.id) }
-      // Show the final video first, leaving any voice and score in Media.
-      let mainVideo = step.kind.outputType == .video || step.kind == .compose
-        ? allMedia.first { $0.kind.isVideoCompatible && $0.id == result.outputMediaAssetIDs.last } : nil
-      let media = allMedia.filter { $0.id != mainVideo?.id }
+      let (mainVideo, media) = result.inspectorMedia(from: studio.mediaAssets)
 
       Form {
         if let mainVideo {
