@@ -55,6 +55,14 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
   }
 }
 
+/// Keep over-limit drafts available for inspection without feeding them to later steps.
+struct RewriteHistory: Codable, Sendable {
+  let original: String
+  let input: String?
+  let limit: Int
+  var attempts: [String] = []
+}
+
 /// Persistent output, status, job recovery identifiers, and usage metadata for one step in a `WorkflowRun`.
 @Model final class StepResult {
   var id = UUID()
@@ -68,6 +76,11 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
   var outputText = ""
   /// Review metadata stays separate from text passed to other steps and Composer.
   var correctionMarkup: String?
+  private var rewriteHistoryData: Data?
+  var rewriteHistory: RewriteHistory? {
+    get { rewriteHistoryData.flatMap { try? JSONDecoder().decode(RewriteHistory.self, from: $0) } }
+    set { rewriteHistoryData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+  }
   /// Comma-separated UUIDs of `MediaAsset` items generated or attached by this step.
   var outputMediaAssetIDsRaw = ""
   var errorMessage: String?
@@ -104,6 +117,7 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
     outputText = ""
     outputMediaAssetIDs = []
     correctionMarkup = nil
+    rewriteHistory = nil
     errorMessage = nil
     progressFraction = nil
     progressLabel = nil
@@ -142,5 +156,23 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
     set {
       outputMediaAssetIDsRaw = newValue.map(\.uuidString).joined(separator: ",")
     }
+  }
+
+  func inspectorMedia(from assets: [MediaAsset]) -> (mainVideo: MediaAsset?, other: [MediaAsset]) {
+    let ids = outputMediaAssetIDs
+    let outputIDs = Set(ids)
+    let media = assets.filter { outputIDs.contains($0.id) }
+    let isVideoStep = stepKind.outputType == .video
+    guard isVideoStep || stepKind == .compose,
+          let video = media.first(where: { $0.id == ids.last && $0.kind.isVideoCompatible }) else {
+      return (nil, media)
+    }
+
+    // The video preview already includes its soundtrack. Keep the tracks in the saved result.
+    let other = media.filter { asset in
+      if isVideoStep && (asset.kind == .music || asset.kind == .narration) { return false }
+      return asset.id != video.id
+    }
+    return (video, other)
   }
 }

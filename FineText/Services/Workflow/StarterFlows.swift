@@ -197,7 +197,7 @@ enum StarterFlows {
         title: "Japanese Script",
         branchPlatform: .youtube,
         orderIndex: 0,
-        instructions: "Write a 10-second spoken product intro script matching the Japanese translation."
+        instructions: "Write a 30-second spoken product intro script matching the Japanese translation."
       ),
       WorkflowStepDefinition(
         kind: .generateVideo,
@@ -205,7 +205,7 @@ enum StarterFlows {
         branchPlatform: .youtube,
         orderIndex: 1,
         instructions: "Smooth macOS studio product walkthrough clip.",
-        durationSeconds: 10,
+        durationSeconds: VideoLength.short.seconds,
         aspectRatio: "16:9",
         filmStudioMode: .combined
       ),
@@ -321,7 +321,7 @@ enum StarterFlows {
         title: "Generate video",
         orderIndex: 2,
         instructions: "Dynamic product highlight motion clip.",
-        durationSeconds: 10,
+        durationSeconds: VideoLength.short.seconds,
         aspectRatio: "9:16",
         filmStudioMode: .combined
       ),

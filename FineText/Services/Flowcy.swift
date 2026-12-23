@@ -180,11 +180,11 @@ import RxAuthSwift
         guard let text = event["text"] as? String else { throw FlowcyError.stream }
         reply += text
         onDelta(text)
-      case "finish":
-        guard !reply.trimmed.isEmpty else { throw APIError.empty }
+      case "finish", "error":
+        let empty = reply.trimmed.isEmpty
+        if let failure = FlowcyError.streamFailure(event, hasPartialReply: !empty) { throw failure }
+        guard !empty else { throw APIError.empty }
         return reply
-      case "error":
-        throw FlowcyError.stream
       default:
         continue // Tool calls and future event types are not used for writing.
       }
@@ -200,12 +200,21 @@ import RxAuthSwift
     return try await Self.collect(bytes, limit: 8_000_000)
   }
 
+  func webSearch(body: Data) async throws -> Data {
+    let (bytes, _) = try await send("search", body: body, accept: "application/json", baseURL: FlowcyEndpoint.searchBaseURL)
+    return try await Self.collect(bytes, limit: 1_000_000)
+  }
+
   // MARK: - HTTP
 
-  private func send(_ path: String, body: Data? = nil, accept: String? = nil) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+  private func send(
+    _ path: String, body: Data? = nil, accept: String? = nil, baseURL: URL = FlowcyEndpoint.baseURL
+  ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
     for forceRefresh in [false, true] {
       let token = try await accessToken(forceRefresh: forceRefresh)
-      var request = URLRequest(url: Self.baseURL.appending(path: "api/v1").appending(path: path), timeoutInterval: 120)
+      var request = URLRequest(url: baseURL.appending(path: "api/v1").appending(path: path),
+                               // Without streaming nothing arrives until the whole reply is written.
+                               timeoutInterval: path == "chat/completions" ? 300 : 120)
       request.httpMethod = body == nil ? "GET" : "POST"
       request.httpBody = body
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -220,7 +229,8 @@ import RxAuthSwift
         if http.statusCode == 401 { throw FlowcyError.sessionExpired }
         if http.statusCode == 429 { throw FlowcyError.limitReached }
         let data = (try? await Self.collect(bytes, limit: 64_000)) ?? Data()
-        let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        let event = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let message = path == "agent/chat" ? FlowcyError.providerMessage(event) : event["error"] as? String
         throw APIError.http(http.statusCode, message ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
       }
       return (bytes, http)
@@ -255,19 +265,5 @@ import RxAuthSwift
     guard let value = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?.trimmed,
           !value.isEmpty, !value.hasPrefix("$(") else { return nil }
     return value
-  }
-}
-
-enum FlowcyError: LocalizedError {
-  case signedOut, sessionExpired, limitReached, stream, interrupted
-
-  var errorDescription: String? {
-    switch self {
-    case .signedOut: LocalizableKey.flowcySignInRequired.string
-    case .sessionExpired: LocalizableKey.flowcySessionExpired.string
-    case .limitReached: LocalizableKey.flowcyLimitReached.string
-    case .stream: LocalizableKey.flowcyStreamFailed.string
-    case .interrupted: LocalizableKey.flowcyInterrupted.string
-    }
   }
 }

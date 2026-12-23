@@ -48,7 +48,7 @@ struct WritingCheckSheet: View {
                 Text("Links in the draft are included automatically. FineText reads up to five public HTTPS pages.")
                   .font(.callout).foregroundStyle(.secondary)
               }
-              if selected.usesSearch { SearchSettingsButton() }
+              if selected.usesSearch { FlowcySearchInfo() }
               Divider()
               Text("Review each suggestion before applying changes to your draft.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -93,43 +93,23 @@ struct WritingCheckSheet: View {
   }
 }
 
-struct SearchSettingsButton: View {
-  @State private var editing = false
+struct FlowcySearchInfo: View {
+  @Environment(ProviderStore.self) private var providers
+  @State private var showSignIn = false
+
   var body: some View {
+    let account = providers.flowcy
     VStack(alignment: .leading, spacing: 6) {
-      Button("Set Up Brave Search…", systemImage: "key") { editing = true }
-      Text("Search sends up to three short queries based on your draft to Brave. News covers the past month.")
+      Label("Flowcy Web Search", systemImage: "globe").font(.headline)
+      Text("Each check sends up to three short queries based on your draft to Flowcy. Each query uses one search from your plan.")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-    }.sheet(isPresented: $editing) { SearchSettingsSheet() }
-  }
-}
-
-private struct SearchSettingsSheet: View {
-  @Environment(\.dismiss) private var dismiss
-  @Environment(StudioController.self) private var studio
-  @State private var key = Keychain.get(account: EvidenceClient.keyAccount)
-  @State private var failed = false
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Text("Brave Search").font(.headline)
-      SecureField("Search API key", text: $key).textFieldStyle(.roundedBorder)
-      Text("Stored in Keychain for all writing checks. Clear the field and save to remove the key.")
-        .foregroundStyle(.secondary)
-      Link("Manage Brave Search API keys", destination: URL(string: "https://api-dashboard.search.brave.com/")!)
-      Spacer()
-      HStack {
-        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-        Spacer()
-        Button("Save") {
-          Keychain.set(key.trimmed, account: EvidenceClient.keyAccount)
-          guard Keychain.get(account: EvidenceClient.keyAccount) == key.trimmed else { failed = true; return }
-          studio.showOverlay("Search settings saved", symbol: "checkmark.circle")
-          dismiss()
-        }.keyboardShortcut(.defaultAction)
+      if !account.isConfigured {
+        Text(LocalizableKey.flowcyNotConfigured.string).font(.caption).foregroundStyle(.secondary)
+      } else if !account.isSignedIn {
+        Button("Sign In to Flowcy…") { showSignIn = true }
       }
-    }.padding(22).frame(width: 430, height: 250)
-    .alert("Couldn’t save the key in Keychain", isPresented: $failed) { Button("OK") {} }
+    }
+    .sheet(isPresented: $showSignIn) { FlowcySignInSheet {} }
   }
 }
 

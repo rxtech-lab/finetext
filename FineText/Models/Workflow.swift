@@ -30,6 +30,32 @@ import SwiftData
     versions.first { $0.versionNumber == currentVersionNumber } ?? sortedVersions.first
   }
 
+  func suggestedCopyName(in workflows: [Workflow]) -> String {
+    let names = Set(workflows.map { $0.name.lowercased() })
+    let original = name.replacingOccurrences(of: #" Copy( [0-9]+)?$"#, with: "", options: .regularExpression)
+    let base = "\(original) Copy"
+    var candidate = base
+    var number = 2
+    while names.contains(candidate.lowercased()) {
+      candidate = "\(base) \(number)"
+      number += 1
+    }
+    return candidate
+  }
+
+  func duplicate(named name: String, steps: [WorkflowStepDefinition]) throws -> Workflow {
+    let copy = Workflow(name: name, summary: summary)
+    var copiedSteps = steps
+    for index in copiedSteps.indices { copiedSteps[index].id = UUID() }
+    let edges = WorkflowGraphBuilder.deriveEdges(from: copiedSteps)
+    _ = try WorkflowGraphValidator.topologicalOrder(steps: copiedSteps, edges: edges)
+    copy.versions.append(WorkflowVersion(
+      workflowID: copy.id, versionNumber: 1,
+      changeNote: "Duplicated from \(self.name) v\(currentVersionNumber)", steps: copiedSteps, edges: edges
+    ))
+    return copy
+  }
+
   var targetPlatforms: [PublishingPlatform] {
     currentVersion?.targetPlatforms ?? []
   }

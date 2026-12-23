@@ -542,3 +542,20 @@
 "welcomeReviewDetail" = "在編輯器中為各平台調整文案及配圖。準備好後，選擇已連結的帳戶發佈。";
 "welcomeInsights" = "了解讀者喜歡甚麼";
 "welcomeInsightsDetail" = "在數據分析中比較瀏覽量和互動情況。問問哪些帖文收到最多回覆，為下一篇找靈感。";
+
+"whatsNew" = "FineText 新功能";
+"whatsNewDone" = "知道了";
+"newChecks" = "檢查文字與事實";
+"newChecksDetail" = "分享草稿前，找出文法錯誤和需要再次核實的說法。";
+"newChecksOpen" = "開啟草稿，選擇 Check Writing。";
+"newChecksSources" = "將文中說法與網頁搜尋結果、近期新聞或你連結的網頁比對。";
+"newChecksReview" = "套用前逐項檢視建議。";
+"newVideo" = "翻譯影片項目";
+"newVideoDetail" = "將流程中的可編輯影片製作成另一種語言的版本。";
+"newVideoOpen" = "在流程中以右鍵點按可編輯的 Generate Video 步驟，選擇 Translate Video Project。";
+"newVideoParts" = "可翻譯畫面文字、字幕、旁白，或三者全部翻譯。";
+"newVideoCopy" = "原本的合成內容保持不變。";
+"newPicker" = "在工具列切換草稿";
+"newPickerDetail" = "無需返回草稿頁面，就能選擇要處理的草稿。";
+"newPickerOpen" = "在流程、編輯器、媒體庫、已發佈或數據分析中點按草稿名稱，即可搜尋草稿。";
+"newPickerAll" = "選擇 All Drafts，查看所有草稿的媒體或數據。";

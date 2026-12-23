@@ -1,4 +1,5 @@
 import AppKit
+import DeveloperToolsSupport
 import SwiftUI
 
 /// A menu entry described as data, so the same tree can back a SwiftUI menu or a lazily built `NSMenu`.
@@ -13,18 +14,20 @@ struct MenuEntry {
 
   var title: String
   var symbol: String?
+  var image: ImageResource?
   var checked = false
   var enabled = true
   var kind: Kind
 
-  static func action(_ title: String, symbol: String? = nil, checked: Bool = false, enabled: Bool = true,
+  static func action(_ title: String, symbol: String? = nil, image: ImageResource? = nil,
+                     checked: Bool = false, enabled: Bool = true,
                      perform: @escaping @MainActor () -> Void) -> MenuEntry {
-    MenuEntry(title: title, symbol: symbol, checked: checked, enabled: enabled, kind: .action(perform))
+    MenuEntry(title: title, symbol: symbol, image: image, checked: checked, enabled: enabled, kind: .action(perform))
   }
 
-  static func submenu(_ title: String, symbol: String? = nil, checked: Bool = false,
+  static func submenu(_ title: String, symbol: String? = nil, image: ImageResource? = nil, checked: Bool = false,
                       items: @escaping @MainActor () -> [MenuEntry]) -> MenuEntry {
-    MenuEntry(title: title, symbol: symbol, checked: checked, kind: .submenu(items))
+    MenuEntry(title: title, symbol: symbol, image: image, checked: checked, kind: .submenu(items))
   }
 
   static func header(_ title: String) -> MenuEntry { MenuEntry(title: title, kind: .header) }
@@ -137,7 +140,14 @@ struct LazyPullDownMenu: NSViewRepresentable {
 
     private func decorate(_ item: NSMenuItem, _ entry: MenuEntry) {
       item.state = entry.checked ? .on : .off
-      item.image = entry.symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+      item.image = entry.image.map { NSImage(resource: $0) }
+        ?? entry.symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+      #if compiler(>=6.4)
+      // AppKit can hide assigned menu images by default on macOS 27.
+      if #available(macOS 27, *), item.image != nil {
+        item.preferredImageVisibility = .visible
+      }
+      #endif
     }
   }
 
@@ -176,6 +186,7 @@ struct MenuEntriesView: View {
 
   @ViewBuilder private func label(_ entry: MenuEntry) -> some View {
     if entry.checked { Label(entry.title, systemImage: "checkmark") }
+    else if let image = entry.image { Label(entry.title, image: image) }
     else if let symbol = entry.symbol { Label(entry.title, systemImage: symbol) }
     else { Text(entry.title) }
   }

@@ -21,10 +21,19 @@ struct AgentWindowView: View {
   private static let streamingID = "agent-streaming"
   private static let transcriptPadding: CGFloat = 16
 
+  /// A video's chat continues its Create chat, so it uses the same cards and the app's accent.
+  private var accent: Color { chat.video == nil ? agentAccent : .accentColor }
+  private var created: [AgentActivity.Entry] {
+    chat.video.map { AgentActivity.shared.entries(for: $0.target.activityKey) } ?? []
+  }
+  private var creating: Bool {
+    chat.video.map { AgentActivity.shared.isLive($0.target.activityKey) } ?? false
+  }
+
   private var theme: AgentTheme {
     var t = AgentTheme.compact
-    t.accent = agentAccent
-    t.userBubble = agentAccent
+    t.accent = accent
+    t.userBubble = accent
     t.userText = .white
     t.assistantText = .primary
     t.secondaryText = .secondary
@@ -40,14 +49,23 @@ struct AgentWindowView: View {
     VStack(spacing: 0) {
       header
       Divider().opacity(0.6)
-      if chat.messages.isEmpty && !chat.busy && chat.pendingQuestion == nil {
+      if creating && created.isEmpty {
+        ContentUnavailableView("Waiting for the Agent", systemImage: "bubble.left.and.text.bubble.right",
+          description: Text("Messages appear here as soon as the step sends its first request."))
+      } else if chat.messages.isEmpty && created.isEmpty && !chat.busy && chat.pendingQuestion == nil {
         emptyState
+      } else if chat.video != nil {
+        cards
       } else {
         transcript
       }
-      footer
+      if creating || (chat.video != nil && chat.video?.asset == nil) {
+        waiting
+      } else {
+        footer
+      }
     }
-    .tint(agentAccent)
+    .tint(accent)
     .agentTheme(theme)
     .frame(minWidth: 440, minHeight: 540)
     .overlay(alignment: .bottom) {
@@ -63,6 +81,7 @@ struct AgentWindowView: View {
     .onChange(of: picker, initial: true) { _, open in
       if open { discoverClients = true }
     }
+    .onChange(of: chat.videoModel) { chat.useVideoModel() }
     .task(id: discoverClients || chat.source == .local ? chat.local.configuration : nil) {
       if discoverClients || chat.source == .local {
         await chat.local.prepare()
@@ -128,16 +147,17 @@ struct AgentWindowView: View {
   // MARK: - Header
 
   private var statusColor: Color {
-    if chat.busy { return agentAccent }
+    if creating { return .green }
+    if chat.busy { return accent }
     return chat.notice == nil ? .green : .orange
   }
 
   private var header: some View {
     HStack(spacing: 10) {
-      FineTextAgentBadge(size: 30)
+      if chat.video == nil { FineTextAgentBadge(size: 30) }
       VStack(alignment: .leading, spacing: 1) {
         HStack(spacing: 6) {
-          Text(chat.video == nil ? "FineText Agent" : "Video Agent").font(.headline)
+          Text(chat.video == nil ? "FineText Agent" : "Agent Chat").font(.headline)
           if FineTextSession.current != .normal {
             Text("Demo")
               .font(.caption2.weight(.semibold))
@@ -149,7 +169,7 @@ struct AgentWindowView: View {
         }
         HStack(spacing: 5) {
           Circle().fill(statusColor).frame(width: 6, height: 6)
-          Text(chat.busy ? "Working…" : chat.modelName)
+          Text(creating ? "Creating the video…" : chat.busy ? "Working…" : chat.modelName)
             .lineLimit(1)
             .truncationMode(.middle)
             .contentTransition(.opacity)
@@ -183,7 +203,7 @@ struct AgentWindowView: View {
     ScrollView {
       VStack(spacing: 20) {
         VStack(spacing: 8) {
-          FineTextAgentBadge(size: 48).padding(.bottom, 4)
+          if chat.video == nil { FineTextAgentBadge(size: 48).padding(.bottom, 4) }
           Text(chat.video == nil ? "What would you like to work on?" : "What would you like to change?")
             .font(.title3.bold())
           Text(chat.video == nil
@@ -218,6 +238,27 @@ struct AgentWindowView: View {
   }
 
   // MARK: - Transcript
+
+  /// The step's Create chat, then every change made since.
+  private var cards: some View {
+    AgentCardList(latest: lastPromptID) {
+      ForEach(created) { AgentEntryCard(entry: $0) }
+      ForEach(chat.messages) { AgentMessageCards(message: $0, model: chat.modelName) }
+      if chat.busy, let live = chat.streamingMessage {
+        AgentMessageCards(message: live, model: chat.modelName, running: true)
+      }
+    }
+  }
+
+  private var waiting: some View {
+    Label(creating ? "You can ask for changes when the video is ready." : "Run this step to finish its video, then ask for changes.",
+          systemImage: creating ? "clock" : "arrow.clockwise")
+      .font(.callout)
+      .foregroundStyle(.secondary)
+      .frame(maxWidth: .infinity)
+      .padding(14)
+      .background(.bar)
+  }
 
   private var lastPromptID: UUID? {
     chat.messages.last { $0.role == .user }?.id

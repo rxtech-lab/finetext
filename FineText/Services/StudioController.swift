@@ -57,6 +57,7 @@ extension Workspace {
   private(set) var storageHealth: StorageHealth
   let filmStudio: FilmStudioClient
   let workflowEngine: WorkflowExecutionEngine
+  private let liveExecutor: LiveWorkflowStepExecutor
   let publishingService: PublishingService
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
@@ -131,7 +132,10 @@ extension Workspace {
 
     let liveExecutor = LiveWorkflowStepExecutor(
       filmStudio: filmStudio,
-      evidence: .live { Keychain.get(account: EvidenceClient.keyAccount) },
+      evidence: .flowcy(
+        isSignedIn: { workspace.providers.flowcy.isSignedIn },
+        postSearch: { body in try await workspace.providers.flowcy.webSearch(body: body) }
+      ),
       rewritePresets: { step in
         workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
       },
@@ -151,6 +155,10 @@ extension Workspace {
         guard let workspace else { return ("", nil, nil) }
         return try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: modelRef)
       },
+      motionDesigner: { [weak workspace] session, turn, modelRef in
+        guard let workspace else { return nil }
+        return try await MotionDesignAgent.run(turn, session: session, workspace: workspace, modelRef: modelRef)
+      },
       imageGenerator: { [weak workspace] prompt, aspectRatio, modelRef in
         guard let workspace else { return nil }
         return try await Self.runImageGeneration(workspace: workspace, prompt: prompt, aspectRatio: aspectRatio, modelRef: modelRef)
@@ -160,6 +168,7 @@ extension Workspace {
       }
     )
 
+    self.liveExecutor = liveExecutor
     self.workflowEngine = WorkflowExecutionEngine(context: container.mainContext, executor: liveExecutor)
     self.publishingService = PublishingService(context: container.mainContext)
     self.performanceService = PerformanceTrackingService(context: container.mainContext)
@@ -326,8 +335,15 @@ extension Workspace {
   }
 
   func deleteDraft(_ draft: ContentDraft) {
+    let imageDirectory = draft.imageDirectory
     context.delete(draft)
-    try? context.save()
+    do {
+      try context.save()
+    } catch {
+      showOverlay("Couldn’t delete draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return
+    }
+    try? FileManager.default.removeItem(at: imageDirectory)
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
   }
@@ -400,17 +416,20 @@ extension Workspace {
     return version
   }
 
-  @discardableResult
-  func duplicateWorkflow(_ source: Workflow) -> Workflow {
-    let copy = Workflow(name: "\(source.name) Copy", summary: source.summary)
-    let steps = source.currentVersion?.steps ?? []
-    let version = WorkflowVersion(workflowID: copy.id, versionNumber: 1, changeNote: "Duplicated from \(source.name) v\(source.currentVersionNumber)", steps: steps)
-    copy.versions.append(version)
-    context.insert(copy)
-    try? context.save()
+  func duplicateWorkflow(_ source: Workflow, named name: String, steps: [WorkflowStepDefinition]) -> Bool {
+    let copy: Workflow
+    do {
+      copy = try source.duplicate(named: name, steps: steps)
+      try context.save()
+      try context.transaction { context.insert(copy) }
+    } catch {
+      showOverlay("Couldn’t duplicate flow: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return false
+    }
     reloadAll()
-    showOverlay("Duplicated “\(source.name)”", symbol: "plus.square.on.square")
-    return copy
+    selectedWorkflowID = copy.id
+    showOverlay("Created “\(copy.name)”", symbol: "plus.square.on.square")
+    return true
   }
 
   func restoreVersion(_ version: WorkflowVersion, in workflow: Workflow) {
@@ -607,36 +626,44 @@ extension Workspace {
       }
   }
 
-  func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone) async {
+  func rewriteWordLimit(for composition: PlatformComposition) -> Int? {
+    guard let run = runs.first(where: { $0.id == composition.runID }) else { return nil }
+    return WorkflowGraphBuilder.destinations(for: composition.platform, in: run.frozenSteps)
+      .first { $0.rewriteID == composition.rewriteStepID }?.rewrite?.wordLimit
+  }
+
+  func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone,
+                          onAttempts: @escaping @MainActor (RewriteHistory) -> Void) async -> String? {
     showOverlay("Rewriting \(composition.destinationName) caption…", symbol: "wand.and.sparkles", isWorking: true)
-    let presets = workspace.rewritePresets(for: composition.platform, presetID: presetID)
-    let resolvedFormat = PlatformFormattingPolicy.preferredFormat(
-      for: composition.platform,
-      presetID: presets.selected?.id,
-      presetTemplate: presets.selected?.preset.template
-    )
+    let step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: composition.platform, toneRaw: tone.rawValue,
+                                      presetID: presetID, wordLimit: rewriteWordLimit(for: composition))
     let source = composition.caption
-    let prompt = presets.prompt(for: source, platform: composition.platform,
-                                tone: tone, format: resolvedFormat)
     let caption: String
     do {
-      let generated = try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: nil)
-      caption = PlatformFormattingPolicy.normalizeOutput(Prompts.clean(generated.text), for: resolvedFormat)
-      guard !caption.trimmed.isEmpty else { throw APIError.empty }
+      let output = try await liveExecutor.rewrite(step, source: source, original: source, allowFallback: false) { [weak self] history, status in
+        onAttempts(history)
+        self?.showOverlay(status, symbol: "wand.and.sparkles", isWorking: true)
+      }
+      guard output.state == .completed else {
+        showOverlay(output.errorMessage ?? "Rewrite failed.", symbol: "exclamationmark.triangle", isError: true)
+        return nil
+      }
+      caption = output.text
     } catch {
       showOverlay("Rewrite failed. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
-      return
+      return nil
     }
     guard composition.caption == source else {
       showOverlay("Caption changed during rewrite. Your edits were kept.", symbol: "info.circle")
-      return
+      return nil
     }
     composition.prepareForEdit()
     composition.caption = caption
-    composition.lastPresetID = presets.selected?.id
+    composition.lastPresetID = presetID
     try? context.save()
     reloadAll()
     showOverlay("Updated \(composition.destinationName) caption (media unchanged)", symbol: "checkmark.circle")
+    return caption
   }
 
   func publishSelected(_ selected: [(composition: PlatformComposition, accountID: UUID)]) async {
@@ -883,7 +910,7 @@ extension Workspace {
         text = try await AgentTextSession.chat(
           client: providers.agentClient(for: resolved), messages: messages,
           model: CLIModels.explicitModel(resolved.modelID), status: "Generating…",
-          onStatus: { _ in }, onDelta: onDelta
+          onStatus: { _ in }, onThinking: { activity.think($0, into: reply) }, onDelta: onDelta
         )
       } else if resolved.isLocal {
         text = try await LocalLLM.shared.streamChat(model: resolved.modelID, messages: messages, onLoading: {}, onDelta: onDelta)

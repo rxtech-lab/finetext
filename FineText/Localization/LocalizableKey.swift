@@ -14,6 +14,22 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case welcomeReviewDetail
   case welcomeInsights
   case welcomeInsightsDetail
+  case whatsNew
+  case whatsNewDone
+  case newChecks
+  case newChecksDetail
+  case newChecksOpen
+  case newChecksSources
+  case newChecksReview
+  case newVideo
+  case newVideoDetail
+  case newVideoOpen
+  case newVideoParts
+  case newVideoCopy
+  case newPicker
+  case newPickerDetail
+  case newPickerOpen
+  case newPickerAll
   case targetLanguage
   case sameAsOriginal
   case nllbInvalidOutput

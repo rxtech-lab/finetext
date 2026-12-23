@@ -388,6 +388,13 @@ struct ComposerView: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
               }
+              if let limit = studio.rewriteWordLimit(for: comp) {
+                let count = RewriteWordLimit.count(comp.caption)
+                Text("\(count) / \(limit) words")
+                  .font(.caption2.monospacedDigit())
+                  .foregroundStyle(count > limit ? .orange : .secondary)
+                  .help("Word limit for Rewrite")
+              }
               if let limit = comp.captionLimit {
                 Text("\(comp.caption.count) / \(limit)")
                   .font(.caption2.monospacedDigit())
@@ -1096,6 +1103,9 @@ private struct CaptionRewriteToolbar: View {
   let composition: PlatformComposition
   @State private var presetID: String?
   @State private var toneRaw: String?
+  @State private var rewriting = false
+  @State private var history: RewriteHistory?
+  @State private var finalText: String?
 
   var body: some View {
     let presets = studio.workspace.rewritePresets(for: composition.platform,
@@ -1118,10 +1128,21 @@ private struct CaptionRewriteToolbar: View {
       Button("Run") {
         guard let selected = presets.selected else { return }
         let tone = toneRaw.flatMap(Tone.init(rawValue:)) ?? presets.defaultTone
-        Task { await studio.applyRewritePreset(to: composition, presetID: selected.id, tone: tone) }
+        rewriting = true
+        history = nil
+        finalText = nil
+        Task {
+          finalText = await studio.applyRewritePreset(to: composition, presetID: selected.id, tone: tone) { history = $0 }
+          rewriting = false
+        }
       }
-      .disabled(presets.selected == nil)
+      .disabled(presets.selected == nil || rewriting)
       .buttonStyle(.bordered)
+      if let history {
+        RewriteHistoryButton(history: history, finalText: finalText ?? "")
+          .labelStyle(.iconOnly)
+          .help("Compare rewrite attempts")
+      }
     }
   }
 }

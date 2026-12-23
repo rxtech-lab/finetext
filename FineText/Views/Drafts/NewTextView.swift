@@ -3,7 +3,7 @@ import SwiftUI
 struct NewTextView: View {
   @Environment(StudioController.self) private var studio
   @State private var checkWriting = false
-  @State private var showAddTemporaryBranch = false
+  @State private var branchEditor: TemporaryBranchOverride?
 
   nonisolated static let inspectorWidth: CGFloat = 300
   let draft: ContentDraft
@@ -99,6 +99,9 @@ struct NewTextView: View {
       temporaryBranches: draft.temporaryBranches
     )
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
+    let available = PublishingPlatform.socialPlatforms.filter { platform in
+      !steps.contains { $0.branchPlatform == platform }
+    }
 
     return VStack(spacing: 0) {
       ScrollView {
@@ -140,17 +143,26 @@ struct NewTextView: View {
               Text("Platforms").font(.headline)
               Spacer()
               Button {
-                showAddTemporaryBranch = true
+                if let platform = available.first { branchEditor = TemporaryBranchOverride(platform: platform) }
               } label: {
                 Label("Add Branch", systemImage: "plus")
               }
               .buttonStyle(.borderless)
+              .disabled(available.isEmpty)
               .help("Add a platform branch to this draft only")
             }
 
             ForEach(orderedCandidatePlatforms(for: draft, workflow: workflow)) { platform in
               let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
-              platformToggle(platform, draft: draft, steps: branch)
+              HStack {
+                platformToggle(platform, draft: draft, steps: branch)
+                if let temporary = draft.temporaryBranches.first(where: { $0.platform == platform }) {
+                  Button("Edit branch", systemImage: "pencil") { branchEditor = temporary }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Edit this draft’s \(platform.displayName) branch")
+                }
+              }
             }
           }
         }
@@ -187,16 +199,20 @@ struct NewTextView: View {
       .frame(minHeight: 66)
     }
     .background(Color(nsColor: .windowBackgroundColor))
-    .sheet(isPresented: $showAddTemporaryBranch) {
-      AddTemporaryBranchSheet { override in
+    .sheet(item: $branchEditor) { item in
+      let editing = draft.temporaryBranches.contains { $0.id == item.id }
+      TemporaryBranchSheet(branch: item, platforms: editing ? [item.platform] : available, editing: editing) { override in
         var branches = draft.temporaryBranches
-        branches.removeAll { $0.platform == override.platform }
-        branches.append(override)
+        if let index = branches.firstIndex(where: { $0.id == override.id }) {
+          branches[index] = override
+        } else {
+          branches.append(override)
+        }
         draft.temporaryBranches = branches
-        if !draft.enabledPlatforms.contains(override.platform) {
+        if !editing && !draft.enabledPlatforms.contains(override.platform) {
           draft.enabledPlatforms.append(override.platform)
         }
-        studio.saveDraft(draft, successMessage: "Added \(override.platform.displayName) to this draft")
+        studio.saveDraft(draft, successMessage: editing ? "Updated \(override.platform.displayName) branch" : "Added \(override.platform.displayName) to this draft")
       }
     }
   }
@@ -312,19 +328,17 @@ struct NewTextView: View {
 }
 
 /// Dedicated full-height macOS sheet for adding a temporary branch customization without mutating the saved flow.
-struct AddTemporaryBranchSheet: View {
+private struct TemporaryBranchSheet: View {
   @Environment(\.dismiss) private var dismiss
-  @State private var platform: PublishingPlatform = .threads
-  @State private var translateBranch = false
-  @State private var languageCode = "ja"
-  @State private var instructions = ""
-  @State private var includeMedia = false
-  let onAdd: (TemporaryBranchOverride) -> Void
+  @State var branch: TemporaryBranchOverride
+  let platforms: [PublishingPlatform]
+  let editing: Bool
+  let onSave: (TemporaryBranchOverride) -> Void
 
   var body: some View {
     VStack(spacing: 0) {
       HStack {
-        Text("Add Temporary Branch")
+        Text(editing ? "Edit Temporary Branch" : "Add Temporary Branch")
           .font(.headline)
         Spacer()
         Button("Cancel") { dismiss() }
@@ -335,21 +349,24 @@ struct AddTemporaryBranchSheet: View {
       Divider()
 
       Form {
-        Picker("Platform", selection: $platform) {
-          ForEach(PublishingPlatform.socialPlatforms) { p in
+        Picker("Platform", selection: $branch.platform) {
+          ForEach(platforms) { p in
             Label(p.displayName, systemImage: p.symbolName).tag(p)
           }
         }
-        Toggle("Translate this branch", isOn: $translateBranch)
-        if translateBranch {
-          Picker("Target Language", selection: $languageCode) {
+        .disabled(editing)
+        RewriteWordLimitField(limit: $branch.wordLimit)
+        Toggle("Translate this branch", isOn: Binding(get: { branch.languageCode != nil },
+                                                       set: { branch.languageCode = $0 ? "ja" : nil }))
+        if let languageCode = Binding($branch.languageCode) {
+          Picker("Target Language", selection: languageCode) {
             ForEach(Language.all) { lang in
               Text(lang.name).tag(lang.code)
             }
           }
         }
-        Toggle("Generate accompanying media", isOn: $includeMedia)
-        TextField("Branch instructions (optional)", text: $instructions, axis: .vertical)
+        Toggle("Generate accompanying media", isOn: $branch.includeMedia)
+        TextField("Branch instructions (optional)", text: $branch.customInstructions, axis: .vertical)
           .lineLimit(3...5)
         Text("This branch applies only to the current draft. Your saved flow will remain unchanged.")
           .font(.caption)
@@ -361,22 +378,17 @@ struct AddTemporaryBranchSheet: View {
 
       HStack {
         Spacer()
-        Button("Add Branch") {
-          onAdd(
-            TemporaryBranchOverride(
-              platform: platform,
-              languageCode: translateBranch ? languageCode : nil,
-              customInstructions: instructions.trimmed,
-              includeMedia: includeMedia
-            )
-          )
+        Button(editing ? "Save" : "Add Branch") {
+          branch.customInstructions = branch.customInstructions.trimmed
+          onSave(branch)
           dismiss()
         }
+        .disabled((branch.wordLimit ?? 1) < 1)
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.defaultAction)
       }
       .padding(16)
     }
-    .frame(minWidth: 460, minHeight: 380)
+    .frame(minWidth: 460, minHeight: 440)
   }
 }

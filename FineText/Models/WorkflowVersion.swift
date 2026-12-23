@@ -128,6 +128,19 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   }
 }
 
+enum RewriteWordLimit {
+  static let maxAttempts = 5
+
+  static func count(_ text: String) -> Int {
+    // Use system word boundaries, including for languages without spaces.
+    var count = 0
+    text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byWords, .substringNotRequired]) {
+      _, _, _, _ in count += 1
+    }
+    return count
+  }
+}
+
 /// The same destination rules drive both pickers and the prompt sent to the provider.
 struct RewritePresets: Sendable {
   let choices: [PresetEntry]
@@ -157,7 +170,8 @@ struct RewritePresets: Sendable {
   }
 
   func prompt(for text: String, platform: PublishingPlatform?, tone: Tone,
-              format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil) -> String {
+              format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil,
+              wordLimit: Int? = nil) -> String {
     let destination = platform?.displayName ?? "general publishing"
     var lines = ["Rewrite the text for \(destination).", "Tone: \(tone.rawValue) — \(tone.guidance)."]
     if let selected {
@@ -172,6 +186,9 @@ struct RewritePresets: Sendable {
       lines.append(Language.outputInstruction(for: targetLanguageCode.map(Language.named(code:))))
     }
     lines.append(PlatformFormattingPolicy.promptInstruction(for: format, platformName: destination))
+    if let wordLimit {
+      lines.append("Use at most \(wordLimit) \(wordLimit == 1 ? "word" : "words") in the entire output, including headings and hashtags. This maximum overrides longer length suggestions. Condense the key facts into complete thoughts and respect any character limit too.")
+    }
     lines.append("Preserve all factual claims accurately. Return only the finished text.\n\n\(text)")
     return lines.joined(separator: "\n")
   }
@@ -324,7 +341,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
     case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
-    case .translateVideo: "Choose what to translate in a new Film Studio composition. The original stays unchanged."
+    case .translateVideo: "Copy the Film Studio project and choose what to translate in the copy. The original stays unchanged."
     case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
@@ -483,6 +500,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var translatedParts: Set<VideoTranslationPart> { translationParts ?? Set(VideoTranslationPart.allCases) }
   var toneRaw: String?
   var presetID: String?
+  /// An optional ceiling for this rewrite, independent of the preset's character limit.
+  var wordLimit: Int?
 
   mutating func selectRewritePreset(_ id: String?) {
     // Older copies of Multilingual Launch put the short-post limit in the instructions.
@@ -549,8 +568,23 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var supportsVideoDuration: Bool {
     usesVideoModel ? modelVideoDurations.contains(videoSeconds) : VideoLength.validSeconds.contains(videoSeconds)
   }
-  var videoSeconds: Int { durationSeconds ?? (usesVideoModel ? 8 : 10) }
-  var videoLength: VideoLength { VideoLength(seconds: videoSeconds) }
+  var videoSeconds: Int {
+    if let durationSeconds { return durationSeconds }
+    if usesVideoModel { return 8 }
+    // Preserve the old implicit duration for decoded flows that predate length selection.
+    return lengthOverride == .auto ? 30 : 10
+  }
+  // Saved flows without a mode infer the preset from their original seconds.
+  // Keep Custom selected even when the user types a preset duration.
+  private var lengthOverride: VideoLength?
+  var videoLength: VideoLength {
+    get { lengthOverride ?? VideoLength(seconds: videoSeconds) }
+    set {
+      if lengthOverride == .auto && newValue != .auto && !usesMotionAgent { modelRef = nil }
+      lengthOverride = newValue.seconds == nil ? newValue : nil
+      durationSeconds = newValue == .custom ? videoSeconds : newValue.seconds
+    }
+  }
   var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
   var effectiveLocation: MediaGenerationLocation {
     kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
@@ -598,6 +632,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     targetLanguageCode: String? = nil,
     toneRaw: String? = nil,
     presetID: String? = nil,
+    wordLimit: Int? = nil,
     outputFormatRaw: String? = nil,
     modelRef: ModelRef? = nil,
     preferredAccountID: UUID? = nil,
@@ -624,10 +659,11 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.targetLanguageCode = targetLanguageCode
     self.toneRaw = toneRaw
     self.presetID = presetID
+    self.wordLimit = wordLimit
     self.outputFormatRaw = outputFormatRaw
     self.modelRef = modelRef
     self.preferredAccountID = preferredAccountID
-    self.durationSeconds = durationSeconds
+    self.durationSeconds = durationSeconds ?? (kind == .generateVideo && videoModelID == nil ? VideoLength.short.seconds : nil)
     self.aspectRatio = aspectRatio
     self.filmStudioMode = filmStudioMode
     self.videoModelID = videoModelID
@@ -687,7 +723,10 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     if kind == .translateVideo {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
     }
+    if kind == .rewrite, let wordLimit { values.append("words:\(wordLimit)") }
     if !usesPreviousOutput { values.append("independent") }
+    if kind == .generateVideo && videoLength == .auto { values.append("autoLength") }
+    if usesMotionAgent && videoLength == .custom { values.append("customTarget") }
     if usesMotionAgent { values.append("motion") }
     if includesNarration { values.append("motionNarration") }
     if includesMusic { values.append("motionMusic") }
@@ -932,6 +971,39 @@ enum WorkflowGraphBuilder {
     return group
   }
 
+  /// Where one step reads its input, and which steps read its output.
+  struct Connections {
+    let input: WorkflowStepDefinition?
+    /// The step that runs just before this one, whether or not its output is used.
+    let previous: WorkflowStepDefinition?
+    /// The input this step reads when it doesn't use the previous step.
+    let start: WorkflowStepDefinition?
+    let consumers: [WorkflowStepDefinition]
+
+    var skipsPrevious: Bool { previous != nil && previous?.id != input?.id }
+    /// Both choices lead to the same place for the first step after a starting point.
+    var canChooseInput: Bool { previous != nil && previous?.kind != .originalText && previous?.id != start?.id }
+  }
+
+  static func connections(for step: WorkflowStepDefinition, in steps: [WorkflowStepDefinition]) -> Connections {
+    func source(in edges: [WorkflowEdge]) -> WorkflowStepDefinition? {
+      let id = edges.first { $0.toStepID == step.id }?.fromStepID
+      return steps.first { $0.id == id }
+    }
+    let edges = deriveEdges(from: steps)
+    let independent = steps.map { item in
+      var item = item
+      if item.id == step.id { item.dependsOnPrevious = false }
+      return item
+    }
+    return Connections(
+      input: source(in: edges),
+      previous: source(in: deriveEdges(from: steps, orderOnly: true)),
+      start: source(in: deriveEdges(from: independent)),
+      consumers: edges.filter { $0.fromStepID == step.id }.compactMap { edge in steps.first { $0.id == edge.toStepID } }
+    )
+  }
+
   /// Input edges carry text, references and media. Order edges also link steps
   /// that start from the job input so that they run and rerun in display order.
   static func deriveEdges(from steps: [WorkflowStepDefinition], orderOnly: Bool = false) -> [WorkflowEdge] {
@@ -964,8 +1036,8 @@ enum WorkflowGraphBuilder {
 }
 
 /// Rough lengths for rendered and agent-made videos. The agent treats them as targets.
-enum VideoLength: String, CaseIterable, Identifiable, Sendable {
-  case short, medium, long, custom
+enum VideoLength: String, Codable, CaseIterable, Identifiable, Sendable {
+  case short, medium, long, auto, custom
   var id: Self { self }
 
   // Keep frame counts and caption milliseconds exactly representable in JSON and JavaScript.
@@ -992,10 +1064,10 @@ enum VideoLength: String, CaseIterable, Identifiable, Sendable {
 
   var seconds: Int? {
     switch self {
-    case .short: 15
-    case .medium: 30
-    case .long: 60
-    case .custom: nil
+    case .short: 30
+    case .medium: 90
+    case .long: 300
+    case .auto, .custom: nil
     }
   }
 
@@ -1004,11 +1076,17 @@ enum VideoLength: String, CaseIterable, Identifiable, Sendable {
     case .short: String(localized: "Short")
     case .medium: String(localized: "Medium")
     case .long: String(localized: "Long")
-    case .custom: String(localized: "Custom length")
+    case .auto: String(localized: "Auto")
+    case .custom: String(localized: "Custom")
     }
   }
 
-  var detail: String? { seconds.map { String(localized: "About \($0) seconds") } }
+  var detail: String? {
+    guard let seconds else { return self == .auto ? String(localized: "Agent decides") : nil }
+    if seconds < 60 { return "\(seconds)s" }
+    if seconds.isMultiple(of: 60) { return "\(seconds / 60) min" }
+    return Self.formatted(seconds)
+  }
 
   init(seconds: Int) {
     self = Self.allCases.first { $0.seconds == seconds } ?? .custom

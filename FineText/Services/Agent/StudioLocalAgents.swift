@@ -60,7 +60,7 @@ import SwiftUI
 
   var modelName: String { selected?.displayName ?? name }
 
-  var effortTint: Color {
+  func effortTint(for effort: String?) -> Color {
     guard let index = levels.firstIndex(where: { $0.id == effort }) else { return .secondary }
     let progress = Double(index) / Double(max(1, levels.count - 1))
     return Color.blue
@@ -115,9 +115,12 @@ import SwiftUI
 
   var ready: Bool { current != nil && notice == nil }
 
-  func select(_ group: Group, model id: String?) {
-    guard group.id != clientID || id != model else { return }
-    clientID = group.id
+  func select(_ group: Group, model id: String?) { select(group.id, model: id) }
+
+  /// Works before the agent's models have loaded. A model it doesn't offer is replaced then.
+  func select(_ client: AgentClientID, model id: String?) {
+    guard client != clientID || id != model else { return }
+    clientID = client
     model = id
     effort = nil
     fast = nil

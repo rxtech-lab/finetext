@@ -151,6 +151,18 @@ enum Keychain {
     return AgentTextSession.claude(claudeCode)
   }
 
+  /// The SDK client behind a coding agent's model. Nil for other providers.
+  func agentID(for ref: ModelRef) -> AgentClientID? {
+    managedAgents.first { $0.provider.id == ref.providerID }?.client
+      ?? (isCodex(ref) ? .codex : isClaudeCode(ref) ? .claudeCode : nil)
+  }
+
+  /// The same agent, set up to call FineText's own tools.
+  func toolClient(for ref: ModelRef) throws -> (any AgentClient)? {
+    guard let id = agentID(for: ref) else { return nil }
+    return try FineTextAgents.toolClient(id, executable: id == .codex ? codex?.executable : id == .claudeCode ? claudeCode?.executable : nil)
+  }
+
   private(set) var cliModelNames: [UUID: [String: String]] = [:]
 
   func refreshCLIModels(_ id: UUID) async {

@@ -2,19 +2,50 @@
 """Run end-to-end Swift tests covering V1->V2 migration, DAG execution, branching, Film Studio recovery, 7 publishing connectors, analytics, and insights."""
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import json
 import os
 import runpy
+import shutil
 import subprocess
 import tempfile
 import threading
 
 
+def build_motion_parser(root, output, swiftc):
+    """Build only MotionSwift's portable TSX parser, without the native renderer."""
+    spec = subprocess.check_output(['xcodegen', 'dump', '--spec', root / 'project.yml', '--type', 'json'])
+    package = json.loads(spec)['packages']['MotionSwift']
+    tag = 'v' + package['exactVersion']
+    checkout = root / 'build/DerivedData/SourcePackages/checkouts/MotionSwift'
+    if not checkout.is_dir() or tag not in subprocess.check_output(
+            ['git', '-C', checkout, 'tag', '--points-at', 'HEAD'], text=True).splitlines():
+        checkout = output / 'MotionSwift'
+        subprocess.run(['git', 'clone', '--depth', '1', '--branch', tag, package['url'], checkout], check=True)
+
+    # The standalone swiftc build needs the same resource accessor as SwiftPM.
+    sources = checkout / 'Sources'
+    shutil.copytree(sources / 'MotionPortable/JavaScript', output / 'JavaScript')
+    accessor = output / 'Bundle.swift'
+    accessor.write_text('import Foundation\nextension Bundle { static let module = Bundle.main }\n')
+    objects = []
+    for module in ('MotionCore', 'MotionPortable'):
+        files = sorted((sources / module).glob('*.swift'))
+        if module == 'MotionPortable':
+            files.append(accessor)
+        obj = output / (module + '.o')
+        subprocess.run([*swiftc, '-parse-as-library', '-package-name', 'MotionSwift', '-module-name', module,
+                        '-emit-module', '-emit-object', '-whole-module-optimization', *files, '-o', obj], check=True)
+        objects.append(obj)
+    return objects
+
+
 def run_tests(binary, temporary):
-    command = [str(binary), temporary]
+    command = [str(binary), temporary, '-FineTextEmptyWorkspace']
     env = os.environ.copy()
     fixture = env.get('FINETEXT_CLI_FLOWCY_FIXTURE')
     if not fixture:
-        subprocess.run(command, check=True, timeout=240 if env.get('FINETEXT_CLI_FIXTURE') else 60)
+        timeout = 240 if env.get('FINETEXT_CLI_FIXTURE') else 60
+        subprocess.run(command, check=True, timeout=1200 if env.get('FINETEXT_RENDER_CLI') else timeout)
         return
     if not env.get('FINETEXT_CLI_FIXTURE'):
         raise ValueError("Set FINETEXT_CLI_FIXTURE to the signed CLI release directory")
@@ -71,6 +102,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Models/MetricSnapshot.swift',
         'FineText/Models/InsightReport.swift',
         'FineText/Models/StudioPersistence.swift',
+        'FineText/Models/WhatsNewFeature.swift',
         'FineText/Services/Workflow/StarterFlows.swift',
         'FineText/Services/Workflow/WorkflowGraphValidator.swift',
         'FineText/Services/Workflow/WorkflowExecutionEngine.swift',
@@ -78,9 +110,14 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Research/EvidenceClient.swift',
         'FineText/Services/FlowcyEndpoint.swift',
         'FineText/Services/FilmStudio/FilmStudioComposition.swift',
+        'FineText/Services/FilmStudio/MotionDesignSession.swift',
+        'FineText/Services/FilmStudio/MotionSections.swift',
+        'FineText/Services/FilmStudio/FilmContactSheet.swift',
+        'FineText/Services/FilmStudio/VideoTranslation.swift',
         'FineText/Services/FilmStudio/FilmStudioCLI.swift',
         'FineText/Services/FilmStudio/FilmStudioTransport.swift',
         'FineText/Services/FilmStudio/FilmStudioClient.swift',
+        'FineText/Services/FilmStudio/VideoRenderTurn.swift',
         'FineText/Services/Publishing/PublishingConnector.swift',
         'FineText/Services/Publishing/SocialOAuthService.swift',
         'FineText/Services/Publishing/X/XPublishingConnector.swift',
@@ -96,13 +133,15 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/PerformanceTracking/PerformanceTrackingService.swift',
         'FineText/Services/Insights/InsightsAgentService.swift',
         'FineText/Services/Agent/AgentActivity.swift',
+        'FineText/Services/Agent/FilmPreview.swift',
         'FineText/Services/Agent/AgentUISpec.swift',
+        'scripts/tests/FlowcyStreamTests.swift',
+        'scripts/tests/VideoTranslationTests.swift',
+        'scripts/tests/MotionDesignTests.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
-    subprocess.run([
-        'swiftc', '-swift-version', '6', '-strict-concurrency=complete',
-        '-module-cache-path', str(Path(temporary) / 'module-cache'),
-        *[str(root / source) for source in sources],
-        '-o', str(binary),
-    ], check=True)
+    swiftc = ['swiftc', '-swift-version', '6', '-strict-concurrency=complete',
+              '-module-cache-path', Path(temporary) / 'module-cache', '-I', temporary]
+    objects = build_motion_parser(root, Path(temporary), swiftc)
+    subprocess.run([*swiftc, *[root / source for source in sources], *objects, '-o', binary], check=True)
     run_tests(binary, temporary)

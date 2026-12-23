@@ -542,3 +542,20 @@
 "welcomeReviewDetail" = "In Composer, adjust the text and media for each platform. Choose a connected account when you’re ready to publish.";
 "welcomeInsights" = "See what readers respond to";
 "welcomeInsightsDetail" = "Compare views and engagement in Insights. Ask which posts got the most replies to help plan your next draft.";
+
+"whatsNew" = "What’s New in FineText";
+"whatsNewDone" = "Got It";
+"newChecks" = "Check your writing and facts";
+"newChecksDetail" = "Find grammar mistakes and claims that need another look before you share a draft.";
+"newChecksOpen" = "Open a draft and choose Check Writing.";
+"newChecksSources" = "Compare claims with web results, recent news, or the pages you link to.";
+"newChecksReview" = "Review each suggestion before you apply it.";
+"newVideo" = "Translate a video project";
+"newVideoDetail" = "Turn an editable video in your flow into a version for another language.";
+"newVideoOpen" = "In Flows, right-click an editable Generate Video step and choose Translate Video Project.";
+"newVideoParts" = "Translate the on-screen text, captions, narration, or all three.";
+"newVideoCopy" = "Your original composition stays as it is.";
+"newPicker" = "Switch drafts from the toolbar";
+"newPickerDetail" = "Choose which draft you’re working with without going back to Drafts.";
+"newPickerOpen" = "Click the draft name in Flows, Composer, Media Library, Published, or Insights to search your drafts.";
+"newPickerAll" = "Choose All Drafts to see media or results across all your work.";
