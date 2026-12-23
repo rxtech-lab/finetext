@@ -542,3 +542,20 @@
 "welcomeReviewDetail" = "在编辑器中为各个平台调整文案和配图。准备好后，选择已连接的账号发布。";
 "welcomeInsights" = "了解读者喜欢什么";
 "welcomeInsightsDetail" = "在数据分析中比较浏览量和互动情况。问问哪些帖子收到的回复最多，为下一篇找灵感。";
+
+"whatsNew" = "FineText 新功能";
+"whatsNewDone" = "知道了";
+"newChecks" = "检查文字与事实";
+"newChecksDetail" = "分享草稿前，找出语法错误和需要再次核实的说法。";
+"newChecksOpen" = "打开草稿，选择 Check Writing。";
+"newChecksSources" = "将文中说法与网页搜索结果、近期新闻或你链接的页面进行比对。";
+"newChecksReview" = "应用前逐条查看建议。";
+"newVideo" = "翻译视频项目";
+"newVideoDetail" = "将流程中的可编辑视频制作成另一种语言的版本。";
+"newVideoOpen" = "在流程中右键点按可编辑的 Generate Video 步骤，选择 Translate Video Project。";
+"newVideoParts" = "可翻译画面文字、字幕、旁白，或三者全部翻译。";
+"newVideoCopy" = "原来的合成内容保持不变。";
+"newPicker" = "在工具栏切换草稿";
+"newPickerDetail" = "无需返回草稿页面，就能选择要处理的草稿。";
+"newPickerOpen" = "在流程、编辑器、媒体库、已发布或数据分析中点按草稿名称，即可搜索草稿。";
+"newPickerAll" = "选择 All Drafts，查看所有草稿的媒体或数据。";

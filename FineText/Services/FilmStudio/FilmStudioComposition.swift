@@ -157,20 +157,35 @@ extension FilmStudioComposition {
     seconds = max(seconds, required)
   }
 
+  mutating func applyAutomaticLength(_ plan: FilmProductionPlan) throws {
+    guard let duration = plan.durationSeconds, VideoLength.validSeconds.contains(duration) else {
+      throw FilmStudioError.invalidComposition("Return durationSeconds as a positive whole number of seconds.")
+    }
+    seconds = duration
+  }
+
   /// Write the script and score before the picture, so the animation can follow real audio timing.
-  func productionPrompt(narration: Bool, music: Bool) -> String {
+  func productionPrompt(narration: Bool, music: Bool, automaticLength: Bool) -> String {
     var fields = [#""concept": "one paragraph: the visual idea, palette, type style and how it evolves""#]
+    if automaticLength {
+      fields.append(#""durationSeconds": positive integer"#)
+    }
     if narration {
       fields.append(#""narration": "the exact words to speak""#)
       fields.append(#""voice": "tone, pace, emotion and pauses for the voice actor""#)
     }
     if music { fields.append(#""music": "instrumental score prompt: genre, instruments, tempo in BPM, mood and arc""#) }
+    let timing = automaticLength
+      ? "Choose the film duration in whole seconds based on the source, creative direction and natural pacing. Allow time to read the text and hear any narration."
+      : "You are directing a film of about \(seconds)s."
+    let limit = automaticLength
+      ? "It must fit your chosen duration at a natural speaking pace."
+      : "It must fit \(seconds) seconds when spoken: at most \(Int(Double(seconds) * 2.3)) words, or \(seconds * 4) characters for Chinese, Japanese or Korean."
     return """
-    You are directing a film of about \(seconds)s. Plan its story and sound before any picture is made.
+    \(timing) Plan its story and sound before any picture is made.
     Find the single most interesting idea in the source. Open with a hook, build with specific examples, end on a takeaway.
     \(narration ? """
-    Write narration in the language of the source. It must fit \(seconds) seconds when spoken: at most \
-    \(Int(Double(seconds) * 2.3)) words, or \(Int(Double(seconds) * 4)) characters for Chinese, Japanese or Korean. \
+    Write narration in the language of the source. \(limit) \
     Write for the ear in short sentences. Condense the source, never read it out. Keep its facts accurate. \
     Leave out headings, stage directions and links.
     """ : "")
@@ -183,7 +198,11 @@ extension FilmStudioComposition {
     """
   }
 
-  func motionPrompt(visuals: [FilmStudioClip], audio: [FilmStudioClip] = [], concept: String? = nil) -> String {
+  /// Scenes the design should have at least.
+  var sceneCount: Int { max(3, min(12, seconds / 4)) }
+
+  /// With `inSteps` the agent builds the file through tools. Otherwise it replies with the complete file.
+  func motionPrompt(visuals: [FilmStudioClip], audio: [FilmStudioClip] = [], concept: String? = nil, inSteps: Bool = false) -> String {
     let soundtrack = audio.map { clip in
       let length = min(Double(seconds), clip.duration ?? Double(seconds))
       let cues = clip.kind == .narration ? clip.script.flatMap {
@@ -199,7 +218,7 @@ extension FilmStudioComposition {
     \(width)x\(height), \(seconds)s film at \(fps) fps (\(seconds * fps) frames).
 
     Design
-    - Plan at least \(max(3, min(12, seconds / 4))) distinct scenes, each with its own layout and its own visual metaphor for what is being said. \
+    - Plan at least \(sceneCount) distinct scenes, each with its own layout and its own visual metaphor for what is being said. \
     Draw the ideas: diagrams that assemble, charts that race, interfaces, characters or objects built from shapes and SVG paths.
     - This is a film, not a slide deck. Never page through sentences of the script on a gradient, and never reuse one layout for every scene.
     - Choose a palette and type style that suit this subject. Use strong scale contrast, depth, overlapping layers and deliberate negative space.
@@ -216,9 +235,9 @@ extension FilmStudioComposition {
 
     \(MotionSource.rules(allows3D: allows3D))
 
-    Reply with one ```tsx code block containing the complete file and nothing else\(visuals.isEmpty ? "." : """
-    , followed by one ```json block.
-    The JSON places full-frame cutaways from existing Film Studio takes on top of the animation, for example \
+    \(inSteps ? Self.stepRules : "Reply with one ```tsx code block containing the complete file and nothing else")\(visuals.isEmpty ? (inSteps ? "" : ".") : """
+    \(inSteps ? "\n- When the scenes are drawn, call place_cutaways once." : ", followed by one ```json block.")
+    \(inSteps ? "It" : "The JSON") places full-frame cutaways from existing Film Studio takes on top of the animation, for example \
     {"cuts":[{"index":0,"start":0.2,"end":0.8}]}. Times are in seconds. Use at least one. \
     Do not overlap them, exceed clip lengths or cover all of the animation.
     \(catalog)
@@ -229,38 +248,59 @@ extension FilmStudioComposition {
     """
   }
 
+  private static let stepRules = """
+    How to work
+    - Build the film in small steps with the tools. Never put code in a reply.
+    - Start with write_video and a short skeleton: imports, palette, shared helpers, one component per scene, and MyComposition \
+    placing every scene in a Sequence with its final timing. Each scene draws only its background and the comment \
+    {/* \(MotionDesignSession.placeholder): what this scene will show */}.
+    - Then draw one scene per edit_video call. Replace its placeholder and remove the comment. Finish a scene before starting the next.
+    - Every call checks the file in the renderer. Fix a reported error before moving on.
+    - When no \(MotionDesignSession.placeholder) comment is left, reply with one short sentence. FineText renders the video.
+    """
+
+  /// Save one step of a design. A skeleton doesn't need its 3D scene or cutaways yet.
+  mutating func applyDraft(_ code: String, cuts requests: [MotionCutRequest], visuals: [FilmStudioClip]) throws {
+    try MotionSource.check(code, allows3D: allows3D)
+    let selected = try requests.map { cut in
+      guard visuals.indices.contains(cut.index) else { throw MotionCut.invalid }
+      return MotionCut(source: visuals[cut.index].sourceID, start: cut.start, end: cut.end)
+    }
+    cuts = try MotionCut.checked(selected, visuals: visuals, seconds: Double(seconds))
+    authored = code
+  }
+
   mutating func applySource(_ response: String, visuals: [FilmStudioClip]) throws {
     let code = try MotionSource.extract(response)
     try MotionSource.check(code, allows3D: allows3D)
     if allows3D && !code.contains("<ThreeCanvas") {
       throw FilmStudioError.invalidComposition("Include a 3D scene with ThreeCanvas.")
     }
-    var selected = [MotionCut]()
-    if !visuals.isEmpty {
-      guard let block = MotionSource.block(["json"], in: response),
-            let list = try? JSONDecoder().decode(CutList.self, from: Data(block.utf8)), !list.cuts.isEmpty else {
-        throw FilmStudioError.invalidComposition("Add a json block with at least one cutaway.")
-      }
-      selected = try list.cuts.map { cut in
-        guard visuals.indices.contains(cut.index) else { throw MotionCut.invalid }
-        return MotionCut(source: visuals[cut.index].sourceID, start: cut.start, end: cut.end)
-      }
+    let requests = visuals.isEmpty ? [] : MotionCutRequest.List.parse(response) ?? []
+    guard visuals.isEmpty || !requests.isEmpty else {
+      throw FilmStudioError.invalidComposition("Add a json block with at least one cutaway.")
     }
-    cuts = try MotionCut.checked(selected, visuals: visuals, seconds: Double(seconds))
-    authored = code
+    try applyDraft(code, cuts: requests, visuals: visuals)
   }
+}
 
-  private struct CutList: Decodable {
-    struct Cut: Decodable {
-      let index: Int
-      let start, end: Double
+/// A cutaway as the agent asks for it, by its position in the catalog.
+struct MotionCutRequest: Codable, Sendable {
+  let index: Int
+  let start, end: Double
+
+  struct List: Codable, Sendable {
+    let cuts: [MotionCutRequest]
+
+    static func parse(_ response: String) -> [MotionCutRequest]? {
+      MotionSource.block(["json"], in: response).flatMap { try? JSONDecoder().decode(Self.self, from: Data($0.utf8)).cuts }
     }
-    let cuts: [Cut]
   }
 }
 
 struct FilmProductionPlan: Decodable, Sendable {
   var concept, narration, voice, music: String?
+  var durationSeconds: Int?
 
   static func parse(_ response: String, narration: Bool, music: Bool) throws -> Self {
     guard let start = response.firstIndex(of: "{"), let end = response.lastIndex(of: "}"), start < end,
@@ -300,6 +340,8 @@ enum MotionSource {
     Easing, spring and random. Always clamp interpolate with extrapolateLeft and extrapolateRight.
     - Elements: div, span, p, h1-h6 and inline svg with path, rect, circle, ellipse, line, polyline, polygon, g, gradients, \
     clipPath and mask. No svg text, images, video, audio, canvas or foreignObject.
+    - SVG fill, stroke and stopColor accept only hex colors, named colors, none, currentColor or url(#id). Never pass rgb(), rgba(), hsl() \
+    or the result of interpolateColors to them. Use hex with fillOpacity, strokeOpacity or stopOpacity, or cross-fade two shapes.
     - Style with inline style props only. The renderer rejects every property outside this list: \
     position (absolute or relative), left, top, right, bottom, inset, width, height, minWidth, maxWidth, minHeight, maxHeight, aspectRatio, \
     display (flex, inline-flex, inline, inline-block or none), flex, flexDirection, flexWrap, flexGrow, flexShrink, flexBasis, justifyContent, \
@@ -324,10 +366,67 @@ enum MotionSource {
 
   /// Explain an export failure caused by the composition. Nil means something else went wrong, such as a full disk.
   static func problem(_ message: String) -> String? {
+    // The renderer's minified stack says nothing about the composition.
+    let message = message.split(separator: "\n").filter {
+      !$0.contains("@motionswift:") && !$0.contains("@[native code]")
+    }.joined(separator: "\n")
     let markers = ["ms/", "Unsupported ", "Non-finite", "Invalid style", "Composition.tsx", "TypeError", "ReferenceError", "RangeError"]
     guard markers.contains(where: message.contains) else { return nil }
     guard message.contains("Unsupported clip-path geometry") else { return message }
     return message + ". An element with rounded clipping is completely off the canvas in some frames. Don't render it in those frames."
+  }
+
+  static let editRules = """
+    Fix only what caused the problem and keep everything else. Instead of the complete file, reply only with one or more edits:
+    <<<<<<< SEARCH
+    exact lines copied from the previous reply
+    =======
+    replacement lines
+    >>>>>>> REPLACE
+    Each SEARCH must match exactly one place, including indentation. Edits apply in order. \
+    If the same mistake appears elsewhere, fix every occurrence. Send the complete reply again only if most of it must change.
+    """
+
+  /// Edited lines the way a chat card shows them.
+  static func changes(from old: String, to new: String) -> String {
+    func marked(_ text: String, _ mark: String) -> [String] {
+      text.isEmpty ? [] : text.components(separatedBy: "\n").map { "\(mark) \($0)" }
+    }
+    return (marked(old, "−") + marked(new, "+")).joined(separator: "\n")
+  }
+
+  static func isRevision(_ reply: String) -> Bool { reply.contains("<<<<<<< SEARCH") }
+
+  /// Apply the agent's edits to its previous reply. A reply without edits is a complete replacement.
+  static func revise(_ previous: String, with reply: String) throws -> String {
+    guard isRevision(reply) else { return reply }
+    let lines = reply.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    var result = previous
+    var search = [String](), replacement = [String]()
+    enum Part { case outside, search, replacement }
+    var part = Part.outside
+    for line in lines {
+      let marker = line.trimmingCharacters(in: .whitespaces)
+      switch part {
+      case .outside where marker == "<<<<<<< SEARCH":
+        (search, replacement, part) = ([], [], .search)
+      case .search where marker == "=======":
+        part = .replacement
+      case .replacement where marker == ">>>>>>> REPLACE":
+        let old = search.joined(separator: "\n")
+        guard !old.trimmed.isEmpty, result.components(separatedBy: old).count == 2 else {
+          throw FilmStudioError.invalidComposition(
+            "This SEARCH text must match exactly one place in the previous reply. No edits were applied:\n\(old.prefix(500))")
+        }
+        result = result.replacingOccurrences(of: old, with: replacement.joined(separator: "\n"))
+        part = .outside
+      case .search: search.append(line)
+      case .replacement: replacement.append(line)
+      case .outside: break
+      }
+    }
+    guard part == .outside else { throw FilmStudioError.invalidComposition("The last edit is incomplete. No edits were applied.") }
+    return result
   }
 
   static func block(_ languages: [String], in response: String) -> String? {
@@ -422,6 +521,38 @@ struct MotionCut: Codable, Sendable {
     guard let data = Data(base64Encoded: String(line.dropFirst(marker.count))),
           let cuts = try? JSONDecoder().decode([Self].self, from: data) else { throw invalid }
     return try checked(cuts, visuals: visuals, seconds: seconds)
+  }
+}
+
+/// Film Studio rounds a clip's start to the nearest frame but keeps its exact duration, and rejects
+/// any overlap. Place neighbors on the same frame boundaries so rounding can't push them together.
+struct FilmFrameGrid: Sendable {
+  let fps: Int
+  private var frame: Double { 1 / Double(max(1, fps)) }
+
+  /// Matches Film Studio's own rounding, including its floating-point result.
+  private func snapped(_ time: Double) -> Double { (time / frame).rounded() * frame }
+
+  /// Fill every frame between the two times, so neighbors neither overlap nor leave a gap.
+  func span(from: Double, to: Double) -> (start: Double, duration: Double)? {
+    let start = snapped(from), end = snapped(to)
+    var duration = end - start
+    if start + duration > end { duration -= 0.000001 }
+    return duration > 0 ? (start, duration) : nil
+  }
+
+  /// Repeat a track in whole frames until the film ends. Empty when the track is too short to loop.
+  func loops(of length: Double, through total: Double) -> [(start: Double, duration: Double)] {
+    guard length.isFinite, total.isFinite, length >= 1, total > 0 else { return [] }
+    let period = (length / frame + 0.000001).rounded(.down) * frame
+    var spans = [(start: Double, duration: Double)]()
+    var start = 0.0
+    while spans.isEmpty || total - start > 0.1 {
+      guard let span = span(from: start, to: min(total, start + period)) else { break }
+      spans.append((span.start, min(span.duration, total - span.start)))
+      start = Double(spans.count) * period
+    }
+    return spans
   }
 }
 

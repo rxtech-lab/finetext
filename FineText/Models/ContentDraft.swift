@@ -8,17 +8,63 @@ import UniformTypeIdentifiers
   var id = UUID()
   var title = ""
   var originalText = ""
-  /// Binary property list keyed by Markdown reference ID. Image bytes stay out of text prompts.
+  /// Binary plist mapping Markdown IDs to file extensions, or to bytes for older drafts.
   @Attribute(.externalStorage) var inlineImagesData: Data?
 
+  var imageDirectory: URL {
+    ManagedMediaStore.defaultDirectory.appending(path: "DraftImages/\(id.uuidString)", directoryHint: .isDirectory)
+  }
+
+  private var imageFiles: [String: URL] {
+    guard let inlineImagesData,
+          let extensions = try? PropertyListDecoder().decode([String: String].self, from: inlineImagesData)
+    else { return [:] }
+    var files: [String: URL] = [:]
+    for (key, ext) in extensions {
+      guard let uuid = UUID(uuidString: key), !ext.isEmpty, ext.allSatisfy({ $0.isLetter || $0.isNumber }) else { continue }
+      files[key] = imageDirectory.appending(component: uuid.uuidString + "." + ext)
+    }
+    return files
+  }
+
   var inlineImages: [String: Data] {
-    get {
-      guard let inlineImagesData else { return [:] }
+    guard let inlineImagesData else { return [:] }
+    let files = imageFiles
+    if files.isEmpty {
       return (try? PropertyListDecoder().decode([String: Data].self, from: inlineImagesData)) ?? [:]
     }
-    set {
-      inlineImagesData = newValue.isEmpty ? nil : try? PropertyListEncoder().encode(newValue)
+    return files.compactMapValues { try? Data(contentsOf: $0) }
+  }
+
+  /// Called only when attachments change. Never discard a paste if the media folder is unavailable.
+  func replaceInlineImages(_ images: [String: Data]) {
+    let previous = imageFiles
+    var extensions: [String: String] = [:]
+    do {
+      if !images.isEmpty {
+        try FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
+      }
+      for (key, data) in images {
+        if let file = previous[key], FileManager.default.fileExists(atPath: file.path) {
+          extensions[key] = file.pathExtension
+          continue
+        }
+        guard let uuid = UUID(uuidString: key),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { throw CocoaError(.fileReadCorruptFile) }
+        let ext = UTType(type as String)?.preferredFilenameExtension ?? "img"
+        try data.write(to: imageDirectory.appending(component: uuid.uuidString + "." + ext), options: .atomic)
+        extensions[key] = ext
+      }
+      inlineImagesData = images.isEmpty ? nil : try PropertyListEncoder().encode(extensions)
+    } catch {
+      inlineImagesData = try? PropertyListEncoder().encode(images)
     }
+
+    // Undo keeps the original bytes in the attachment. Only unlink after the new draft is durable.
+    let removed = previous.filter { images[$0.key] == nil }
+    guard !removed.isEmpty, let modelContext, (try? modelContext.save()) != nil else { return }
+    for file in removed.values { try? FileManager.default.removeItem(at: file) }
   }
 
   var textMarkdown: String {

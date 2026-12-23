@@ -15,7 +15,7 @@ import SwiftUI
   @State private var gemma = TranslationModelManager()
   @State private var updater: AppUpdater
   @State private var detector = AIDetectorManager()
-  @State private var showWelcome: Bool
+  @State private var navigation = AppNavigation.shared
   /// Local MCP server for other apps; started at launch when enabled in Settings → MCP.
   @State private var mcp: MCPServer
   private let container: ModelContainer
@@ -25,9 +25,13 @@ import SwiftUI
     let session = FineTextSession.current
     if session == .normal { AppAnalytics.configure() }
     let args = ProcessInfo.processInfo.arguments
-    _showWelcome = State(initialValue: session == .normal
-      ? !DefaultsKey.store.bool(forKey: DefaultsKey.hasSeenWelcome)
-      : args.contains("-FineTextWelcome"))
+    if session == .normal {
+      AppNavigation.shared.intro = .atLaunch(store: DefaultsKey.store)
+    } else if args.contains("-FineTextWelcome") {
+      AppNavigation.shared.intro = .welcome
+    } else if args.contains("-FineTextWhatsNew") {
+      AppNavigation.shared.intro = .whatsNew(WhatsNewFeature.all)
+    }
     let persistence = StudioPersistence.openWorkspace(for: session)
     let container = persistence.container
     let providers = ProviderStore()
@@ -91,10 +95,13 @@ import SwiftUI
   var body: some Scene {
     Window("FineText", id: AppNavigation.workspaceID) {
       StudioMainWindowView()
-        .sheet(isPresented: $showWelcome, onDismiss: {
+        .sheet(item: $navigation.intro, onDismiss: {
           DefaultsKey.store.set(true, forKey: DefaultsKey.hasSeenWelcome)
-        }) {
-          WelcomeSheet()
+        }) { intro in
+          switch intro {
+          case .welcome: WelcomeSheet()
+          case .whatsNew(let features): WhatsNewSheet(features: features)
+          }
         }
         .environment(studio)
         .environment(workspace)
@@ -110,7 +117,7 @@ import SwiftUI
     .windowResizability(.contentMinSize)
     .defaultLaunchBehavior(.presented)
     .commands {
-      FineTextWindowCommands(showWelcome: $showWelcome)
+      FineTextWindowCommands()
     }
 
     Window("FineText Agent", id: AppNavigation.agentWindowID) {
@@ -127,7 +134,7 @@ import SwiftUI
     .defaultSize(width: 560, height: 760)
     .windowResizability(.contentMinSize)
 
-    WindowGroup("Refine Video", id: AppNavigation.videoAgentWindowID, for: VideoRefinementTarget.self) { $target in
+    WindowGroup("Video", id: AppNavigation.videoAgentWindowID, for: VideoRefinementTarget.self) { $target in
       VideoAgentWindowView(chats: videoChats, target: target)
         .environment(studio)
         .environment(workspace)
@@ -138,7 +145,7 @@ import SwiftUI
         .modelContainer(container)
         .preferredColorScheme(forcedColorScheme)
     }
-    .defaultSize(width: 1120, height: 760)
+    .defaultSize(width: 1240, height: 800)
     .windowResizability(.contentMinSize)
     .restorationBehavior(.disabled)
     .commandsRemoved()
@@ -175,15 +182,10 @@ import SwiftUI
 
 @MainActor struct FineTextWindowCommands: Commands {
   @Environment(\.openWindow) private var openWindow
-  @Binding var showWelcome: Bool
 
   var body: some Commands {
     CommandGroup(before: .help) {
-      Button(LocalizableKey.welcomeReplay.string) {
-        openWindow(id: AppNavigation.workspaceID)
-        showWelcome = true
-      }
-      .disabled(showWelcome)
+      IntroMenuItems()
     }
     CommandGroup(after: .windowList) {
       Button("FineText Agent") {

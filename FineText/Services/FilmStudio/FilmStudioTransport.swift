@@ -145,8 +145,10 @@ private final class FilmRPC {
       let fields = try record(item)["fields"] as? Fields
       let frames = ((fields?["durationSeconds"] as? NSNumber)?.doubleValue ?? 1) * (fields?["compositionFps"] as? Double ?? 30)
       let count = max(1, args["count"] as? Int ?? 1)
-      let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-      defer { try? FileManager.default.removeItem(at: folder) }
+      // The caller keeps frames it asked for. Otherwise this only checks that they render.
+      let kept = args["output_dir"] as? String
+      let folder = kept.map { URL(filePath: $0) } ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+      defer { if kept == nil { try? FileManager.default.removeItem(at: folder) } }
       for index in 0..<count {
         let frame = Int(max(0, frames - 1) * Double(index) / Double(max(1, count - 1)))
         try call("remotion.screenshot", ["footageID": item, "frame": frame, "outputDir": folder.path])

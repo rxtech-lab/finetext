@@ -581,11 +581,11 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       parent.controller.isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
       if parent.draft.originalText != serialized {
         isApplyingInternalUpdate = true
+        parent.draft.originalText = serialized
         if imageIDs != Set(document.images.keys) {
-          parent.draft.inlineImages = document.images
+          parent.draft.replaceInlineImages(document.images)
           imageIDs = Set(document.images.keys)
         }
-        parent.draft.originalText = serialized
         isApplyingInternalUpdate = false
         parent.onEditingChanged?()
       }
@@ -687,18 +687,40 @@ struct DraftEditorDocument: Codable {
           let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 720,
+            kCGImageSourceThumbnailMaxPixelSize: 1536,
           ] as CFDictionary) else { return nil }
     let size = NSSize(width: preview.width, height: preview.height)
-    let scale = min(1, 360 / size.width, 260 / size.height)
-    let image = NSImage(cgImage: preview, size: NSSize(width: size.width * scale, height: size.height * scale))
+    let image = NSImage(cgImage: preview, size: size)
     let wrapper = FileWrapper(regularFileWithContents: data)
     wrapper.preferredFilename = id + "." + (format.preferredFilenameExtension ?? "img")
     let attachment = NSTextAttachment(fileWrapper: wrapper)
-    attachment.attachmentCell = NSTextAttachmentCell(imageCell: image)
+    attachment.attachmentCell = DraftImageCell(imageCell: image)
     let result = NSMutableAttributedString(attachment: attachment)
     result.addAttributes(DraftMarkdown.attributes(for: block), range: NSRange(location: 0, length: 1))
     return result
+  }
+}
+
+private final class DraftImageCell: NSTextAttachmentCell {
+  nonisolated override func cellFrame(
+    for textContainer: NSTextContainer, proposedLineFragment lineFrag: NSRect,
+    glyphPosition position: NSPoint, characterIndex charIndex: Int
+  ) -> NSRect {
+    let size = (self as NSTextAttachmentCellProtocol).cellSize()
+    let style = textContainer.layoutManager?.textStorage?
+      .attribute(.paragraphStyle, at: charIndex, effectiveRange: nil) as? NSParagraphStyle
+    let indents = (style?.headIndent ?? 0) - min(0, style?.tailIndent ?? 0)
+    let width = max(0, lineFrag.width - 2 * textContainer.lineFragmentPadding - indents)
+    let height = min(440, width * size.height / size.width)
+    return NSRect(x: 0, y: 0, width: width, height: height)
+  }
+
+  override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+    guard let image else { return }
+    // Keep the whole image visible when the height limit leaves space on either side.
+    let width = min(cellFrame.width, cellFrame.height * image.size.width / image.size.height)
+    let rect = cellFrame.insetBy(dx: (cellFrame.width - width) / 2, dy: 0)
+    image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
   }
 }
 

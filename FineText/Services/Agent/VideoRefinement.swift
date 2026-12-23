@@ -7,6 +7,9 @@ import RxAgentSDK
 struct VideoRefinementTarget: Codable, Hashable, Sendable {
   let runID: UUID
   let stepID: UUID
+
+  /// The step's Create chat, which this window continues.
+  var activityKey: AgentActivity.Key { .init(runID: runID, stepID: stepID) }
 }
 
 /// Tools and context for refining one finished Film Studio composition by chat.
@@ -18,6 +21,9 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
   private var stagedAudio: [FilmStudioClip]?
   private var stagedPayloads: [MediaAssetKind: FilmStudioMediaResponse] = [:]
   private(set) var rendering = false
+  /// The saved composition with the audio chosen here, including changes that aren't rendered yet.
+  private(set) var preview: FilmPreview?
+  private(set) var hasUnrenderedChanges = false
 
   init(studio: StudioController, target: VideoRefinementTarget) {
     self.studio = studio
@@ -45,6 +51,25 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
       clips.last { $0.kind == kind && $0.filmID == video.filmID }
     }
     return (video, stagedAudio ?? saved, clips.filter { $0.isCutaway && $0.filmID == video.filmID })
+  }
+
+  /// Load the saved composition for the live preview. Without one the window plays the rendered video.
+  func loadPreview() async {
+    do {
+      let current = try clips()
+      let film = try await studio.filmStudio.composition(current.video)
+      try show(film.source, seconds: film.seconds, film: film, clips: current)
+    } catch {
+      preview = nil
+    }
+  }
+
+  private func show(_ source: String, seconds: Int, film: FilmStudioClient.EditableComposition,
+                    clips: (video: FilmStudioClip, audio: [FilmStudioClip], visuals: [FilmStudioClip])) throws {
+    let cuts = try MotionCut.read(source: film.source, visuals: clips.visuals, seconds: Double(seconds))
+    let animation = try MotionSource.assemble(source, width: film.width, height: film.height, fps: film.fps, seconds: seconds, cuts: [])
+    preview = FilmPreview(width: film.width, height: film.height, fps: film.fps, seconds: seconds, animation: animation,
+                          cuts: cuts, audio: clips.audio, visuals: clips.visuals)
   }
 
   private struct ToolError: LocalizedError {
@@ -94,30 +119,14 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     generator.appliesPreferredTrackTransform = true
     generator.maximumSize = CGSize(width: 480, height: 480)
     generator.requestedTimeToleranceBefore = .zero
-    var images = [(time: Double, image: CGImage)]()
+    var frames = [FilmFrame]()
     for index in 0..<count {
       let time = duration * (Double(index) + 0.5) / Double(count)
-      if let frame = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image {
-        images.append((time, frame))
+      if let image = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image {
+        frames.append(FilmFrame(time: time, image: image))
       }
     }
-    guard let first = images.first?.image else { return nil }
-    let columns = 3, rows = (images.count + 2) / 3, label = 22
-    let width = first.width, height = first.height + label
-    guard let context = CGContext(data: nil, width: width * columns, height: height * rows, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-    let previous = NSGraphicsContext.current
-    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-    defer { NSGraphicsContext.current = previous }
-    for (index, frame) in images.enumerated() {
-      let x = index % columns * width, y = (rows - 1 - index / columns) * height
-      context.draw(frame.image, in: CGRect(x: x, y: y, width: width, height: first.height))
-      NSAttributedString(string: String(format: "%.1fs", frame.time), attributes: [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.white,
-      ]).draw(at: CGPoint(x: x + 6, y: y + first.height + 2))
-    }
-    guard let sheet = context.makeImage() else { return nil }
-    return NSBitmapImageRep(cgImage: sheet).representation(using: .jpeg, properties: [.compressionFactor: 0.75])
+    return FilmContactSheet.jpeg(frames)
   }
 
   // MARK: - Tools
@@ -209,6 +218,8 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     } ?? film.seconds
     let source = MotionSource.body(try change(MotionSource.body(film.source)))
     try await studio.filmStudio.save(source, seconds: length, allows3D: allows3D(film.source), in: film, visuals: current.visuals)
+    hasUnrenderedChanges = true
+    try show(source, seconds: length, film: film, clips: current)
     return ["compiled": true, "duration_seconds": length, "next": "Call render_video when all edits are done."]
   }
 
@@ -221,6 +232,8 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     if remove == true {
       stagedPayloads[kind] = nil
       stagedAudio = audio
+      hasUnrenderedChanges = true
+      await loadPreview()
       return ["removed": kind.rawValue]
     }
     guard let prompt = prompt?.trimmed, !prompt.isEmpty else { throw ToolError("Describe the new \(kind.rawValue).") }
@@ -235,9 +248,11 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     }
     audio.append(FilmStudioClip(kind: kind, filmID: take.filmID, sourceID: source, duration: take.durationSeconds,
                                 script: kind == .narration ? prompt : nil, brief: kind == .narration ? direction : prompt,
-                                loops: kind == .music))
+                                loops: kind == .music, fileURL: take.localFileURL))
     stagedPayloads[kind] = take
     stagedAudio = audio.sorted { $0.kind == .narration && $1.kind != .narration }
+    hasUnrenderedChanges = true
+    await loadPreview()
     return ["duration_seconds": take.durationSeconds ?? 0, "film_duration_seconds": film.seconds,
             "next": "Adjust the film length if the narration is longer, then call render_video."]
   }
@@ -276,6 +291,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
       try studio.workflowEngine.applyRevision(output, to: step.id, in: run)
       stagedAudio = nil
       stagedPayloads = [:]
+      hasUnrenderedChanges = false
       studio.reloadAll()
       studio.showOverlay("Updated \(step.title)", symbol: "checkmark.circle")
       let outdated = run.stepResults.filter { $0.state == .outdated }.map(\.stepKind.title)

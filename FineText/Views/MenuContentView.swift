@@ -39,6 +39,27 @@ struct MenuContentView: View {
   }
 }
 
+/// Reopens the welcome tour or every feature card over the workspace window.
+/// Shared by the Help menu and the menu bar popover.
+struct IntroMenuItems: View {
+  @Environment(\.openWindow) private var openWindow
+  private let navigation = AppNavigation.shared
+
+  var body: some View {
+    Group {
+      Button(LocalizableKey.welcomeReplay.string) { show(.welcome) }
+      Button(LocalizableKey.whatsNew.string) { show(.whatsNew(WhatsNewFeature.all)) }
+    }
+    .disabled(navigation.intro != nil)
+  }
+
+  private func show(_ intro: IntroSheet) {
+    openWindow(id: AppNavigation.workspaceID)
+    NSApp.activate()
+    navigation.intro = intro
+  }
+}
+
 /// Bring the desktop workspace forward without changing either editor's selection.
 struct OpenFineTextButton: View {
   @Environment(\.openWindow) private var openWindow
@@ -86,6 +107,8 @@ struct HomeView: View {
           openSettings()
         }
         Menu {
+          IntroMenuItems()
+          Divider()
           Button(LocalizableKey.checkForUpdates.string) { updater.checkForUpdates() }
             .disabled(!updater.isConfigured)
           Divider()

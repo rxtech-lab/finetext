@@ -151,6 +151,14 @@ enum Keychain {
     return AgentTextSession.claude(claudeCode)
   }
 
+  /// The same agent, set up to call FineText's own tools.
+  func toolClient(for ref: ModelRef) throws -> (any AgentClient)? {
+    let id = managedAgents.first { $0.provider.id == ref.providerID }?.client
+      ?? (isCodex(ref) ? .codex : isClaudeCode(ref) ? .claudeCode : nil)
+    guard let id else { return nil }
+    return try FineTextAgents.toolClient(id, executable: id == .codex ? codex?.executable : id == .claudeCode ? claudeCode?.executable : nil)
+  }
+
   private(set) var cliModelNames: [UUID: [String: String]] = [:]
 
   func refreshCLIModels(_ id: UUID) async {

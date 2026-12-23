@@ -131,7 +131,10 @@ extension Workspace {
 
     let liveExecutor = LiveWorkflowStepExecutor(
       filmStudio: filmStudio,
-      evidence: .live { Keychain.get(account: EvidenceClient.keyAccount) },
+      evidence: .flowcy(
+        isSignedIn: { workspace.providers.flowcy.isSignedIn },
+        postSearch: { body in try await workspace.providers.flowcy.webSearch(body: body) }
+      ),
       rewritePresets: { step in
         workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
       },
@@ -150,6 +153,10 @@ extension Workspace {
       textGenerator: { [weak workspace] prompt, modelRef in
         guard let workspace else { return ("", nil, nil) }
         return try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: modelRef)
+      },
+      motionDesigner: { [weak workspace] session, turn, modelRef in
+        guard let workspace else { return nil }
+        return try await MotionDesignAgent.run(turn, session: session, workspace: workspace, modelRef: modelRef)
       },
       imageGenerator: { [weak workspace] prompt, aspectRatio, modelRef in
         guard let workspace else { return nil }
@@ -326,8 +333,15 @@ extension Workspace {
   }
 
   func deleteDraft(_ draft: ContentDraft) {
+    let imageDirectory = draft.imageDirectory
     context.delete(draft)
-    try? context.save()
+    do {
+      try context.save()
+    } catch {
+      showOverlay("Couldn’t delete draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return
+    }
+    try? FileManager.default.removeItem(at: imageDirectory)
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
   }
@@ -400,17 +414,20 @@ extension Workspace {
     return version
   }
 
-  @discardableResult
-  func duplicateWorkflow(_ source: Workflow) -> Workflow {
-    let copy = Workflow(name: "\(source.name) Copy", summary: source.summary)
-    let steps = source.currentVersion?.steps ?? []
-    let version = WorkflowVersion(workflowID: copy.id, versionNumber: 1, changeNote: "Duplicated from \(source.name) v\(source.currentVersionNumber)", steps: steps)
-    copy.versions.append(version)
-    context.insert(copy)
-    try? context.save()
+  func duplicateWorkflow(_ source: Workflow, named name: String, steps: [WorkflowStepDefinition]) -> Bool {
+    let copy: Workflow
+    do {
+      copy = try source.duplicate(named: name, steps: steps)
+      try context.save()
+      try context.transaction { context.insert(copy) }
+    } catch {
+      showOverlay("Couldn’t duplicate flow: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return false
+    }
     reloadAll()
-    showOverlay("Duplicated “\(source.name)”", symbol: "plus.square.on.square")
-    return copy
+    selectedWorkflowID = copy.id
+    showOverlay("Created “\(copy.name)”", symbol: "plus.square.on.square")
+    return true
   }
 
   func restoreVersion(_ version: WorkflowVersion, in workflow: Workflow) {
@@ -883,7 +900,7 @@ extension Workspace {
         text = try await AgentTextSession.chat(
           client: providers.agentClient(for: resolved), messages: messages,
           model: CLIModels.explicitModel(resolved.modelID), status: "Generating…",
-          onStatus: { _ in }, onDelta: onDelta
+          onStatus: { _ in }, onThinking: { activity.think($0, into: reply) }, onDelta: onDelta
         )
       } else if resolved.isLocal {
         text = try await LocalLLM.shared.streamChat(model: resolved.modelID, messages: messages, onLoading: {}, onDelta: onDelta)

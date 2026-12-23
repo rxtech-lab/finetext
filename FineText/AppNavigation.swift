@@ -13,6 +13,8 @@ import SwiftUI
   }
   var request: Request?
   var browseHuggingFace = false
+  /// The welcome tour or feature cards, opened at launch or from either menu.
+  var intro: IntroSheet?
 }
 
 /// Receives URLs even on cold launch, before a Settings or menu view exists.

@@ -11,16 +11,22 @@ FineText is a native Mac menu bar app for polishing your words and creating visu
 
 **[Visit finetext.app for downloads and more information →](https://finetext.app)**
 
+## Tour and new features
+
+Choose **Help → Replay FineText Tour** or **Help → What’s New in FineText** to reopen either sheet. Both are also in the **…** menu of the menu bar popover. After an update, FineText shows each new feature card once.
+
+To announce a feature, append a card with a unique `slug` to `WhatsNewFeature.all` and add its text to every `Localizable.strings` file. Preview the sheets with `-FineTextDemo -FineTextWhatsNew` or `-FineTextDemo -FineTextWelcome`.
+
 ## Writing checks
 
 Choose **Drafts → Check Writing** for one draft or **Flows → Add Step → Text** to reuse a check. Choose a text model in the sheet or step inspector. The model receives the draft and any retrieved excerpts.
 
 - **Grammar Fix** suggests changes to spelling, grammar and punctuation.
-- **Web Check** compares claims with search excerpts. **News Check** uses coverage from the past month.
+- **Web Check** compares claims with search excerpts. **News Check** asks for recent reporting and checks event dates. Flowcy does not enforce a date filter.
 - **Source Page Check** reads up to five public HTTPS pages linked in the draft, added in the sheet or step instructions, or found by an earlier step. It uses the first 8,000 characters of extracted text per page. Use direct links because redirects, sign-ins and JavaScript rendering are unavailable.
-- **Reference Check** compares citations and quotations with linked pages and searches for named references when configured.
+- **Reference Check** compares citations and quotations with linked pages and searches for named references when signed in to Flowcy.
 
-Use **Set Up Brave Search** in a search step or check sheet to store a Brave Search API key in Keychain. Web and news searches send up to three model-generated queries to Brave per check. Grammar and direct page checks work without a search key. **Find References** uses web search, and **Fact Check** evaluates evidence from earlier steps.
+Sign in to **Flowcy** from the check sheet, step inspector or **Settings → Flowcy**. Web Check, News Check, Reference Check and Find References send up to three short model-generated queries per check to `POST /api/v1/search`, even when you use a local text model. Each accepted query uses one unit of your Flowcy Web Search allowance and requests up to five results. Grammar Fix, Source Page Check and Fact Check use no searches. Fact Check evaluates evidence from earlier steps.
 
 Select a highlighted correction to inspect the explanation, choose an alternative or keep the original. Orange marks flag claims for manual review. Check the quoted passages and links before accepting factual changes. **Apply to Draft** updates the original text. In a flow, **Approve & Continue** passes plain text to later steps and leaves the original draft intact.
 
@@ -36,11 +42,15 @@ To remove the standalone CLI, finish any active sessions and choose **Manage Fil
 
 Flows and video refinement use the CLI over standard input and output. The editor can stay closed. FineText finds existing `.rxfilmstudio` projects by ID in the top level of **Movies**. Keep the original package there to edit a composition or recover a job. Use **Show Project in Finder** to locate it.
 
+Open **Agent Chat** on a video step to watch the video take shape. The window plays the current draft over its sound, with a timeline below and the agent beside it. When the video is ready, ask for changes in the same chat. The timeline and viewer come from [RxVideoEditor](https://github.com/rxtech-lab/RxVideoEditor), which Film Studio also uses.
+
 Right-click an editable **Generate Video** step and choose **Translate Video Project**. Select the target language and a text model in the inspector. Choose any combination of **Remotion text**, **Captions (SRT)** and **Narration and script**. All three start selected. FineText creates a separate composition in the same project and keeps the original music and cutaways. Captions keep their cue times. Selecting narration translates the script for subsequent steps and re-records any existing voice using Film Studio credits.
 
 In a Flow, select **Generate Video** and choose **Video model** for cloud footage or **Remotion video** for an editable template or agent design. The video and music pickers list Film Studio models. **Generate Narrative** chooses a script writer from your text models and agents. **Generate Narration** chooses a speech provider. For an agent-designed Remotion video, enable Music or Narration to configure that track.
 
-For **Remotion video**, choose **Length → Custom length** and enter seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Agent designs can grow to fit narration. Cloud clips use the durations supported by the selected video model.
+For **Remotion video**, the **Length** menu offers **Short** (30 seconds, the default), **Medium** (1:30), **Long** (5 minutes), **Auto** and **Custom**. Auto lets the agent choose a duration from the draft and directions on each run. Custom accepts any positive whole-second length as seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Agent designs can grow to fit narration. Cloud clips use the durations supported by the selected video model.
+
+For agent designs, the agent builds the animation in steps. It saves a skeleton with every scene timed, then draws one scene per edit. FineText checks each step in Film Studio and keeps the last working version if an edit fails, and the preview updates as scenes arrive. Models and agents that accept images then get one look at the rendered frames to fix layout problems. Local models, and models that can’t call tools, write the complete file in one reply instead.
 
 **Auto · Agent decides** selects a compatible option at run time. The choosing agent defaults to your last rewrite model. For audio, the directing agent makes the choice when enabled. **Film Studio default** leaves the choice to Film Studio without asking an agent.
 
@@ -70,7 +80,7 @@ This repository contains the SwiftUI macOS app in [`FineText/`](FineText/) and t
 
 For Claude Code, install with `brew install --cask claude-code`, run `claude auth login` in Terminal, then open **Settings → Coding Agents** to detect the CLI. Claude Code uses your existing credentials and choice of model for rewriting and translation. The Codex and Claude Code submenus list models through [RxAgentSDK](https://github.com/rxtech-lab/RxAgentSDK); choose **CLI Default** to keep your CLI configuration.
 
-For Flowcy, open **Settings → Flowcy → Sign In…** and sign in with your rxlab account using the native form from [RxAuthSwift](https://github.com/rxtech-lab/RxAuthSwift). Debug builds also offer passkeys (relying party `rxlab.app`, App ID `T7GYB573Y6.app.rxlab.finetext`); Release builds are signed without a provisioning profile, so they offer password sign-in only. FineText then lists the models enabled for your account (`GET /api/v1/agent/models`) in a **Flowcy** submenu of every text model menu, and through the MCP `list_models` tool. Rewriting, translation and humanization stream from `POST /api/v1/agent/chat` and are billed to your Flowcy plan, so FineText does not record a per-request cost. The rxlab-auth OAuth client is set by `FLOWCY_OAUTH_CLIENT_ID` in the repository root `.env` (copy `.env.example` if missing, then run `xcodegen generate` and rebuild) (redirect `finetext://oauth-callback`, scopes `openid read:profile read:email`). Debug and Release builds both call `https://flowcy.dev`.
+For Flowcy, open **Settings → Flowcy → Sign In…** and sign in with your rxlab account using the native form from [RxAuthSwift](https://github.com/rxtech-lab/RxAuthSwift). Debug builds also offer passkeys (relying party `rxlab.app`, App ID `T7GYB573Y6.app.rxlab.finetext`); Release builds are signed without a provisioning profile, so they offer password sign-in only. FineText then lists the models enabled for your account (`GET /api/v1/agent/models`) in a **Flowcy** submenu of every text model menu, and through the MCP `list_models` tool. Rewriting, translation and humanization stream from `POST /api/v1/agent/chat` and are billed to your Flowcy plan, so FineText does not record a per-request cost. The rxlab-auth OAuth client is set by `FLOWCY_OAUTH_CLIENT_ID` in the repository root `.env` (copy `.env.example` if missing, then run `xcodegen generate` and rebuild) (redirect `finetext://oauth-callback`, scopes `openid read:profile read:email`). Model requests use `https://flowcy.dev` in both builds. Web Search uses `http://localhost:3000` in Debug and `https://flowcy.dev` in Release.
 
 For humanization, open **Settings → Humanizer → Translation model** and choose TranslateGemma or **Meta NLLB-200 600M**, then download the selected model in its sheet. NLLB runs entirely on this Mac through native ONNX Runtime Swift bindings with Swift tokenization; it needs no Python installation or API key. Its quantized ONNX weights download from [Xenova on Hugging Face](https://huggingface.co/Xenova/nllb-200-distilled-600M) (about 1.34 GB). Meta licenses [NLLB-200](https://huggingface.co/facebook/nllb-200-distilled-600M) under CC-BY-NC 4.0 for noncommercial use. The selected model is saved and used for humanizer round trips.
 

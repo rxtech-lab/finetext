@@ -34,6 +34,7 @@ enum AgentTextSession {
     client: any AgentClient, messages: [ChatMessage], model: String?, status: String,
     onStatus: @MainActor @Sendable @escaping (String) -> Void,
     onUsage: @MainActor @Sendable @escaping (GenerationUsage) -> Void = { _ in },
+    onThinking: @MainActor @Sendable @escaping (String) -> Void = { _ in },
     onDelta: @MainActor @Sendable @escaping (String) -> Void
   ) async throws -> String {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FineText-Agent-\(UUID())")
@@ -59,6 +60,8 @@ enum AgentTextSession {
         case .textDelta(let delta):
           reply += delta
           await onDelta(delta)
+        case .thinkingDelta(let delta):
+          await onThinking(delta)
         case .permissionRequested:
           throw APIError.http(0, "This analysis cannot grant tool permissions.")
         case .failed(let error):
@@ -86,6 +89,23 @@ enum AgentTextSession {
 
 @MainActor enum FineTextAgents {
   static let manager = AgentClientManager()
+
+  /// A client that can reach FineText's tool server, without file or shell access.
+  static func toolClient(_ id: AgentClientID, executable: URL? = nil) throws -> (any AgentClient)? {
+    let path = manager.readiness(for: id).executablePath ?? executable?.path
+    switch id {
+    case .codex:
+      return CodexClient(binaryPath: path, accountDirectory: manager.activeAccountDirectory(for: .codex), sandbox: .readOnly,
+                         environment: path.map { CodexLocator.environment(for: URL(fileURLWithPath: $0)) } ?? [:],
+                         mcpVerification: .init(requiredBridgeName: LocalToolServer.serverName))
+    case .claudeCode:
+      return ClaudeCodeClient(binaryPath: path, accountDirectory: manager.activeAccountDirectory(for: .claude),
+                              environment: path.map { ClaudeCodeLocator.environment(for: URL(fileURLWithPath: $0)) } ?? [:],
+                              preapprovedTools: [])
+    default:
+      return try manager.client(for: id)
+    }
+  }
 
   static func client(_ id: AgentClientID) throws -> any AgentClient {
     let path = manager.readiness(for: id).executablePath

@@ -1033,7 +1033,9 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "fps": .object(["type": .string("integer"), "description": .string("24, 25, 30, 50 or 60 for compose or editable video.")]),
         "export_captions": .object(["type": .string("boolean"), "description": .string("Write a separate SRT from the script with estimated timings.")]),
         "video_model_id": .object(["type": .string("string"), "description": .string("generateVideo only. Use an id from list_video_models or auto for agent selection. Omit for a local composition. Mutually exclusive with film_studio_mode.")]),
-        "duration_seconds": .object(["type": .string("integer"), "description": .string("Model clips default to 8s. Editable compositions accept any positive whole number of seconds.")]),
+        "video_length": .object(["type": .string("string"), "enum": .array(VideoLength.allCases.map { .string($0.rawValue) }),
+          "description": .string("Editable video only. Short (default) is 30s, medium 90s, long 300s. Auto lets the agent choose at run time. Custom requires duration_seconds.")]),
+        "duration_seconds": .object(["type": .string("integer"), "description": .string("Model clips default to 8s. Custom videos accept any positive whole number of seconds. Omit for auto.")]),
         "aspect_ratio": .object(["type": .string("string"), "enum": .array(["16:9", "9:16", "1:1", "4:5"].map { .string($0) })]),
         "depends_on_previous": .object(["type": .string("boolean"), "description": .string("Use the previous output (default true). False uses the job input and keeps step order.")]),
         "requires_review": .object(["type": .string("boolean")]),
@@ -1089,7 +1091,16 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
       if motion && (kind != .generateVideo || videoModel != nil || item["film_studio_mode"] != nil) {
         throw ToolMessageError("Use agent_motion only for a video without a template or video model.")
       }
-      let preserveModel = kind != .generateVideo || (motion && existing?.usesMotionAgent == true)
+      let length = item["video_length"]?.stringValue.flatMap(VideoLength.init(rawValue:))
+      if item["video_length"] != nil {
+        guard kind == .generateVideo, videoModel == nil, let length else {
+          throw ToolMessageError("Choose short, medium, long, auto or custom for an editable video.")
+        }
+        guard length == .custom ? duration != nil : (duration == nil || duration == length.seconds) else {
+          throw ToolMessageError("Specify duration_seconds for custom length and omit it for presets and auto.")
+        }
+      }
+      let preserveModel = kind != .generateVideo || (length == .auto && existing?.videoLength == .auto) || (motion && existing?.usesMotionAgent == true)
         || (videoModel == WorkflowStepDefinition.agentVideoModel && existing?.videoModelID == videoModel)
       var step = WorkflowStepDefinition(
         kind: kind,
@@ -1109,6 +1120,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         dependsOnPrevious: item["depends_on_previous"]?.boolValue ?? existing?.dependsOnPrevious,
         splitPlatforms: splitPlatforms
       )
+      if let length { step.videoLength = length }
       if let parts = item["translation_parts"] {
         guard kind == .translateVideo, let list = parts.arrayValue, !list.isEmpty else {
           throw ToolMessageError("Select at least one translation_parts value for translateVideo.")
@@ -1251,6 +1263,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
           "order_index": step.orderIndex,
         ]
         if step.kind == .generateVideo {
+          if !step.usesVideoModel { s["video_length"] = step.videoLength.rawValue }
           if let id = step.videoModelID { s["video_model_id"] = id }
           else if step.usesMotionAgent {
             s["agent_motion"] = true
@@ -1267,7 +1280,9 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         s["agent_direction"] = step.directAudioWithAgent
         s["audio_is_music"] = step.audioIsMusic
         s["film_studio_image"] = step.filmStudioImage
-        s["duration_seconds"] = step.durationSeconds
+        if step.kind != .generateVideo || step.usesVideoModel || step.videoLength == .custom {
+          s["duration_seconds"] = step.kind == .generateVideo ? step.videoSeconds : step.durationSeconds
+        }
         s["aspect_ratio"] = step.aspectRatio
         s["requires_review"] = step.requiresReview
         s["depends_on_previous"] = step.usesPreviousOutput

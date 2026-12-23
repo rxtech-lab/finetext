@@ -288,6 +288,7 @@ enum DefaultsKey {
   static let settingsTab = "settingsTab"
   static let analyticsEnabled = "analyticsEnabled"
   static let hasSeenWelcome = "hasSeenWelcome"
+  static let seenWhatsNew = "seenWhatsNewSlugs"
 
   static func register() {
     DefaultsKey.store.register(defaults: [

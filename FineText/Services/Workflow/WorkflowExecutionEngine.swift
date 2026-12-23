@@ -936,6 +936,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                                 width: asset.width, height: asset.height, script: origin?.outputText,
                                 settings: definition?.renderSettings, brief: definition?.instructions)
       clip.assetID = id
+      clip.fileURL = asset.localURL(in: mediaDirectory)
       if asset.kind == .video && (includeSourceCaptions || origin?.stepKind == .translateVideo) {
         clip.captions = try? String(contentsOf: asset.captionURL(in: mediaDirectory), encoding: .utf8)
         if origin?.stepKind == .translateVideo, clip.captions != nil {
@@ -1011,18 +1012,21 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
   let rewritePresets: @MainActor @Sendable (WorkflowStepDefinition) -> RewritePresets
   let narrativeModels: @MainActor @Sendable () -> [NarrativeModel]
   let textGenerator: @Sendable (_ prompt: String, _ modelRef: ModelRef?) async throws -> (text: String, modelID: String?, costUSD: Double?)
+  /// Builds an animation in steps. Without it, or when a model can't use tools, the agent replies with complete files.
+  let motionDesigner: MotionDesigner?
   let imageGenerator: @Sendable (_ prompt: String, _ aspectRatio: String, _ modelRef: ModelRef?) async throws -> Data?
   let emailSender: (@Sendable (_ input: StepExecutionInput) async throws -> StepExecutionOutput)?
   private let soundtracks = SoundtrackCache()
 
   init(
     filmStudio: FilmStudioClient = FilmStudioClient(),
-    evidence: EvidenceClient = .live(key: { "" }),
+    evidence: EvidenceClient = .signedOut,
     rewritePresets: @escaping @MainActor @Sendable (WorkflowStepDefinition) -> RewritePresets = {
       RewritePresets(platform: $0.branchPlatform, presetID: $0.presetID, catalog: .bundled)
     },
     narrativeModels: @escaping @MainActor @Sendable () -> [NarrativeModel] = { [] },
     textGenerator: @escaping @Sendable (_ prompt: String, _ modelRef: ModelRef?) async throws -> (text: String, modelID: String?, costUSD: Double?),
+    motionDesigner: MotionDesigner? = nil,
     imageGenerator: @escaping @Sendable (_ prompt: String, _ aspectRatio: String, _ modelRef: ModelRef?) async throws -> Data?,
     emailSender: (@Sendable (_ input: StepExecutionInput) async throws -> StepExecutionOutput)? = nil
   ) {
@@ -1031,6 +1035,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     self.rewritePresets = rewritePresets
     self.narrativeModels = narrativeModels
     self.textGenerator = textGenerator
+    self.motionDesigner = motionDesigner
     self.imageGenerator = imageGenerator
     self.emailSender = emailSender
   }
@@ -1202,14 +1207,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       if let modelID = step.videoModelID {
         return try await generateModelVideo(input, modelID: modelID)
       }
-      if step.usesMotionAgent { return try await generateAgentFilm(input) }
-      let composition = try FilmStudioComposition(step: step, text: input.upstreamText)
-      let resp = try await filmStudio.generateVideo(filmID: input.existingFilmID, composition: composition)
-      var output = Self.mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
-      if step.renderSettings?.exportCaptions == true {
-        try addCaptions(to: &output, input: input, script: composition.script, duration: Double(composition.seconds))
-      }
-      return output
+      return try await generateComposition(input)
 
     case .generateNarration, .generateMusic, .generateAudio:
       guard filmStudio.isInstalled else { throw FilmStudioError.notInstalled }
@@ -1291,6 +1289,11 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     private var entries: [String: Entry] = [:]
     func entry(_ key: String) -> Entry? { entries[key] }
     func set(_ entry: Entry?, for key: String) { entries[key] = entry }
+
+    /// The latest animation from a step that failed, so a retry continues from it.
+    private var animations: [String: String] = [:]
+    func takeAnimation(_ key: String) -> String? { animations.removeValue(forKey: key) }
+    func keepAnimation(_ reply: String, for key: String) { animations[key] = reply }
   }
 
   private struct VideoTranslation: Decodable {
@@ -1396,12 +1399,13 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       tracks = Self.mapFilmResponse(take, kind: .narration, title: step.displayLabel + " narration", text: script).mediaAssets
       if !tracks.isEmpty { tracks[0].captions = captions }
       audio.append(FilmStudioClip(kind: .narration, filmID: video.filmID, sourceID: take.sourceID ?? "",
-                                  duration: duration, script: script, captions: captions))
+                                  duration: duration, script: script, captions: captions, fileURL: take.localFileURL))
     } else if let speech {
       audio.append(speech)
     }
     if let score = clips.last(where: { $0.kind == .music }) { audio.append(score) }
     try Task.checkCancellation()
+    await AgentActivity.show(FilmPreview(translated, animation: try translated.source(), audio: audio, visuals: visuals))
     await AgentActivity.note("Checking the translated composition…")
     let staged = try await filmStudio.stage(translated, filmID: video.filmID, audio: audio, translationTitle: step.displayLabel)
     try await filmStudio.checkComposition(staged)
@@ -1416,8 +1420,104 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     return output
   }
 
-  /// Script and score first, then motion design timed to them, then the mix.
-  private func generateAgentFilm(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
+  /// Let the agent build the animation with tools: a skeleton, one scene at a time, a look at the frames, then the render.
+  /// Nil means the model can't work this way and should reply with the complete file instead.
+  private func designInSteps(_ composition: FilmStudioComposition, step: WorkflowStepDefinition, filmID: String?,
+                             audio: [FilmStudioClip], visuals: [FilmStudioClip], concept: String?, draftKey: String,
+                             onReply: (MotionDesignSession.Reply) -> Void) async throws -> FilmStudioMediaResponse? {
+    guard let motionDesigner else { return nil }
+    let session = MotionDesignSession(composition, filmStudio: filmStudio, filmID: filmID, audio: audio, visuals: visuals,
+                                      concept: concept, model: step.modelRef?.modelID ?? "",
+                                      activity: await MainActor.run { AgentActivity.current })
+    func run(_ turn: MotionDesignSession.Turn) async throws -> MotionDesignSession.Reply? {
+      await session.begin()
+      do {
+        let reply = try await motionDesigner(session, turn, step.modelRef)
+        await session.end()
+        try Task.checkCancellation()
+        if let failure = await session.failure { throw failure }
+        if let reply { onReply(reply) }
+        return reply
+      } catch {
+        await session.end()
+        try Task.checkCancellation()
+        throw await session.failure ?? error
+      }
+    }
+
+    let saved = await soundtracks.takeAnimation(draftKey)
+    var turns = 0, toolSteps = 0
+    var reviewed = false
+    var problem: String?
+    do {
+      if let saved {
+        await AgentActivity.note("Continuing from the saved animation…")
+        try await session.restore(saved)
+        problem = await session.unfinished
+        // Trying a finished file again is free. Don't ask for a new opinion on it.
+        reviewed = problem == nil
+      }
+      while true {
+        if await session.code == nil || problem != nil {
+          guard turns < 5 else { throw FilmStudioError.invalidComposition(problem ?? "") }
+          turns += 1
+          var answer: String?
+          do {
+            answer = try await run(session.turn(fixing: problem))?.text
+          } catch {
+            let failed = await session.failure != nil, outOfSteps = await session.ranOutOfSteps
+            // An endpoint may reject tools altogether. If something else is wrong, the plain request below reports it.
+            let rejected = await session.steps == 0 && toolSteps == 0
+            if error is CancellationError || failed || !outOfSteps && !rejected { throw error }
+          }
+          toolSteps += await session.steps
+          guard toolSteps > 0 else {
+            // Some models answer with the file instead of calling a tool. The next stage checks whatever there is.
+            var latest = await session.savedReply ?? saved
+            if let answer, (try? MotionSource.extract(answer)) != nil { latest = answer }
+            if let latest { await soundtracks.keepAnimation(latest, for: draftKey) }
+            await AgentActivity.note("This model can’t build the animation in steps. Asking for the complete file…")
+            return nil
+          }
+          problem = await session.unfinished
+          if let problem {
+            await AgentActivity.note(String(problem.prefix(600)), kind: .problem)
+            continue
+          }
+        }
+        if !reviewed {
+          reviewed = true
+          await AgentActivity.note("Looking at the frames…")
+          // The film is already complete, so a model that can't see images doesn't stop it.
+          do {
+            if let turn = try await session.reviewTurn() { _ = try await run(turn) }
+          } catch {
+            if error is CancellationError { throw error }
+            if let failure = await session.failure { throw failure }
+          }
+          problem = await session.unfinished
+          if problem != nil { continue }
+        }
+        guard let clip = await session.clip else { throw FilmStudioError.invalidComposition("Missing composition.") }
+        do {
+          await AgentActivity.note("Rendering the video…")
+          return try await filmStudio.render(session.composition, video: clip, audio: audio)
+        } catch FilmStudioError.invalidComposition(let reason) {
+          problem = reason
+          await AgentActivity.note(String(reason.prefix(600)), kind: .problem)
+        }
+      }
+    } catch {
+      // A saved file that fails again without a new turn is dropped, so the next retry starts fresh.
+      if turns > 0 || error is CancellationError, let latest = await session.savedReply ?? saved {
+        await soundtracks.keepAnimation(latest, for: draftKey)
+      }
+      throw error
+    }
+  }
+
+  /// Resolve timing and sound before rendering the template or designing motion.
+  private func generateComposition(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
     let step = input.step
     var composition = try FilmStudioComposition(step: step, text: input.upstreamText)
     var cost: Double?
@@ -1429,25 +1529,52 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
       return reply.text
     }
     /// Return the agent's mistakes to it. Connection and account errors stop immediately.
-    func corrected<T>(_ tool: AgentActivity.Tool, _ prompt: String, _ use: (String) async throws -> T) async throws -> T {
+    /// With a `draftKey` the agent patches its previous file, and a later retry continues from that file.
+    func corrected<T>(_ tool: AgentActivity.Tool, _ prompt: String, draftKey: String? = nil,
+                      _ use: (String) async throws -> T) async throws -> T {
       var request = prompt
+      var saved: String?
+      if let draftKey { saved = await soundtracks.takeAnimation(draftKey) }
+      // Trying a saved file again is free, so it doesn't use up one of the agent's three replies.
+      let limit = saved == nil ? 3 : 4
+      var previous: String?
+      var asked = false
       for attempt in 1... {
         let call = await AgentActivity.shared.startTool(tool, attempt: attempt, model: step.modelRef?.modelID ?? "")
         do {
-          // The tool card represents the whole exchange. Retry prompts contain the previous source too.
-          let reply = try await AgentActivity.$current.withValue(nil) { try await agent(request) }
+          // The tool card represents the whole exchange, so the reply streams into it. Retry prompts contain the previous source too.
+          let answer: String
+          if let saved, attempt == 1 {
+            answer = saved
+            await AgentActivity.shared.finish(call, text: saved)
+            await AgentActivity.note("Continuing from the saved animation…")
+          } else {
+            answer = try await AgentActivity.$card.withValue(call) { try await agent(request) }
+            asked = true
+          }
           try Task.checkCancellation()
           do {
+            var reply = answer
+            if draftKey != nil {
+              if let base = previous { reply = try MotionSource.revise(base, with: answer) }
+              // Keep the last usable file as the base when a reply contains no code.
+              if (try? MotionSource.extract(reply)) != nil { previous = reply }
+            }
             let result = try await use(reply)
             await AgentActivity.shared.finishTool(call, state: .completed, plan: result as? FilmProductionPlan)
             return result
-          } catch FilmStudioError.invalidComposition(let problem) where attempt < 3 {
+          } catch FilmStudioError.invalidComposition(let problem) where attempt < limit {
             await AgentActivity.shared.finishTool(call, state: .retried)
             await AgentActivity.note(String(problem.prefix(600)), kind: .problem)
             request = prompt + "\n\nYour previous reply could not be used.\nProblem: \(problem.prefix(4000))\n"
-              + "Fix it and return the complete corrected reply. Previous reply:\n" + reply
+              + (previous == nil ? "Fix it and return the complete corrected reply." : MotionSource.editRules)
+              + " Previous reply:\n" + (previous ?? answer)
           }
         } catch {
+          // A saved file that fails again without a new reply is dropped, so the next retry starts fresh.
+          if let draftKey, let latest = previous ?? saved, asked || error is CancellationError {
+            await soundtracks.keepAnimation(latest, for: draftKey)
+          }
           await AgentActivity.shared.finishTool(call, state: error is CancellationError ? .cancelled : .failed)
           throw error
         }
@@ -1456,6 +1583,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     }
 
     var audio = soundtrack(input)
+    let cutaways = input.filmClips.filter(\.isCutaway)
     let narrate = step.includesNarration && !audio.contains { $0.kind == .narration }
     let score = step.includesMusic && !audio.contains { $0.kind == .music }
     var filmID = input.existingFilmID
@@ -1463,15 +1591,22 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     var concept: String?
     let key = [input.runID.uuidString, step.id.uuidString, step.configurationFingerprint, input.upstreamText].joined(separator: "|")
 
-    if narrate || score {
+    let automaticLength = step.videoLength == .auto
+    if automaticLength || narrate || score {
       var entry: SoundtrackCache.Entry
       if let saved = await soundtracks.entry(key) {
         entry = saved
+        if automaticLength { try composition.applyAutomaticLength(saved.plan) }
       } else {
-        let request = composition.productionPrompt(narration: narrate, music: score)
-        entry = .init(plan: try await corrected(.scriptAndScore, request) { try FilmProductionPlan.parse($0, narration: narrate, music: score) })
+        let request = composition.productionPrompt(narration: narrate, music: score, automaticLength: automaticLength)
+        entry = .init(plan: try await corrected(.scriptAndScore, request) { reply in
+          let plan = try FilmProductionPlan.parse(reply, narration: narrate, music: score)
+          if automaticLength { try composition.applyAutomaticLength(plan) }
+          return plan
+        })
         await soundtracks.set(entry, for: key)
       }
+      if automaticLength { await AgentActivity.note("Selected video length: \(VideoLength.formatted(composition.seconds))") }
       concept = entry.plan.concept
       func track(_ kind: MediaAssetKind) -> FilmStudioMediaResponse? {
         entry.tracks.first { $0.sourceID?.hasPrefix(kind.rawValue + ":") == true }
@@ -1495,7 +1630,9 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         if !voice.isEmpty { voice[0].captions = try FilmCaptions.srt(script: script, duration: length, trim: length) }
         payloads += voice
         audio.append(FilmStudioClip(kind: .narration, filmID: take.filmID, sourceID: take.sourceID ?? "",
-                                    duration: take.durationSeconds, script: script, brief: entry.plan.voice))
+                                    duration: take.durationSeconds, script: script, brief: entry.plan.voice,
+                                    fileURL: take.localFileURL))
+        await AgentActivity.show(FilmPreview(composition, animation: nil, audio: audio, visuals: cutaways))
       }
       if score, let prompt = entry.plan.music?.trimmed {
         let take: FilmStudioMediaResponse
@@ -1512,22 +1649,47 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         filmID = take.filmID
         payloads += Self.mapFilmResponse(take, kind: .music, title: step.title + " music", text: prompt).mediaAssets
         audio.append(FilmStudioClip(kind: .music, filmID: take.filmID, sourceID: take.sourceID ?? "",
-                                    duration: take.durationSeconds, brief: prompt, loops: true))
+                                    duration: take.durationSeconds, brief: prompt, loops: true, fileURL: take.localFileURL))
+        await AgentActivity.show(FilmPreview(composition, animation: nil, audio: audio, visuals: cutaways))
       }
+    }
+
+    // The timeline fills in as sound arrives. The picture follows with the first usable draft.
+    await AgentActivity.show(FilmPreview(composition, animation: step.usesMotionAgent ? nil : try composition.source(),
+                                         audio: audio, visuals: cutaways))
+    if !step.usesMotionAgent {
+      let resp = try await filmStudio.generateVideo(filmID: filmID, composition: composition)
+      var output = Self.mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
+      output.modelID = modelID ?? output.modelID
+      output.costUSD = cost
+      if step.renderSettings?.exportCaptions == true {
+        try addCaptions(to: &output, input: input, script: composition.script, duration: Double(composition.seconds))
+      }
+      await soundtracks.set(nil, for: key)
+      return output
     }
 
     do {
       let visuals = input.filmClips.filter { $0.isCutaway && $0.filmID == filmID }
       var draft: FilmStudioClip?
-      let resp = try await corrected(.motionDesign, composition.motionPrompt(visuals: visuals, audio: audio, concept: concept)) { reply in
+      // Saved code is timed to these tracks and cutaways, so new ones need a new design.
+      let draftKey = ([key, filmID ?? "", String(composition.seconds)] + (audio + visuals).map(\.sourceID)).joined(separator: "|")
+      let stepped = try await designInSteps(composition, step: step, filmID: filmID, audio: audio, visuals: visuals,
+                                            concept: concept, draftKey: draftKey) { reply in
+        if let amount = reply.costUSD { cost = (cost ?? 0) + amount }
+        modelID = reply.modelID ?? modelID
+      }
+      let resp = if let stepped { stepped } else { try await corrected(.motionDesign, composition.motionPrompt(visuals: visuals, audio: audio, concept: concept),
+                                     draftKey: draftKey) { reply in
         try composition.applySource(reply, visuals: visuals)
+        await AgentActivity.show(FilmPreview(composition, animation: try composition.source(), audio: audio, visuals: visuals))
         await AgentActivity.note("Checking frames in Film Studio…")
         let staged = try await filmStudio.stage(composition, filmID: filmID, audio: audio, replacing: draft)
         draft = staged
         try await filmStudio.checkComposition(staged)
         await AgentActivity.note("Rendering the video…")
         return try await filmStudio.render(composition, video: staged, audio: audio)
-      }
+      } }
       await AgentActivity.note("Video ready.")
       var output = Self.mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
       output.modelID = modelID ?? output.modelID

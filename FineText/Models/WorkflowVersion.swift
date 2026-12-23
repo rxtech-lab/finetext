@@ -549,8 +549,23 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var supportsVideoDuration: Bool {
     usesVideoModel ? modelVideoDurations.contains(videoSeconds) : VideoLength.validSeconds.contains(videoSeconds)
   }
-  var videoSeconds: Int { durationSeconds ?? (usesVideoModel ? 8 : 10) }
-  var videoLength: VideoLength { VideoLength(seconds: videoSeconds) }
+  var videoSeconds: Int {
+    if let durationSeconds { return durationSeconds }
+    if usesVideoModel { return 8 }
+    // Preserve the old implicit duration for decoded flows that predate length selection.
+    return lengthOverride == .auto ? 30 : 10
+  }
+  // Saved flows without a mode infer the preset from their original seconds.
+  // Keep Custom selected even when the user types a preset duration.
+  private var lengthOverride: VideoLength?
+  var videoLength: VideoLength {
+    get { lengthOverride ?? VideoLength(seconds: videoSeconds) }
+    set {
+      if lengthOverride == .auto && newValue != .auto && !usesMotionAgent { modelRef = nil }
+      lengthOverride = newValue.seconds == nil ? newValue : nil
+      durationSeconds = newValue == .custom ? videoSeconds : newValue.seconds
+    }
+  }
   var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
   var effectiveLocation: MediaGenerationLocation {
     kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
@@ -627,7 +642,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.outputFormatRaw = outputFormatRaw
     self.modelRef = modelRef
     self.preferredAccountID = preferredAccountID
-    self.durationSeconds = durationSeconds
+    self.durationSeconds = durationSeconds ?? (kind == .generateVideo && videoModelID == nil ? VideoLength.short.seconds : nil)
     self.aspectRatio = aspectRatio
     self.filmStudioMode = filmStudioMode
     self.videoModelID = videoModelID
@@ -688,6 +703,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
     }
     if !usesPreviousOutput { values.append("independent") }
+    if kind == .generateVideo && videoLength == .auto { values.append("autoLength") }
     if usesMotionAgent { values.append("motion") }
     if includesNarration { values.append("motionNarration") }
     if includesMusic { values.append("motionMusic") }
@@ -932,6 +948,39 @@ enum WorkflowGraphBuilder {
     return group
   }
 
+  /// Where one step reads its input, and which steps read its output.
+  struct Connections {
+    let input: WorkflowStepDefinition?
+    /// The step that runs just before this one, whether or not its output is used.
+    let previous: WorkflowStepDefinition?
+    /// The input this step reads when it doesn't use the previous step.
+    let start: WorkflowStepDefinition?
+    let consumers: [WorkflowStepDefinition]
+
+    var skipsPrevious: Bool { previous != nil && previous?.id != input?.id }
+    /// Both choices lead to the same place for the first step after a starting point.
+    var canChooseInput: Bool { previous != nil && previous?.kind != .originalText && previous?.id != start?.id }
+  }
+
+  static func connections(for step: WorkflowStepDefinition, in steps: [WorkflowStepDefinition]) -> Connections {
+    func source(in edges: [WorkflowEdge]) -> WorkflowStepDefinition? {
+      let id = edges.first { $0.toStepID == step.id }?.fromStepID
+      return steps.first { $0.id == id }
+    }
+    let edges = deriveEdges(from: steps)
+    let independent = steps.map { item in
+      var item = item
+      if item.id == step.id { item.dependsOnPrevious = false }
+      return item
+    }
+    return Connections(
+      input: source(in: edges),
+      previous: source(in: deriveEdges(from: steps, orderOnly: true)),
+      start: source(in: deriveEdges(from: independent)),
+      consumers: edges.filter { $0.fromStepID == step.id }.compactMap { edge in steps.first { $0.id == edge.toStepID } }
+    )
+  }
+
   /// Input edges carry text, references and media. Order edges also link steps
   /// that start from the job input so that they run and rerun in display order.
   static func deriveEdges(from steps: [WorkflowStepDefinition], orderOnly: Bool = false) -> [WorkflowEdge] {
@@ -964,8 +1013,8 @@ enum WorkflowGraphBuilder {
 }
 
 /// Rough lengths for rendered and agent-made videos. The agent treats them as targets.
-enum VideoLength: String, CaseIterable, Identifiable, Sendable {
-  case short, medium, long, custom
+enum VideoLength: String, Codable, CaseIterable, Identifiable, Sendable {
+  case short, medium, long, auto, custom
   var id: Self { self }
 
   // Keep frame counts and caption milliseconds exactly representable in JSON and JavaScript.
@@ -992,10 +1041,10 @@ enum VideoLength: String, CaseIterable, Identifiable, Sendable {
 
   var seconds: Int? {
     switch self {
-    case .short: 15
-    case .medium: 30
-    case .long: 60
-    case .custom: nil
+    case .short: 30
+    case .medium: 90
+    case .long: 300
+    case .auto, .custom: nil
     }
   }
 
@@ -1004,11 +1053,17 @@ enum VideoLength: String, CaseIterable, Identifiable, Sendable {
     case .short: String(localized: "Short")
     case .medium: String(localized: "Medium")
     case .long: String(localized: "Long")
-    case .custom: String(localized: "Custom length")
+    case .auto: String(localized: "Auto")
+    case .custom: String(localized: "Custom")
     }
   }
 
-  var detail: String? { seconds.map { String(localized: "About \($0) seconds") } }
+  var detail: String? {
+    guard let seconds else { return self == .auto ? String(localized: "Agent decides") : nil }
+    if seconds < 60 { return "\(seconds)s" }
+    if seconds.isMultiple(of: 60) { return "\(seconds / 60) min" }
+    return Self.formatted(seconds)
+  }
 
   init(seconds: Int) {
     self = Self.allCases.first { $0.seconds == seconds } ?? .custom

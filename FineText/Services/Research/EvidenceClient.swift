@@ -9,44 +9,41 @@ struct WritingSource: Codable, Hashable, Sendable {
 
 /// Isolated from the model. Only search results and links supplied by the author can become sources.
 struct EvidenceClient: Sendable {
-  var search: @Sendable (_ query: String, _ news: Bool) async throws -> [WritingSource]
+  var search: @Sendable (String) async throws -> [WritingSource]
   var page: @Sendable (URL) async throws -> WritingSource = readPage
+  var searchAvailable: @MainActor @Sendable () -> Bool = { true }
 
-  var searchAvailable: @Sendable () -> Bool = { true }
+  static let signedOut = Self(search: { _ in throw CheckError(LocalizableKey.flowcySignInRequired.string) },
+                              searchAvailable: { false })
 
-  static let keyAccount = "brave-search"
-  static func live(key: @escaping @Sendable () -> String) -> Self {
-    Self(search: { query, news in
-      let token = key().trimmed
-      guard !token.isEmpty else { throw CheckError("Set up Brave Search in the check settings to search the web or news.") }
-      var items = [URLQueryItem(name: "q", value: query), .init(name: "count", value: "5"),
-                   .init(name: "text_decorations", value: "false")]
-      if news { items.append(.init(name: "freshness", value: "pm")) }
-      let base = URL(string: "https://api.search.brave.com/res/v1/\(news ? "news" : "web")/search")!
-      var request = URLRequest(url: base.appending(queryItems: items))
-      request.setValue(token, forHTTPHeaderField: "X-Subscription-Token")
-      request.setValue("application/json", forHTTPHeaderField: "Accept")
-      let data = try await download(request, types: ["application/json"])
-      return try decodeSearch(data, news: news)
-    }, searchAvailable: { !key().trimmed.isEmpty })
+  static func flowcy(
+    isSignedIn: @escaping @MainActor @Sendable () -> Bool,
+    postSearch: @escaping @Sendable (Data) async throws -> Data
+  ) -> Self {
+    Self(search: { query in
+      struct Request: Encodable {
+        let query: String
+        let limit: Int
+      }
+      let body = try JSONEncoder().encode(Request(query: query.trimmed, limit: 5))
+      let data = try await postSearch(body)
+      return try decodeSearch(data)
+    }, searchAvailable: isSignedIn)
   }
 
-  static func decodeSearch(_ data: Data, news: Bool) throws -> [WritingSource] {
+  private static func decodeSearch(_ data: Data) throws -> [WritingSource] {
     struct Hit: Decodable {
-      let title: String
+      let title: String?
       let url: String
       let description: String?
-      let age: String?
     }
-    struct Hits: Decodable { let results: [Hit]? }
-    struct Response: Decodable { let web: Hits? }
-    let decoder = JSONDecoder()
-    let hits = news ? try decoder.decode(Hits.self, from: data) : try decoder.decode(Response.self, from: data).web
-    return (hits?.results ?? []).prefix(5).compactMap { hit in
-      guard let url = URL(string: hit.url), isWebLink(url),
+    struct Response: Decodable { let results: [Hit] }
+    let response = try JSONDecoder().decode(Response.self, from: data)
+    return response.results.prefix(5).compactMap { hit in
+      guard let url = URL(string: hit.url), isWebLink(url), let host = url.host, !host.isEmpty,
             let excerpt = hit.description?.trimmed, !excerpt.isEmpty else { return nil }
-      let title = hit.title + (hit.age.map { " · \($0)" } ?? "")
-      return WritingSource(title: String(title.prefix(300)), url: url, passage: String(excerpt.prefix(1200)))
+      let title = hit.title?.trimmed ?? ""
+      return WritingSource(title: title.isEmpty ? host : String(title.prefix(300)), url: url, passage: String(excerpt.prefix(1200)))
     }
   }
 

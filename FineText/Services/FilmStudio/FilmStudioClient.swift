@@ -36,6 +36,8 @@ struct FilmStudioClip: Sendable {
   /// Timed SRT for this audio or localized picture.
   var captions: String?
   var assetID: UUID?
+  /// The local media file, for previews.
+  var fileURL: URL?
   var isCutaway: Bool { kind == .image || (kind == .video && sourceID.hasPrefix("video:")) }
 }
 
@@ -328,6 +330,26 @@ final class FilmStudioClient: Sendable {
     }
   }
 
+  /// Evenly spaced frames of a saved composition, for the agent to look at.
+  func frames(of video: FilmStudioClip, fps: Int, count: Int) async throws -> [FilmFrame] {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "FineText-Frames-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try await renderQueue.enqueue(label: video.filmID) {
+      _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: [
+        "film": video.filmID, "footage_id": Self.itemID(video.sourceID), "count": count, "output_dir": folder.path
+      ])
+    }
+    // Film Studio names each file frame-<number>-<id>.png.
+    let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+    return files.compactMap { file -> FilmFrame? in
+      let parts = file.lastPathComponent.split(separator: "-")
+      guard file.pathExtension == "png", parts.count > 1, let frame = Int(parts[1]),
+            let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+            let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+      return FilmFrame(time: Double(frame) / Double(max(1, fps)), image: image)
+    }.sorted { $0.time < $1.time }
+  }
+
   struct EditableComposition: Sendable {
     let video: FilmStudioClip
     let source: String
@@ -440,20 +462,20 @@ final class FilmStudioClient: Sendable {
       guard let trackID = track["track_id"], !trackID.isEmpty else { throw MotionCut.invalid }
       baseTrack = trackID
     }
+    let grid = FilmFrameGrid(fps: fps)
     for clip in [video] + audio {
       let track = clip.kind == .video ? baseTrack : clip.kind == .music ? "A2" : "A1"
       var args: [String: any Sendable] = ["film": film.id, "sequence_id": id, "source_id": clip.sourceID,
                                           "track": track, "start": 0]
       if let duration = video.duration { args["duration"] = min(duration, clip.duration ?? duration) }
+      let repeats = clip.loops ? grid.loops(of: clip.duration ?? 0, through: video.duration ?? 0) : []
+      if let first = repeats.first { args["duration"] = first.duration }
       _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
-      guard clip.loops, let total = video.duration, let length = clip.duration, length >= 1 else { continue }
-      var start = length
-      while total - start > 0.1 {
+      for span in repeats.dropFirst() {
         try Task.checkCancellation()
-        args["start"] = start
-        args["duration"] = min(length, total - start)
+        args["start"] = span.start
+        args["duration"] = span.duration
         _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
-        start += length
       }
     }
     // Keep the score under the voice. A mix at full volume is still better than losing the render.
@@ -462,10 +484,18 @@ final class FilmStudioClient: Sendable {
     }
     for cut in cuts {
       try Task.checkCancellation()
-      _ = try await transport.callTool(name: "sequence_add_clip", arguments: [
-        "film": film.id, "sequence_id": id, "source_id": cut.source, "track": "V1",
-        "start": cut.start, "duration": cut.end - cut.start
-      ])
+      // A cutaway shorter than half a frame is never visible.
+      guard let span = grid.span(from: cut.start, to: cut.end) else { continue }
+      do {
+        _ = try await transport.callTool(name: "sequence_add_clip", arguments: [
+          "film": film.id, "sequence_id": id, "source_id": cut.source, "track": "V1",
+          "start": span.start, "duration": span.duration
+        ])
+      } catch FilmStudioError.toolError(let message) where message.hasPrefix("Invalid clip") {
+        // The agent chose this timing, so let it choose again.
+        throw FilmStudioError.invalidComposition(
+          "Film Studio rejected the cutaway from \(cut.start)s to \(cut.end)s. \(message). Change its timing.")
+      }
     }
     try Task.checkCancellation()
     do {
@@ -536,10 +566,18 @@ final class FilmStudioClient: Sendable {
 
   func generateNarration(filmID: String?, script: String, instructions: String, provider: SpeechProvider? = nil,
                          canCreateFilm: Bool = true) async throws -> FilmStudioMediaResponse {
-    let speaker = UUID().uuidString
+    let speakerID = UUID().uuidString
+    var speaker = ["id": speakerID, "displayName": "Narrator"]
+    if provider == .azure {
+      // Film Studio builds SSML from voice and labels the take with azureVoice.
+      // Omitting voice would leave the CLI's default Gemini speaker in the SSML.
+      let voice = "en-US-AvaMultilingualNeural"
+      speaker["voice"] = voice
+      speaker["azureVoice"] = voice
+    }
     var fields: [String: any Sendable] = [
-      "speakers": [["id": speaker, "displayName": "Narrator"]],
-      "paragraphs": [["speakerId": speaker, "content": script]], "sceneDescription": instructions
+      "speakers": [speaker],
+      "paragraphs": [["speakerId": speakerID, "content": script]], "sceneDescription": instructions
     ]
     fields["provider"] = provider?.rawValue
     var response = try await generateAsset("narration", filmID: filmID, canCreateFilm: canCreateFilm, fields: fields)
@@ -578,6 +616,9 @@ final class FilmStudioClient: Sendable {
     } else {
       targetDuration = videoDuration
     }
+    guard targetDuration.isNumeric, targetDuration > .zero else {
+      throw FilmStudioError.toolError("Choose a video with a valid duration.")
+    }
     let range = CMTimeRange(start: .zero, duration: targetDuration)
 
     guard let sourceVideo = try await videoAsset.loadTracks(withMediaType: .video).first,
@@ -606,28 +647,27 @@ final class FilmStudioClient: Sendable {
       try compAudio.insertTimeRange(range, of: sourceAudio, at: .zero)
     }
 
-    if let narrationURL {
-      let narrationAsset = AVURLAsset(url: narrationURL)
-      let dur = CMTimeMinimum(try await narrationAsset.load(.duration), targetDuration)
-      if let track = try await narrationAsset.loadTracks(withMediaType: .audio).first,
-         let compTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-        try compTrack.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: track, at: .zero)
-        let param = AVMutableAudioMixInputParameters(track: compTrack)
-        param.setVolume(narrationVolume, at: .zero)
-        audioParams.append(param)
+    for (url, volume, loops) in [(narrationURL, narrationVolume, false), (musicURL, musicVolume, true)] {
+      guard let url else { continue }
+      let asset = AVURLAsset(url: url)
+      guard let track = try await asset.loadTracks(withMediaType: .audio).first,
+            let compTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+        throw FilmStudioError.toolError("Couldn’t add audio from \(url.lastPathComponent). Choose a file with an audio track.")
       }
-    }
-
-    if let musicURL {
-      let musicAsset = AVURLAsset(url: musicURL)
-      let dur = CMTimeMinimum(try await musicAsset.load(.duration), targetDuration)
-      if let track = try await musicAsset.loadTracks(withMediaType: .audio).first,
-         let compTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-        try compTrack.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: track, at: .zero)
-        let param = AVMutableAudioMixInputParameters(track: compTrack)
-        param.setVolume(musicVolume, at: .zero)
-        audioParams.append(param)
+      let source = try await track.load(.timeRange)
+      guard source.duration.isNumeric, source.duration > .zero else {
+        throw FilmStudioError.toolError("The audio in \(url.lastPathComponent) has no playable duration.")
       }
+      var start = CMTime.zero
+      repeat {
+        try Task.checkCancellation()
+        let duration = CMTimeMinimum(source.duration, targetDuration - start)
+        try compTrack.insertTimeRange(CMTimeRange(start: source.start, duration: duration), of: track, at: start)
+        start = start + duration
+      } while loops && start < targetDuration
+      let param = AVMutableAudioMixInputParameters(track: compTrack)
+      param.setVolume(volume, at: .zero)
+      audioParams.append(param)
     }
 
     let audioMix = AVMutableAudioMix()
