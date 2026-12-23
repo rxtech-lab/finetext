@@ -1,3 +1,4 @@
+import DeveloperToolsSupport
 import SwiftUI
 
 struct MenuContentView: View {
@@ -297,18 +298,35 @@ struct RewriteSection: View {
     }
   }
 
+  private static let platformImages: [String: ImageResource] = [
+    "x": .platformX, "threads": .platformThreads, "instagram": .platformInstagram,
+    "facebook": .platformFacebook, "reddit": .platformReddit, "linkedin": .platformLinkedIn,
+    "youtube": .platformYouTube, "tiktok": .platformTikTok, "product-hunt": .platformProductHunt,
+  ]
+
+  /// The Again shortcut has only a preset ID, e.g. "xReply", without its parent menu.
+  private func recentImage(for id: String) -> ImageResource? {
+    if let image = Self.platformImages[id] { return image }
+    for case .menu(let menu) in presets.catalog.items where menu.contains(id) {
+      return Self.platformImages[menu.id]
+    }
+    return nil
+  }
+
   private func menuEntries() -> [MenuEntry] {
     let models = ModelMenuEntries(providers: providers, preferences: preferences, openSettings: openSettings)
     let lastModel = preferences.lastModel(.rewrite).flatMap { providers.isAvailable($0) ? $0 : nil }
     var entries: [MenuEntry] = []
     if let lastModel, let id = preferences.lastPresetID, let entry = presets.entry(id: id) {
-      entries.append(.action(LocalizableKey.again.format(entry.title, providers.displayName(lastModel))) {
+      entries.append(.action(LocalizableKey.again.format(entry.title, providers.displayName(lastModel)),
+                             symbol: entry.preset.symbol ?? "text.bubble", image: recentImage(for: id)) {
         workspace.addRewrite(preset: entry, model: lastModel)
       })
       entries.append(.separator)
     }
     if let lastModel, let platform = preferences.lastCustomPlatform {
-      entries.append(.action(LocalizableKey.again.format(platform.name, providers.displayName(lastModel))) {
+      entries.append(.action(LocalizableKey.again.format(platform.name, providers.displayName(lastModel)),
+                             symbol: "slider.horizontal.3") {
         workspace.addRewrite(customPlatform: platform, model: lastModel)
       })
       entries.append(.separator)
@@ -334,7 +352,7 @@ struct RewriteSection: View {
       case .folder(let name, _, let children):
         return .submenu(name, symbol: "folder", checked: node.contains(last)) { customEntries(children, models: models) }
       case .platform(let platform):
-        return .submenu(platform.name, checked: platform.id == last) {
+        return .submenu(platform.name, symbol: "slider.horizontal.3", checked: platform.id == last) {
           models.entries(kind: .text, purpose: .rewrite) { workspace.addRewrite(customPlatform: platform, model: $0) }
         }
       }
@@ -342,17 +360,21 @@ struct RewriteSection: View {
   }
 
   /// Cloud menus nest to any depth; each preset ends in the model picker.
-  private func presetEntries(_ nodes: [PresetNode], path: [LocalizedText], models: ModelMenuEntries) -> [MenuEntry] {
+  private func presetEntries(_ nodes: [PresetNode], path: [LocalizedText], models: ModelMenuEntries,
+                             parentImage: ImageResource? = nil) -> [MenuEntry] {
     let last = preferences.lastPresetID
     return nodes.compactMap { node in
       switch node {
       case .menu(let menu):
-        return .submenu(menu.title.localized, checked: last.map(menu.contains) ?? false) {
-          presetEntries(menu.children, path: path + [menu.title], models: models)
+        let image = Self.platformImages[menu.id] ?? parentImage
+        return .submenu(menu.title.localized, symbol: menu.symbol ?? "folder", image: image,
+                        checked: last.map(menu.contains) ?? false) {
+          presetEntries(menu.children, path: path + [menu.title], models: models, parentImage: image)
         }
       case .preset(let preset):
         let entry = PresetEntry(preset: preset, path: path + [preset.title])
-        return .submenu(preset.title.localized, checked: preset.id == last) {
+        return .submenu(preset.title.localized, symbol: preset.symbol ?? "text.bubble",
+                        image: Self.platformImages[preset.id] ?? parentImage, checked: preset.id == last) {
           models.entries(kind: .text, purpose: .rewrite) { workspace.addRewrite(preset: entry, model: $0) }
         }
       case .unsupported:

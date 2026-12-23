@@ -128,6 +128,19 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   }
 }
 
+enum RewriteWordLimit {
+  static let maxAttempts = 5
+
+  static func count(_ text: String) -> Int {
+    // Use system word boundaries, including for languages without spaces.
+    var count = 0
+    text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byWords, .substringNotRequired]) {
+      _, _, _, _ in count += 1
+    }
+    return count
+  }
+}
+
 /// The same destination rules drive both pickers and the prompt sent to the provider.
 struct RewritePresets: Sendable {
   let choices: [PresetEntry]
@@ -157,7 +170,8 @@ struct RewritePresets: Sendable {
   }
 
   func prompt(for text: String, platform: PublishingPlatform?, tone: Tone,
-              format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil) -> String {
+              format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil,
+              wordLimit: Int? = nil) -> String {
     let destination = platform?.displayName ?? "general publishing"
     var lines = ["Rewrite the text for \(destination).", "Tone: \(tone.rawValue) — \(tone.guidance)."]
     if let selected {
@@ -172,6 +186,9 @@ struct RewritePresets: Sendable {
       lines.append(Language.outputInstruction(for: targetLanguageCode.map(Language.named(code:))))
     }
     lines.append(PlatformFormattingPolicy.promptInstruction(for: format, platformName: destination))
+    if let wordLimit {
+      lines.append("Use at most \(wordLimit) \(wordLimit == 1 ? "word" : "words") in the entire output, including headings and hashtags. This maximum overrides longer length suggestions. Condense the key facts into complete thoughts and respect any character limit too.")
+    }
     lines.append("Preserve all factual claims accurately. Return only the finished text.\n\n\(text)")
     return lines.joined(separator: "\n")
   }
@@ -483,6 +500,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var translatedParts: Set<VideoTranslationPart> { translationParts ?? Set(VideoTranslationPart.allCases) }
   var toneRaw: String?
   var presetID: String?
+  /// An optional ceiling for this rewrite, independent of the preset's character limit.
+  var wordLimit: Int?
 
   mutating func selectRewritePreset(_ id: String?) {
     // Older copies of Multilingual Launch put the short-post limit in the instructions.
@@ -613,6 +632,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     targetLanguageCode: String? = nil,
     toneRaw: String? = nil,
     presetID: String? = nil,
+    wordLimit: Int? = nil,
     outputFormatRaw: String? = nil,
     modelRef: ModelRef? = nil,
     preferredAccountID: UUID? = nil,
@@ -639,6 +659,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     self.targetLanguageCode = targetLanguageCode
     self.toneRaw = toneRaw
     self.presetID = presetID
+    self.wordLimit = wordLimit
     self.outputFormatRaw = outputFormatRaw
     self.modelRef = modelRef
     self.preferredAccountID = preferredAccountID
@@ -702,8 +723,10 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     if kind == .translateVideo {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
     }
+    if kind == .rewrite, let wordLimit { values.append("words:\(wordLimit)") }
     if !usesPreviousOutput { values.append("independent") }
     if kind == .generateVideo && videoLength == .auto { values.append("autoLength") }
+    if usesMotionAgent && videoLength == .custom { values.append("customTarget") }
     if usesMotionAgent { values.append("motion") }
     if includesNarration { values.append("motionNarration") }
     if includesMusic { values.append("motionMusic") }

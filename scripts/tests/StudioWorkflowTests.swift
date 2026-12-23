@@ -739,6 +739,95 @@ actor SendCounter {
     print("PASS: Platform rewrite presets, template rendering, tone overrides and branch isolation")
   }
 
+  @MainActor static func verifyRewriteWordLimits(in directory: URL) async throws {
+    precondition(RewriteWordLimit.count("One,\n two!  #three") == 3)
+    precondition(RewriteWordLimit.count("今天我们一起去公园散步。") > 1)
+    let storeURL = directory.appending(path: "rewrite-limits.store")
+    let store = StudioPersistence.makeContainer(url: storeURL)
+    let context = store.container.mainContext
+    let draft = ContentDraft(originalText: "Original announcement", enabledPlatforms: [.x, .linkedin])
+    context.insert(draft)
+    let source = WorkflowStepDefinition(kind: .originalText)
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: draft.enabledPlatforms)
+    let prior = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, targetLanguageCode: "en")
+    let rewrite = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 1,
+                                         instructions: "Keep the date", targetLanguageCode: "en", wordLimit: 3)
+    let sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin, wordLimit: 8)
+    let steps = [source, split, prior, rewrite, sibling]
+    var edited = rewrite
+    edited.wordLimit = 4
+    precondition(edited.configurationFingerprint != rewrite.configurationFingerprint)
+    edited.wordLimit = 0
+    do {
+      _ = try WorkflowGraphValidator.topologicalOrder(steps: [edited], edges: [])
+      preconditionFailure("Zero is not a valid word limit")
+    } catch WorkflowValidationError.invalidWordLimit {}
+    let temporary = TemporaryBranchOverride(platform: .threads, wordLimit: 7)
+    let merged = WorkflowExecutionEngine.effectiveSteps(from: steps, enabledPlatforms: [.threads], temporaryBranches: [temporary])
+    precondition(merged.last?.wordLimit == 7 && merged.last?.kind == .rewrite)
+
+    let calls = Mutex([String]())
+    let first = "First version is much too long."
+    let second = "Second version still exceeds."
+    let executor = LiveWorkflowStepExecutor(textGenerator: { prompt, _ in
+      let attempt = calls.withLock { prompts in
+        prompts.append(prompt)
+        return prompts.filter { $0.hasPrefix("Rewrite the text for X.") }.count
+      }
+      if prompt.hasPrefix("Translate") { return ("Translated input", "translator", nil) }
+      if prompt.hasPrefix("Rewrite the text for LinkedIn.") { return ("Independent sibling post", "writer", nil) }
+      precondition(prompt.contains("at most 3 words") && prompt.contains("Keep the date") && prompt.contains("Translated input"))
+      if attempt == 2 { precondition(prompt.contains(first) && prompt.contains("Original announcement")) }
+      if attempt == 3 {
+        precondition(prompt.contains(second) && !prompt.contains(first) && prompt.contains("Original announcement"))
+      }
+      return (attempt == 1 ? first : attempt == 2 ? second : "**Launch** is Friday.", "writer", 0.25)
+    }, imageGenerator: { _, _, _ in nil })
+    let engine = WorkflowExecutionEngine(context: context, executor: executor)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let result = run.result(for: rewrite.id)!
+    precondition(result.state == .completed && result.outputText == "Launch is Friday." && result.costUSD == 0.75)
+    precondition(result.rewriteHistory?.attempts == [first, second] && result.rewriteHistory?.input == "Translated input")
+    precondition(posts.count == 2 && posts.first { $0.platform == .x }?.caption == result.outputText)
+    precondition(calls.withLock { $0.count } == 5, "Only Rewrite should repeat")
+    let reopened = StudioPersistence.makeContainer(url: storeURL)
+    let saved = try reopened.container.mainContext.fetch(FetchDescriptor<WorkflowRun>()).first!
+    precondition(saved.frozenSteps == steps && saved.result(for: rewrite.id)?.rewriteHistory?.attempts == [first, second])
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(rewrite.id))
+    precondition(result.rewriteHistory == nil && result.costUSD == 0.25)
+
+    // Never fall back to the source or create an over-limit unnamed post, even after repeated misses.
+    let stubborn = LiveWorkflowStepExecutor(textGenerator: { _, _ in (first, "writer", 1) },
+                                            imageGenerator: { _, _, _ in nil })
+    let blocked = WorkflowExecutionEngine(context: context, executor: stubborn)
+    draft.enabledPlatforms = [.x]
+    let limited = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, wordLimit: 2)
+    let following = WorkflowStepDefinition(kind: .humanize, branchPlatform: .x, orderIndex: 1)
+    let failedRun = try blocked.createRun(for: draft, workflow: nil, baseSteps: [source, split, limited, following])
+    let unavailable = try await blocked.execute(run: failedRun, originalText: draft.originalText, storageHealth: .persistent)
+    let failed = failedRun.result(for: limited.id)!
+    precondition(unavailable.isEmpty && failed.state == .failed && failed.outputText.isEmpty)
+    precondition(failed.rewriteHistory?.attempts.count == RewriteWordLimit.maxAttempts)
+    precondition(failed.costUSD == Double(RewriteWordLimit.maxAttempts) && failedRun.result(for: following.id)?.state == .waiting)
+
+    let interrupted = LiveWorkflowStepExecutor(textGenerator: { prompt, _ in
+      if prompt.contains("Previous attempt:") { throw APIError.empty }
+      return (first, "writer", 0.5)
+    }, imageGenerator: { _, _, _ in nil })
+    let error = try await interrupted.rewrite(limited, source: "Draft", original: "Draft", allowFallback: true)
+    precondition(error.state == .failed && error.text.isEmpty && error.costUSD == 0.5 && error.modelID == "writer")
+    let cancelled = LiveWorkflowStepExecutor(textGenerator: { prompt, _ in
+      if prompt.contains("Previous attempt:") { throw CancellationError() }
+      return (first, "writer", nil)
+    }, imageGenerator: { _, _, _ in nil })
+    do {
+      _ = try await cancelled.rewrite(limited, source: "Draft", original: "Draft", allowFallback: true)
+      preconditionFailure("Cancellation must stop retries")
+    } catch is CancellationError {}
+    print("PASS: rewrite limits, original and previous attempt context, saved history, branch isolation and bounded retries")
+  }
+
   @MainActor static func testStepModels(in tempDir: URL) async throws {
     let text = ModelRef(providerID: UUID(), modelID: "writer")
     let image = ModelRef(providerID: UUID(), modelID: "illustrator")
@@ -1017,6 +1106,10 @@ actor SendCounter {
     let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport),
       textGenerator: { prompt, ref in
         precondition(ref == text && prompt.contains("Draft"))
+        if prompt.contains("before any picture is made") {
+          precondition(prompt.contains("existing narration lasts 12.0s"))
+          return (#"{"durationSeconds":24}"#, "director", 0.01)
+        }
         if prompt.contains("motion graphics") {
           precondition(prompt.contains("0: image") && prompt.contains("1: video") && prompt.contains("720x1280"))
           return (plan, "director", 0.02)
@@ -1123,6 +1216,21 @@ actor SendCounter {
     selection.durationSeconds = 90
     let custom = try JSONDecoder().decode(WorkflowStepDefinition.self, from: JSONEncoder().encode(selection))
     precondition(custom.videoLength == .custom && custom.videoSeconds == 90)
+    var flexible = custom
+    flexible.agentMotion = true
+    var preset = flexible
+    preset.videoLength = .medium
+    precondition(flexible.configurationFingerprint != preset.configurationFingerprint)
+    flexible.durationSeconds = 420
+    var timed = try FilmStudioComposition(step: flexible, text: "Natural pacing")
+    try timed.applyPlannedLength(FilmProductionPlan(durationSeconds: 426))
+    precondition(timed.seconds == 426)
+    try timed.fit(narration: 387.2, followVoice: true)
+    precondition(timed.seconds == 389 && timed.sectionCount == 9 && flexible.videoSeconds == 420)
+    try timed.fit(narration: 429.1, followVoice: true)
+    precondition(timed.seconds == 431)
+    let request = timed.productionPrompt(narration: true, music: false, length: .custom)
+    precondition(request.contains("flexible target") && !request.contains("at most"))
     for seconds in [10, 15, 60] {
       let legacy = WorkflowStepDefinition(kind: .generateVideo, durationSeconds: seconds)
       precondition(legacy.videoLength == .custom && legacy.videoSeconds == seconds)
@@ -1299,7 +1407,7 @@ actor SendCounter {
       }
       prompts.withLock { $0.append(prompt) }
       if prompt.contains("before any picture is made") {
-        let plan = #"{"concept":"Paper city","narration":"First line. Second line.","voice":"Calm","music":"Slow piano"}"#
+        let plan = #"{"concept":"Paper city","durationSeconds":21,"narration":"First line. Second line.","voice":"Calm","music":"Slow piano"}"#
         await send(plan)
         return (plan, "director", 0.01)
       }
@@ -1442,7 +1550,7 @@ actor SendCounter {
     let transport = AgentFilmTransport(film: FilmFixture.film)
     let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, ref in
       if prompt.contains("before any picture is made") {
-        return (#"{"concept":"City","narration":"Open the window.","voice":"Warm","music":"Piano"}"#, "director", nil)
+        return (#"{"concept":"City","durationSeconds":20,"narration":"Open the window.","voice":"Warm","music":"Piano"}"#, "director", nil)
       }
       if prompt.hasPrefix("Localize") {
         precondition(ref == text && prompt.contains("Spanish (es)") && prompt.contains("Use informal Spanish"))
@@ -1556,7 +1664,7 @@ actor SendCounter {
       textGenerator: { prompt, _ in
         if prompt.hasPrefix("Localize") { return (VideoTranslationTests.reply(to: prompt) { _ in "Subtítulo." }, "translator", nil) }
         if prompt.contains("before any picture is made") {
-          return (#"{"narration":"Open the window.","music":"Piano"}"#, "director", nil)
+          return (#"{"durationSeconds":20,"narration":"Open the window.","music":"Piano"}"#, "director", nil)
         }
         return (motionSample, "director", nil)
       }, imageGenerator: { _, _, _ in nil })
@@ -1809,6 +1917,7 @@ actor SendCounter {
     let follow = WorkflowStepDefinition(kind: .translate, branchPlatform: .x, orderIndex: 2, targetLanguageCode: "es")
     var short = rewrite("x.shortpost", 3)
     short.targetLanguageCode = "fr"
+    short.wordLimit = 35
     let article = rewrite("x.article", 4)
     let steps = [source, split, prefix, long, follow, short, article]
     let cards = WorkflowGraphBuilder.branches(for: [.x, .linkedin], in: steps)
@@ -1865,6 +1974,7 @@ actor SendCounter {
     let versions = try reopened.container.mainContext.fetch(FetchDescriptor<WorkflowVersion>())
     let restored = WorkflowGraphBuilder.branches(for: [.x], in: versions.first!.steps)
     precondition(restored.map(\.steps) == cards.dropLast().map(\.steps))
+    precondition(restored.compactMap { $0.rewrite?.wordLimit } == [35])
     for raw in ["file:///tmp", "http://example.org", "https://user:password@example.org", "https://"] {
       precondition(BrowserSharePlan.browserURL(raw) == nil)
     }
@@ -2499,6 +2609,7 @@ actor SendCounter {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
     try await verifyEmailStepAndOAuth(in: tempDir)
     try await verifyRewritePresets()
+    try await verifyRewriteWordLimits(in: tempDir)
     try await testStepModels(in: tempDir)
     try await verifyChecks()
     let mediaDir = tempDir.appending(path: "ManagedMedia", directoryHint: .isDirectory)

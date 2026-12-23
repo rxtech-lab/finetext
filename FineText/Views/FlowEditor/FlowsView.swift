@@ -655,8 +655,10 @@ struct FlowsView: View {
           Text("\(count) post\(count == 1 ? "" : "s")")
             .font(.caption)
             .foregroundStyle(.secondary)
-        } else if step.kind == .rewrite, let code = step.targetLanguageCode {
-          Text(Language.named(code: code).localizedName)
+        } else if step.kind == .rewrite, step.targetLanguageCode != nil || step.wordLimit != nil {
+          let language = step.targetLanguageCode.map { Language.named(code: $0).localizedName }
+          let limit = step.wordLimit.map { "≤ \($0) \($0 == 1 ? "word" : "words")" }
+          Text([language, limit].compactMap { $0 }.joined(separator: " · "))
             .font(.caption)
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -1012,6 +1014,17 @@ struct FlowsView: View {
 
         executionDetails(step: step, result: result, run: run)
           .disabled(studio.isExecutingFlow)
+
+        if step.kind == .rewrite, let limit = run.frozenSteps.first(where: { $0.id == step.id })?.wordLimit {
+          Section("Rewrite") {
+            if !result.outputText.isEmpty {
+              LabeledContent("Words", value: "\(RewriteWordLimit.count(result.outputText)) / \(limit)")
+            }
+            if let history = result.rewriteHistory {
+              RewriteHistoryButton(history: history, finalText: result.outputText)
+            }
+          }
+        }
 
         if !media.isEmpty {
           Section("Media") {
@@ -1491,6 +1504,109 @@ struct RewritePresetPickers: View {
   }
 }
 
+struct RewriteWordLimitField: View {
+  @Binding var limit: Int?
+  @State private var invalidEntry: String?
+
+  var body: some View {
+    TextField("Word limit", text: Binding(
+      get: { invalidEntry ?? limit.map(String.init) ?? "" },
+      set: { raw in
+        let text = raw.trimmed
+        if text.isEmpty {
+          limit = nil
+          invalidEntry = nil
+        } else if let value = Int(text), value > 0 {
+          limit = value
+          invalidEntry = nil
+        } else {
+          // Keep the user's entry visible and block saving until it is corrected.
+          limit = 0
+          invalidEntry = raw
+        }
+      }
+    ), prompt: Text("No limit"))
+    .monospacedDigit()
+    .help("Clear to remove the limit. Rewrite tries up to \(RewriteWordLimit.maxAttempts) times.")
+    .onChange(of: limit) { _, newValue in
+      if newValue != 0 { invalidEntry = nil }
+    }
+    if let limit, limit < 1 {
+      Text(WorkflowValidationError.invalidWordLimit.localizedDescription)
+        .font(.caption)
+        .foregroundStyle(.red)
+    }
+  }
+}
+
+struct RewriteHistoryButton: View {
+  let history: RewriteHistory
+  let finalText: String
+  @State private var showing = false
+  @State private var selection = 0
+  @State private var showInput = false
+
+  var body: some View {
+    Button("Compare attempts…", systemImage: "rectangle.split.2x1") {
+      selection = max(0, history.attempts.count - 1)
+      showInput = false
+      showing = true
+    }
+    .sheet(isPresented: $showing) {
+      let drafts = history.attempts + (finalText.isEmpty ? [] : [finalText])
+      VStack(spacing: 0) {
+        HStack {
+          Text("Rewrite attempts").font(.headline)
+          Spacer()
+          Button("Done") { showing = false }.keyboardShortcut(.defaultAction)
+        }
+        .padding()
+        Divider()
+        HStack(spacing: 0) {
+          column(showInput ? history.input ?? history.original : history.original) {
+            if history.input != nil {
+              Picker("Source", selection: $showInput) {
+                Text("Original text").tag(false)
+                Text("Rewrite input").tag(true)
+              }.labelsHidden()
+            } else {
+              Text("Original text").fontWeight(.medium)
+            }
+          }
+          Divider()
+          if drafts.indices.contains(selection) {
+            let text = drafts[selection]
+            let count = RewriteWordLimit.count(text)
+            column(text) {
+              Picker("Attempt", selection: $selection) {
+                ForEach(drafts.indices, id: \.self) { index in
+                  Text(index == history.attempts.count ? "Final rewrite" : "Attempt \(index + 1)").tag(index)
+                }
+              }.labelsHidden()
+              Spacer()
+              Text("\(count) / \(history.limit) words")
+                .monospacedDigit()
+                .foregroundStyle(count > history.limit ? .orange : .secondary)
+            }
+          }
+        }
+      }
+      .frame(width: 760, height: 500)
+    }
+  }
+
+  private func column(_ text: String, @ViewBuilder header: () -> some View) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack { header() }.frame(height: 26)
+      ScrollView {
+        Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .padding()
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+}
+
 private struct DestinationLanguagePicker: View {
   @Binding var code: String?
 
@@ -1727,6 +1843,7 @@ private struct StepConfiguration: View {
           RewritePresetPickers(presets: presets, shared: step.branchPlatform == nil,
                                selectPreset: { step.selectRewritePreset($0) },
                                toneRaw: $step.toneRaw)
+          RewriteWordLimitField(limit: $step.wordLimit)
 
           if step.branchPlatform != nil {
             DestinationLanguagePicker(code: $step.targetLanguageCode)
@@ -2328,9 +2445,10 @@ private struct RewriteDestinationSheet: View {
           let presets = studio.workspace.rewritePresets(for: platform, presetID: step.presetID)
           RewritePresetPickers(presets: presets, shared: false, selectPreset: { step.selectRewritePreset($0) },
                                toneRaw: $step.toneRaw)
+          RewriteWordLimitField(limit: $step.wordLimit)
           DestinationLanguagePicker(code: $step.targetLanguageCode)
         } footer: {
-          Text("The alias names the post in Composer. Language applies to this rewrite. A later translation step can change the final language.")
+          Text("The alias names the post in Composer. Rewrite tries up to \(RewriteWordLimit.maxAttempts) times to meet the word limit. A later translation can change the language and length.")
         }
         Section {
           TextField("Publish URL", text: Binding(get: { step.publishURL ?? "" }, set: { step.publishURL = $0 }),
@@ -2354,12 +2472,12 @@ private struct RewriteDestinationSheet: View {
           onSave(step)
           dismiss()
         }
-        .disabled(validation != nil)
+        .disabled(validation != nil || (step.wordLimit ?? 1) < 1)
         .keyboardShortcut(.defaultAction)
       }
       .padding()
     }
-    .frame(width: 480, height: 510)
+    .frame(width: 480, height: 560)
     .navigationTitle(editing ? "Edit Destination" : action)
   }
 }

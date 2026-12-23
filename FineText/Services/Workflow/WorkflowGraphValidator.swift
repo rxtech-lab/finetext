@@ -5,6 +5,7 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
   case invalidVideoInput
   case missingTranslationParts
   case missingVideoLanguage
+  case invalidWordLimit
   case emptyWorkflow
   case missingStep(UUID)
 
@@ -19,6 +20,8 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
       return "Select at least one part of the video to translate."
     case .missingVideoLanguage:
       return "Choose a target language for Translate Video Project."
+    case .invalidWordLimit:
+      return "Enter a positive whole number for the word limit or leave it blank."
     case .emptyWorkflow:
       return "Add at least one step before running this flow."
     case .missingStep(let id):
@@ -57,6 +60,9 @@ enum WorkflowGraphValidator {
     edges: [WorkflowEdge]
   ) throws -> [UUID] {
     guard !steps.isEmpty else { throw WorkflowValidationError.emptyWorkflow }
+    if steps.contains(where: { $0.kind == .rewrite && ($0.wordLimit ?? 1) < 1 }) {
+      throw WorkflowValidationError.invalidWordLimit
+    }
     let stepByID = Dictionary(uniqueKeysWithValues: steps.map { ($0.id, $0) })
 
     var inDegree: [UUID: Int] = Dictionary(uniqueKeysWithValues: steps.map { ($0.id, 0) })

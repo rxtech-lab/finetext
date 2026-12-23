@@ -55,6 +55,14 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
   }
 }
 
+/// Keep over-limit drafts available for inspection without feeding them to later steps.
+struct RewriteHistory: Codable, Sendable {
+  let original: String
+  let input: String?
+  let limit: Int
+  var attempts: [String] = []
+}
+
 /// Persistent output, status, job recovery identifiers, and usage metadata for one step in a `WorkflowRun`.
 @Model final class StepResult {
   var id = UUID()
@@ -68,6 +76,11 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
   var outputText = ""
   /// Review metadata stays separate from text passed to other steps and Composer.
   var correctionMarkup: String?
+  private var rewriteHistoryData: Data?
+  var rewriteHistory: RewriteHistory? {
+    get { rewriteHistoryData.flatMap { try? JSONDecoder().decode(RewriteHistory.self, from: $0) } }
+    set { rewriteHistoryData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+  }
   /// Comma-separated UUIDs of `MediaAsset` items generated or attached by this step.
   var outputMediaAssetIDsRaw = ""
   var errorMessage: String?
@@ -104,6 +117,7 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
     outputText = ""
     outputMediaAssetIDs = []
     correctionMarkup = nil
+    rewriteHistory = nil
     errorMessage = nil
     progressFraction = nil
     progressLabel = nil

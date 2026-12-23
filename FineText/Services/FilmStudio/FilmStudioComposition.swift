@@ -148,16 +148,16 @@ struct FilmStudioComposition: Sendable {
 }
 
 extension FilmStudioComposition {
-  /// Never cut off speech. The requested duration is a target when narration runs longer.
-  mutating func fit(narration duration: Double) throws {
+  /// Leave one beat after speech. A custom target can shrink as well as grow.
+  mutating func fit(narration duration: Double, followVoice: Bool = false) throws {
     guard duration >= 0, let required = Int(exactly: (duration + 1).rounded(.up)),
           VideoLength.validSeconds.contains(required) else {
       throw FilmStudioError.toolError("Invalid narration duration.")
     }
-    seconds = max(seconds, required)
+    seconds = followVoice && duration > 0 ? required : max(seconds, required)
   }
 
-  mutating func applyAutomaticLength(_ plan: FilmProductionPlan) throws {
+  mutating func applyPlannedLength(_ plan: FilmProductionPlan) throws {
     guard let duration = plan.durationSeconds, VideoLength.validSeconds.contains(duration) else {
       throw FilmStudioError.invalidComposition("Return durationSeconds as a positive whole number of seconds.")
     }
@@ -165,9 +165,9 @@ extension FilmStudioComposition {
   }
 
   /// Write the script and score before the picture, so the animation can follow real audio timing.
-  func productionPrompt(narration: Bool, music: Bool, automaticLength: Bool) -> String {
+  func productionPrompt(narration: Bool, music: Bool, length: VideoLength) -> String {
     var fields = [#""concept": "One paragraph on the visual idea, palette, type style and how shared objects move from scene to scene.""#]
-    if automaticLength {
+    if length == .auto || length == .custom {
       fields.append(#""durationSeconds": positive integer"#)
     }
     if narration {
@@ -175,12 +175,22 @@ extension FilmStudioComposition {
       fields.append(#""voice": "tone, pace, emotion and pauses for the voice actor""#)
     }
     if music { fields.append(#""music": "instrumental score prompt: genre, instruments, tempo in BPM, mood and arc""#) }
-    let timing = automaticLength
-      ? "Choose the film duration in whole seconds based on the source, creative direction and natural pacing. Allow time to read the text and hear any narration."
-      : "You are directing a film of about \(seconds)s."
-    let limit = automaticLength
-      ? "It must fit your chosen duration at a natural speaking pace."
-      : "It must fit \(seconds) seconds when spoken: at most \(Int(Double(seconds) * 2.3)) words, or \(seconds * 4) characters for Chinese, Japanese or Korean."
+    let timing: String
+    let limit: String
+    switch length {
+    case .custom:
+      timing = """
+      Aim for about \(seconds) seconds. This is a flexible target. Choose durationSeconds near it at a natural pace. \
+      Finish sooner if the material runs out, or go longer to finish an idea. Never pad, repeat, rush or cut off content to hit the target.
+      """
+      limit = "Write for your chosen duration at a natural speaking pace. The final edit will follow the recording."
+    case .auto:
+      timing = "Choose the film duration in whole seconds based on the source, creative direction and natural pacing. Allow time to read the text and hear any narration."
+      limit = "It must fit your chosen duration at a natural speaking pace."
+    default:
+      timing = "You are directing a film of about \(seconds)s."
+      limit = "It must fit \(seconds) seconds when spoken: at most \(Int(Double(seconds) * 2.3)) words, or \(seconds * 4) characters for Chinese, Japanese or Korean."
+    }
     return """
     \(timing) Plan its story and sound before any picture is made.
     Find the single most interesting idea in the source. Open with a hook, build with specific examples, end on a takeaway.

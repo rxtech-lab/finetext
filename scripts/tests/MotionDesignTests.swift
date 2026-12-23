@@ -42,7 +42,8 @@ enum MotionDesignTests {
                                      generator: @escaping @Sendable (String) async throws -> String = { _ in preconditionFailure("No complete file is needed") },
                                      designer: @escaping MotionDesigner) throws -> (WorkflowExecutionEngine, WorkflowRun, WorkflowStepDefinition) {
     let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
-      (try await generator(prompt), "director", nil)
+      if prompt.contains("before any picture is made") { return (#"{"durationSeconds":20}"#, "director", nil) }
+      return (try await generator(prompt), "director", nil)
     }, motionDesigner: designer, imageGenerator: { _, _, _ in nil })
     let store = StudioPersistence.makeContainer(simulatePersistentFailure: true)
     containers.append(store.container)
@@ -168,6 +169,7 @@ enum MotionDesignTests {
   @MainActor private static func verifySections(_ model: ModelRef) async throws {
     var step = WorkflowStepDefinition(kind: .generateVideo, modelRef: model, durationSeconds: 420, aspectRatio: "16:9")
     step.agentMotion = true
+    step.videoLength = .custom
     let script = (1...10).map { "Topic \(String(format: "%02d", $0))." }.joined(separator: " ")
     let film = try FilmStudioComposition(step: step, text: script)
     precondition(film.sectionCount == 10)
@@ -200,12 +202,18 @@ enum MotionDesignTests {
       await transport.setRejectFrame(false)
       let calls = Mutex<[Int]>([])
       let reviews = Mutex(0)
+      let plans = Mutex(0)
       let review: MotionDesigner = { session, turn, _ in
         precondition(turn.frames != nil && turn.prompt.contains("<Clip10 />"))
         reviews.withLock { $0 += 1 }
         return .init(text: "Done")
       }
       let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
+        if prompt.contains("before any picture is made") {
+          precondition(prompt.contains("Aim for about 420 seconds") && prompt.contains("flexible target"))
+          plans.withLock { $0 += 1 }
+          return (#"{"concept":"Paper city","durationSeconds":412}"#, "director", nil)
+        }
         guard let match = prompt.firstMatch(of: /Design clip (\d+) of 10/), let number = Int(match.1) else {
           preconditionFailure("Never request a second full-length design")
         }
@@ -223,9 +231,12 @@ enum MotionDesignTests {
       let output = try await executor.execute(input)
       precondition(output.mediaAssets.last?.filmStudioAssetID == "remotion:item")
       precondition(calls.withLock { $0 } == [1, 2, 2] + Array(2...10))
+      precondition(plans.withLock { $0 } == 1 && step.videoSeconds == 420)
       precondition(reviews.withLock { $0 } == (withReview ? 1 : 0))
-      check(await transport.checkedFrames == (0..<10).map { ($0 * 1260)...(($0 + 1) * 1260 - 1) })
-      check(await transport.clips == ["remotion:item 0-420"])
+      let boundaries = (0...10).map { ($0 * 412 / 10) * 30 }
+      let expected = (0..<10).map { boundaries[$0]...(boundaries[$0 + 1] - 1) }
+      check(await transport.checkedFrames == expected)
+      check(await transport.clips == ["remotion:item 0-412"])
       check(await transport.generated.isEmpty, "Extra design calls must not submit paid media jobs")
     }
     print("PASS: seven-minute design in ten timed clips, independent generation, retry, frame checks, cutaways and one export")

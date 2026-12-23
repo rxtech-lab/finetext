@@ -246,11 +246,14 @@ struct TemporaryBranchOverride: Codable, Hashable, Identifiable, Sendable {
   var languageCode: String?
   var customInstructions: String
   var includeMedia: Bool
+  var wordLimit: Int?
 
-  init(platform: PublishingPlatform, languageCode: String? = nil, customInstructions: String = "", includeMedia: Bool = false) {
+  init(platform: PublishingPlatform, languageCode: String? = nil, customInstructions: String = "", includeMedia: Bool = false,
+       wordLimit: Int? = nil) {
     self.platform = platform
     self.languageCode = languageCode
     self.customInstructions = customInstructions
     self.includeMedia = includeMedia
+    self.wordLimit = wordLimit
   }
 }

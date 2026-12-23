@@ -101,7 +101,10 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     Wait for each edit to finish. Call render_video once as the last tool of the turn.
     - Attached frames show the video as it was last rendered. Look at them before judging layout or colour.
     - Do what was asked and keep everything else the same. If a request is ambiguous in a way that changes the result, call ask_user with 2-4 options.
-    - For long videos, preserve the timed clip boundaries. When asked for new visuals, design and edit one clip at a time. \
+    - When get_video includes target_duration_seconds, aim near it for timing changes or a redesign. \
+    Finish earlier or later for natural pacing. Never pad, repeat or cut off speech just to match it. \
+    Set duration_seconds to the actual end of the scenes. Leave timing alone for unrelated edits.
+    - For long videos, preserve the clip boundaries unless retiming. When asked for new visuals, design and edit one clip at a time. \
     Draw each passage separately instead of repeating a previous clip.
     - set_narration and set_music generate new audio with Film Studio credits. Only call them when the user asks to change the voice, script or music. \
     After changing narration, retime the scenes to its new length.
@@ -223,9 +226,13 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
       value["direction"] = clip.brief
       return value
     }
-    return ["source": MotionSource.body(film.source), "width": film.width, "height": film.height, "fps": film.fps,
-            "duration_seconds": film.seconds, "narration": describe(.narration), "music": describe(.music),
-            "original_brief": step?.instructions ?? ""]
+    var details: [String: Any] = [
+      "source": MotionSource.body(film.source), "width": film.width, "height": film.height, "fps": film.fps,
+      "duration_seconds": film.seconds, "narration": describe(.narration), "music": describe(.music),
+      "original_brief": step?.instructions ?? ""
+    ]
+    if let step, step.kind == .generateVideo, step.videoLength == .custom { details["target_duration_seconds"] = step.videoSeconds }
+    return details
   }
 
   private func edit(seconds: Double?, _ change: (String) throws -> String) async throws -> [String: Any] {
@@ -273,7 +280,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     hasUnrenderedChanges = true
     await loadPreview()
     return ["duration_seconds": take.durationSeconds ?? 0, "film_duration_seconds": film.seconds,
-            "next": "Adjust the film length if the narration is longer, then call render_video."]
+            "next": "Retime the scenes and film length to fit the narration, then call render_video."]
   }
 
   private static let queued = ["status": "queued", "next": "End this turn. FineText will report the result. Do not poll or retry."]
