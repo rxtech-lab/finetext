@@ -86,6 +86,18 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     stepResults.filter { $0.state == .failed && canRerunStep($0.stepID) }
   }
 
+  enum SavedRunAvailability {
+    case unavailable, confirmVersion, ready
+  }
+
+  /// A newer flow can coexist with the frozen steps of an unfinished run.
+  func savedRunAvailability(
+    currentVersion: Int, hasUnsavedChanges: Bool, isExecuting: Bool, storageHealth: StorageHealth
+  ) -> SavedRunAvailability {
+    guard !isExecuting, storageHealth.isPersistent else { return .unavailable }
+    return hasUnsavedChanges || workflowVersionNumber != currentVersion ? .confirmVersion : .ready
+  }
+
   /// Reruns start with saved input and never restart earlier prerequisites.
   func canRerunStep(_ id: UUID) -> Bool {
     guard let target = result(for: id), activeSteps.contains(where: { $0.id == id }),

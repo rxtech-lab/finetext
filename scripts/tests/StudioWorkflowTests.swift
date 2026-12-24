@@ -2588,6 +2588,25 @@ actor SendCounter {
     precondition(ordered.result(for: compose.id)?.state == .outdated && ordered.status == .failed)
     precondition(ordered.canRerunStep(independent.id) && !ordered.canRerunStep(compose.id))
     await executor.setOffline(nil)
+    // A stopped run can have failures alongside successful, independent steps.
+    ordered.status = .stopped
+    let version = ordered.workflowVersionNumber
+    precondition(ordered.retryableFailures.map(\.stepID) == [rewrite.id])
+    precondition(ordered.savedRunAvailability(currentVersion: version, hasUnsavedChanges: false,
+      isExecuting: false, storageHealth: .persistent) == .ready)
+    precondition(ordered.savedRunAvailability(currentVersion: version + 1, hasUnsavedChanges: false,
+      isExecuting: false, storageHealth: .persistent) == .confirmVersion)
+    precondition(ordered.savedRunAvailability(currentVersion: version, hasUnsavedChanges: true,
+      isExecuting: false, storageHealth: .persistent) == .confirmVersion)
+    precondition(ordered.savedRunAvailability(currentVersion: version + 1, hasUnsavedChanges: false,
+      isExecuting: true, storageHealth: .persistent) == .unavailable)
+    precondition(ordered.savedRunAvailability(currentVersion: version, hasUnsavedChanges: true,
+      isExecuting: false, storageHealth: .temporary(reason: "Offline")) == .unavailable)
+    let resumeStart = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: "Changed", storageHealth: .persistent, scope: .resume)
+    let resumed = await executor.executedStepIDs.dropFirst(resumeStart)
+    precondition(Array(resumed) == [rewrite.id, compose.id])
+    precondition(ordered.status == .completed && ordered.workflowVersionNumber == version)
     let moved = WorkflowGraphBuilder.reorderedGroup(moving: finish.id, to: rewrite, in: mixed)!
     precondition(moved.map(\.id) == [finish.id, rewrite.id, compose.id, independent.id])
     precondition(moved.map(\.orderIndex) == [0, 1, 2, 3])
