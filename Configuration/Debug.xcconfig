@@ -9,3 +9,7 @@ OAUTH_BROKER_BASE_URL = http:/$()/localhost:3000
 // Passkeys need the associated-domains entitlement; automatic Debug signing provides its profile.
 FLOWCY_PASSKEYS_ENABLED = YES
 FINETEXT_ENTITLEMENTS = Configuration/FineText-Debug.entitlements
+// Debug and Release use the same iCloud database, because they open the same local store.
+// Override with Development only to create record types (see README).
+ICLOUD_ENVIRONMENT = Production
+PUSH_ENVIRONMENT = development

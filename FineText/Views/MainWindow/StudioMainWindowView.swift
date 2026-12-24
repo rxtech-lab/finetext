@@ -195,15 +195,16 @@ struct StudioMainWindowView: View {
   }
 
   private var storageHealthBadge: some View {
-    HStack(spacing: 5) {
-      Image(systemName: studio.storageHealth.isPersistent ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-        .foregroundStyle(studio.storageHealth.isPersistent ? .green : .orange)
+    let sync = CloudSync.shared, persistent = studio.storageHealth.isPersistent
+    return HStack(spacing: 5) {
+      Image(systemName: persistent ? sync.symbolName : "exclamationmark.triangle.fill")
+        .foregroundStyle(persistent && !sync.hasFailed ? .green : .orange)
         .font(.caption)
-      Text(studio.storageHealth.statusLabel)
+      Text(persistent ? sync.title : studio.storageHealth.statusLabel)
         .font(.caption)
         .foregroundStyle(.secondary)
     }
-    .help(studio.storageHealth.isPersistent ? "All drafts, flows, and analytics snapshots are saved locally." : "Temporary in-memory session.")
+    .help(persistent ? sync.detail : "Temporary in-memory session.")
   }
 }
 

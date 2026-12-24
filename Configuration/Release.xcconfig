@@ -5,6 +5,11 @@ PRESETS_URL = https:/$()/finetext.app/api/presets
 // Companion OAuth broker for confidential-client platforms (Meta, LinkedIn, TikTok).
 OAUTH_BROKER_BASE_URL = https:/$()/finetext.app
 #include "../Generated/OAuth.xcconfig"
-// Release is signed without a provisioning profile, so it cannot carry associated domains (no passkeys).
+// Without a provisioning profile, Release cannot carry associated domains (no passkeys) or iCloud.
+// The release workflow switches to FineText-iCloud.entitlements when it has a profile.
 FLOWCY_PASSKEYS_ENABLED = NO
 FINETEXT_ENTITLEMENTS = Configuration/FineText.entitlements
+// Debug and Release use the same iCloud database, because they open the same local store.
+// Override with Development only to create record types (see README).
+ICLOUD_ENVIRONMENT = Production
+PUSH_ENVIRONMENT = production

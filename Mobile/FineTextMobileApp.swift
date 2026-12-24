@@ -10,6 +10,7 @@ struct FineTextMobileApp: App {
   init() {
     let workspace = StudioPersistence.openWorkspace(for: .current)
     let studio = MobileStudio(context: workspace.container.mainContext, storageHealth: workspace.health, feedback: Feedback())
+    if workspace.syncs { CloudSync.shared.start(context: workspace.container.mainContext) { studio.reloadAll() } }
     let chat = StudioAgentChat(studio: studio, providers: studio.providers)
     #if DEBUG
     if ProcessInfo.processInfo.arguments.contains("-FineTextAgentPreview") { chat.seedPreviewTranscript(includeQuestion: false) }
@@ -154,7 +155,9 @@ private struct MobileWorkspace: View {
           if FineTextSession.current != .normal {
             Label("Demo session", systemImage: "rectangle.dashed")
           } else {
-            Label(health.statusLabel, systemImage: health.isPersistent ? "checkmark.circle" : "exclamationmark.triangle")
+            let sync = CloudSync.shared
+            Label(health.isPersistent ? sync.title : health.statusLabel,
+                  systemImage: health.isPersistent ? sync.symbolName : "exclamationmark.triangle")
           }
           Spacer()
           Button("Settings", systemImage: "gearshape") { settings = true }

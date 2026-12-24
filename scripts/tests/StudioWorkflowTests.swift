@@ -2771,6 +2771,7 @@ actor SendCounter {
     try await verifyRewriteDestinations(in: tempDir)
     try await PostContentTests.run(in: tempDir)
     try await DraftImprovementTests.run(in: tempDir)
+    try DraftSyncTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)
     try await verifyAddedSteps(in: tempDir)
     try await verifyRunControls(in: tempDir)

@@ -92,7 +92,22 @@ FineText runs a local [MCP](https://modelcontextprotocol.io) server so other app
 
 ## iPhone and iPad
 
-Run `xcodegen generate`, open `FineText.xcodeproj` and select **FineTextMobile** with an iOS or iPadOS 26 or later destination. [Mobile/](Mobile/) contains the SwiftUI workspace. It uses the same SwiftData schema, Markdown parser, workflow engine and publishing services as the Mac app. Each installation stores its workspace locally. There is no cross-device sync.
+Run `xcodegen generate`, open `FineText.xcodeproj` and select **FineTextMobile** with an iOS or iPadOS 26 or later destination. [Mobile/](Mobile/) contains the SwiftUI workspace. It uses the same SwiftData schema, Markdown parser, workflow engine and publishing services as the Mac app. Drafts and flows sync with the Mac app through iCloud.
+
+### iCloud sync
+
+Drafts, their version history and inline images, and flows live in `FineText/Drafts.store`, which SwiftData mirrors to the private database of `iCloud.app.rxlab.finetext`. Media Library, publishing accounts, flow runs, posts, insights and Quick Edit history stay in the local store. Sync needs the same Apple Account on each device. Without one, everything keeps working on the device. If two devices edit the same draft while offline, the last change to reach iCloud wins. Versions saved on both are kept and renumbered.
+
+The first launch copies existing drafts and flows into the new store and keeps the original files in `FineText/Drafts.before-icloud`. Demo, empty and unsigned Mac sessions never connect to iCloud.
+
+Debug and Release both use the Production database, so its record types must be deployed first. Repeat this after changing a synced model:
+
+1. Build with `ICLOUD_ENVIRONMENT=Development` and automatic signing, then run the executable with `-FineTextInitializeCloudSchema`. It uses a disposable store and quits.
+2. In [CloudKit Console](https://icloud.developer.apple.com), choose **Deploy Schema Changes** for the container.
+
+For Mac releases, create a Developer ID provisioning profile for `app.rxlab.finetext` with iCloud and push notifications. Save it as the `MACOS_PROVISIONING_PROFILE_BASE64` repository secret. Releases built without it save drafts and flows on the Mac only.
+
+### Using the app
 
 **Drafts → New Draft** opens a full-page editor. The formatting toolbar sits above the text on iPad and above the keyboard on iPhone. Markdown shortcuts such as `# ` and `**bold**` format as you type. **Flow** and **Assistant** open beside the editor on iPad and as sheets on iPhone.
 

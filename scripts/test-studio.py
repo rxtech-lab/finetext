@@ -92,6 +92,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Models/ContentDraft.swift',
         'FineText/Models/DraftReference.swift',
         'FineText/Models/DraftVersion.swift',
+        'FineText/Models/DraftImage.swift',
         'FineText/Models/DraftEditing.swift',
         'FineText/Models/TextDiff.swift',
         'FineText/Models/AgentChatSession.swift',
@@ -110,6 +111,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Models/InsightReport.swift',
         'FineText/Models/StudioPersistence.swift',
         'FineText/Models/WhatsNewFeature.swift',
+        'FineText/Services/CloudSync.swift',
         'FineText/Services/Workflow/StarterFlows.swift',
         'FineText/Services/Workflow/WorkflowGraphValidator.swift',
         'FineText/Services/Workflow/WorkflowExecutionEngine.swift',
@@ -147,6 +149,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'scripts/tests/MotionDesignTests.swift',
         'scripts/tests/PostContentTests.swift',
         'scripts/tests/DraftImprovementTests.swift',
+        'scripts/tests/DraftSyncTests.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
     swiftc = ['swiftc', '-swift-version', '6', '-strict-concurrency=complete',

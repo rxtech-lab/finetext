@@ -33,14 +33,34 @@ import UniformTypeIdentifiers
     if files.isEmpty {
       return (try? PropertyListDecoder().decode([String: Data].self, from: inlineImagesData)) ?? [:]
     }
-    return files.compactMapValues { try? Data(contentsOf: $0) }
+    var images = files.compactMapValues { try? Data(contentsOf: $0) }
+    guard images.count < files.count, let modelContext else { return images }
+    // Added on another device. Keep a local copy like the ones added here.
+    for stored in storedImages(in: modelContext) {
+      let key = stored.id.uuidString
+      guard images[key] == nil, let file = files[key], let data = stored.data else { continue }
+      images[key] = data
+      try? FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
+      try? data.write(to: file, options: .atomic)
+    }
+    return images
+  }
+
+  /// Adds the images iCloud doesn't have yet.
+  func storeImages(_ images: [String: Data], in context: ModelContext) {
+    let stored = Set(storedImages(in: context).map(\.id))
+    for (key, data) in images {
+      guard let id = UUID(uuidString: key), !stored.contains(id) else { continue }
+      context.insert(DraftImage(id: id, draftID: self.id, data: data))
+    }
   }
 
   /// Called only when attachments change. Never discard a paste if the media folder is unavailable.
   func replaceInlineImages(_ images: [String: Data]) {
     let previous = imageFiles
     // A saved version may still show an image that the current text doesn't.
-    let saved = modelContext.map { versions(in: $0).map(\.text) } ?? []
+    // The current text may show one that hasn't arrived from iCloud.
+    let saved = [originalText] + (modelContext.map { versions(in: $0).map(\.text) } ?? [])
     let kept = Set(previous.keys.filter { key in
       images[key] == nil && saved.contains { $0.contains(DraftImageReference.marker(key)) }
     })
@@ -63,13 +83,16 @@ import UniformTypeIdentifiers
       }
       for key in kept { extensions[key] = previous[key]?.pathExtension }
       inlineImagesData = extensions.isEmpty ? nil : try PropertyListEncoder().encode(extensions)
+      if let modelContext { storeImages(images, in: modelContext) }
     } catch {
       inlineImagesData = try? PropertyListEncoder().encode(images)
     }
 
     // Undo keeps the original bytes in the attachment. Only unlink after the new draft is durable.
     let removed = previous.filter { images[$0.key] == nil && !kept.contains($0.key) }
-    guard !removed.isEmpty, let modelContext, (try? modelContext.save()) != nil else { return }
+    guard !removed.isEmpty, let modelContext else { return }
+    for stored in storedImages(in: modelContext) where removed[stored.id.uuidString] != nil { modelContext.delete(stored) }
+    guard (try? modelContext.save()) != nil else { return }
     for file in removed.values { try? FileManager.default.removeItem(at: file) }
   }
 
