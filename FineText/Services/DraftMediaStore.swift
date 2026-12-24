@@ -134,7 +134,7 @@ struct FlowcyImages: Sendable {
   }
 }
 
-struct DraftVideoOptions: Sendable {
+struct DraftVideoOptions: Codable, Equatable, Sendable {
   var timingModel: ModelRef?
   var narration = false
   var music = false
@@ -142,6 +142,63 @@ struct DraftVideoOptions: Sendable {
   var style = ""
   var speechProvider: String?
   var musicModel: String?
+}
+
+/// What the Add Media sheet was last set to. The prompt belongs to one item, so it isn't kept.
+struct DraftMediaChoices: Codable, Equatable, Sendable {
+  // Raw values are saved. Change the titles instead.
+  enum Engine: String, Codable, Sendable {
+    case flowcy, codex, model, studioImage, studioVideo, motion, template
+
+    var title: String {
+      switch self {
+      case .flowcy: "Flowcy"
+      case .codex: "Codex"
+      case .model: "Another provider"
+      case .studioImage: "Film Studio"
+      case .studioVideo: "Film Studio video model"
+      case .motion: "Motion Video"
+      case .template: "Film Studio template"
+      }
+    }
+  }
+  enum Length: Codable, Hashable, Sendable { case auto, preset(Int), custom }
+
+  var video = false
+  /// Nil until someone picks one, so the defaults can still follow the account.
+  var imageEngine: Engine?
+  var videoEngine: Engine?
+  var imageModel: ModelRef?
+  var imageID: String?
+  var videoID: String?
+  var designModel: ModelRef?
+  var imageRatio = "16:9"
+  var videoRatio = "16:9"
+  var motionLength = Length.auto
+  var templateLength = Length.preset(8)
+  var customLength = "2:00"
+  var modelSeconds = 8
+  var useDraftMedia = true
+  var options = DraftVideoOptions(narration: true, music: true)
+
+  static func load(from store: UserDefaults = DefaultsKey.store) -> Self {
+    store.data(forKey: DefaultsKey.draftMediaChoices).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
+  }
+
+  func save(to store: UserDefaults = DefaultsKey.store) {
+    store.set(try? JSONEncoder().encode(self), forKey: DefaultsKey.draftMediaChoices)
+  }
+
+  // Video models only make landscape and portrait, and each has its own durations.
+  // Adjust what is used and keep the saved choice for the engines that support it.
+  func ratio(for engine: Engine, video: Bool) -> String {
+    guard video else { return imageRatio }
+    return engine == .studioVideo && videoRatio == "1:1" ? "16:9" : videoRatio
+  }
+
+  func seconds(for modelID: String) -> Int {
+    FilmGenerationModel.durations(for: modelID).contains(modelSeconds) ? modelSeconds : 8
+  }
 }
 
 /// A local movie or a live composition with its editable Film Studio project.

@@ -9,16 +9,25 @@ import VideoEditorUI
 /// New drafts replace the picture in place and keep the playhead.
 struct FilmPreviewView: View {
   let film: FilmPreview
+  /// A simple player for a draft, without the editing viewer and its timeline.
   var inline = false
+  /// A still to show until the animation is ready.
+  var poster: Data?
+  /// An inline player pauses while something covers it.
+  var paused = false
   @State private var model = FilmPreviewModel()
 
   var body: some View {
     Group {
       if inline {
-        SequenceViewerView(controller: model.transport, fps: film.fps, stage: AnyView(stage), showsScrubber: true)
+        InlineFilmPlayer(model: model, poster: poster, fps: film.fps, hasSound: film.clips.contains { $0.lane != .animation }) { stage }
           .onChange(of: model.transport.duration > 0 && !model.transport.isLoading, initial: true) {
-            if model.transport.duration > 0 && !model.transport.isLoading { model.transport.play() }
+            // Every new draft loads again. Start only once, so a later draft never undoes a pause.
+            guard !model.started, model.transport.duration > 0, !model.transport.isLoading else { return }
+            model.started = true
+            if !paused { model.transport.play() }
           }
+          .onChange(of: paused) { if paused { model.transport.pause() } }
       } else {
         VSplitView {
           SequenceViewerView(controller: model.transport, fps: film.fps, stage: AnyView(stage))
@@ -66,8 +75,12 @@ struct FilmPreviewView: View {
   private(set) var media = FilmMediaResolver(files: [:])
   private(set) var player = MotionPlayer(configuration: .init(scale: 1, backend: .gpu, cacheBytes: 96 << 20))
   private(set) var project: [String: String]?
+  /// False until the first draft has compiled or failed.
+  private(set) var settled = false
   /// Why the newest draft can't be shown. The last working picture stays on screen.
   var problem: String?
+  /// True once an inline player has started by itself.
+  @ObservationIgnored var started = false
   @ObservationIgnored private var film: FilmPreview?
   @ObservationIgnored private var ids: [String: UUID] = [:]
 
@@ -124,6 +137,7 @@ struct FilmPreviewView: View {
     }
     if let failure {
       problem = "This draft can’t be previewed. " + (failure.split(separator: "\n").first.map(String.init) ?? "")
+      settled = true
       // Let the sound play on. The label explains the missing or older picture.
       playback.received(type: "ready")
       return
@@ -131,6 +145,7 @@ struct FilmPreviewView: View {
     player.pause()
     player = next
     problem = nil
+    settled = true
     playback.received(type: "ready")
     follow(playback.command)
   }
@@ -166,6 +181,122 @@ private extension FilmPreview.Lane {
     case .narration: "Narration"
     case .music: "Music"
     }
+  }
+}
+
+/// Plays like the system video player: click the picture to play or pause, and move the pointer to show the controls.
+private struct InlineFilmPlayer<Stage: View>: View {
+  let model: FilmPreviewModel
+  let poster: Data?
+  let fps: Int
+  let hasSound: Bool
+  @ViewBuilder let stage: Stage
+
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var awake = false
+  @State private var movements = 0
+  @State private var scrubbing = false
+
+  private var transport: TimelinePlayerController { model.transport }
+  private var failed: Bool { model.preview.lastError != nil || transport.lastError != nil }
+  /// The timeline has no picture at its very end, so stop just inside the last frame.
+  /// It's close enough to the end that Play starts over.
+  private var end: Double { max(0, transport.duration - 0.25 / Double(max(1, fps))) }
+  private var showsControls: Bool { awake || scrubbing || voiceOver || !transport.isPlaying }
+
+  var body: some View {
+    stage
+      .overlay {
+        if !model.settled && !failed {
+          Color.black
+            .overlay {
+              if let poster, let image = NSImage(data: poster) { Image(nsImage: image).resizable().scaledToFit() }
+            }
+            .overlay { ProgressView().controlSize(.regular).accessibilityLabel("Loading video") }
+        }
+      }
+      .overlay {
+        if let error = transport.lastError {
+          Label(error, systemImage: "exclamationmark.triangle.fill").font(.callout).lineLimit(3)
+            .padding(10).background(.regularMaterial, in: .rect(cornerRadius: 8)).padding()
+        }
+      }
+      .contentShape(Rectangle())
+      .onTapGesture { transport.togglePlay() }
+      .overlay(alignment: .bottom) {
+        InlineFilmControls(transport: transport, end: end, hasSound: hasSound, scrubbing: $scrubbing)
+          .padding(10)
+          .opacity(showsControls && model.settled ? 1 : 0)
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: showsControls)
+      }
+      .onChange(of: transport.isPlaying) {
+        if !transport.isPlaying && transport.currentTime > end { transport.seek(to: end) }
+      }
+      .onContinuousHover { phase in
+        if case .active = phase { awake = true; movements += 1 } else { awake = false }
+      }
+      .task(id: movements) {
+        do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
+        awake = false
+      }
+  }
+}
+
+private struct InlineFilmControls: View {
+  let transport: TimelinePlayerController
+  let end: Double
+  let hasSound: Bool
+  @Binding var scrubbing: Bool
+  @State private var muted = false
+  @State private var resumes = false
+
+  var body: some View {
+    let time = transport.currentTime >= end ? transport.duration : transport.currentTime
+    HStack(spacing: 10) {
+      Button(transport.isPlaying ? "Pause" : "Play", systemImage: transport.isPlaying ? "pause.fill" : "play.fill") {
+        transport.togglePlay()
+      }
+      .font(.system(size: 15)).frame(width: 20)
+      .help(transport.isPlaying ? "Pause" : "Play")
+      Text(Self.clock(time))
+      Slider(value: Binding(get: { time }, set: { transport.seek(to: min($0, end)) }), in: 0...max(transport.duration, 0.001)) { editing in
+        scrubbing = editing
+        if editing {
+          resumes = transport.isPlaying
+          transport.pause()
+        } else if resumes {
+          resumes = false
+          transport.play()
+        }
+      }
+      .controlSize(.mini)
+      .accessibilityLabel("Playback position")
+      .accessibilityValue(Self.clock(time))
+      Text("-" + Self.clock(transport.duration.rounded(.down) - time.rounded(.down)))
+      if hasSound {
+        Button(muted ? "Unmute" : "Mute", systemImage: muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
+          muted.toggle()
+          transport.player.isMuted = muted
+        }
+        .frame(width: 20)
+        .help(muted ? "Unmute" : "Mute")
+      }
+    }
+    .labelStyle(.iconOnly).buttonStyle(.plain)
+    .font(.caption.monospacedDigit())
+    .padding(.horizontal, 14).frame(height: 36)
+    .frame(maxWidth: 480)
+    .background(.regularMaterial, in: Capsule())
+    .contentShape(Capsule())
+    // A near miss on a control shouldn't play or pause the picture behind it.
+    .onTapGesture {}
+    .disabled(transport.duration <= 0)
+    .environment(\.colorScheme, .dark)
+  }
+
+  private static func clock(_ seconds: Double) -> String {
+    Duration.seconds(max(0, seconds).rounded(.down)).formatted(.time(pattern: .minuteSecond))
   }
 }
 

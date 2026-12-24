@@ -545,7 +545,8 @@ private struct InlineFormattingToolbar: View {
         Image(systemName: "photo.badge.plus").font(.system(size: 13, weight: .medium))
       }
       toolbarToggle(active: false, help: "Generate a video from this selection", accessibility: "Generate video from selection") {
-        controller.openMedia(.generate, video: true, motion: true, usingSelection: true)
+        // Suggest Motion Video until someone picks another engine.
+        controller.openMedia(.generate, video: true, motion: DraftMediaChoices.load().videoEngine == nil, usingSelection: true)
       } label: {
         Image(systemName: "video.badge.plus").font(.system(size: 13, weight: .medium))
       }
@@ -1051,6 +1052,13 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
     }
   }
 
+  // AppKit moves the first line back to the top, which would push media waiting above it out of view.
+  override var textContainerOrigin: NSPoint {
+    var origin = super.textContainerOrigin
+    if pendingMedia.contains(where: { $0.rootView.job.anchor.location == 0 }) { origin.y = textContainerInset.height }
+    return origin
+  }
+
   private func refreshMediaLayout() {
     layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: string.utf16.count),
                                     actualCharacterRange: nil)
@@ -1169,7 +1177,10 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
       nextY[top] = y + slotHeight(for: job, in: container)
     }
     // The last line has no following glyph to extend the scrollable area.
-    let height = (nextY.values.max() ?? 0) + 2 * origin.y
+    var bottom = nextY.values.max() ?? 0
+    // AppKit measures the text without the space held above its first line.
+    if nextY[0] != nil { bottom = max(bottom, manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY) }
+    let height = bottom + 2 * origin.y
     if minSize.height != height {
       minSize.height = height
       sizeToFit()

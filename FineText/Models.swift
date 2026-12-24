@@ -335,6 +335,7 @@ enum DefaultsKey {
   static let providers = "providers"
   static let modelCache = "modelCache"
   static let preferences = "preferences"
+  static let draftMediaChoices = "draftMediaChoices"
   static let localModels = "localModels"
   static let settingsTab = "settingsTab"
   static let analyticsEnabled = "analyticsEnabled"

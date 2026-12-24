@@ -347,6 +347,42 @@ extension DraftBlockTests {
     print("PASS: Inline playback follows the clicked video, stops on deletion, switching or close")
   }
 
+  static func checkMediaChoices() {
+    let suite = "finetext-media-choices-" + UUID().uuidString
+    let store = UserDefaults(suiteName: suite)!
+    defer { store.removePersistentDomain(forName: suite) }
+    precondition(DraftMediaChoices.load(from: store) == DraftMediaChoices())
+
+    var choices = DraftMediaChoices()
+    choices.video = true
+    choices.imageEngine = .model
+    choices.videoEngine = .studioVideo
+    choices.imageModel = ModelRef(providerID: UUID(), modelID: "image")
+    choices.videoID = "gemini-omni-1.1-flash"
+    choices.designModel = ModelRef(providerID: UUID(), modelID: "design")
+    choices.videoRatio = "1:1"
+    choices.motionLength = .custom
+    choices.templateLength = .preset(30)
+    choices.customLength = "1:15"
+    choices.modelSeconds = 10
+    choices.useDraftMedia = false
+    choices.options.narration = false
+    choices.options.language = "ja"
+    choices.options.style = "Watercolor"
+    choices.save(to: store)
+    let saved = DraftMediaChoices.load(from: store)
+    precondition(saved == choices)
+
+    // A choice one engine can't use is adjusted there and kept for the others.
+    precondition(saved.ratio(for: .studioVideo, video: true) == "16:9" && saved.ratio(for: .motion, video: true) == "1:1")
+    precondition(saved.ratio(for: .flowcy, video: false) == "16:9")
+    precondition(saved.seconds(for: "gemini-omni-1.1-flash") == 10 && saved.seconds(for: "veo-3") == 8)
+
+    store.set(Data("{}".utf8), forKey: DefaultsKey.draftMediaChoices)
+    precondition(DraftMediaChoices.load(from: store) == DraftMediaChoices())
+    print("PASS: Add Media remembers its last choices and adjusts ones an engine can't use")
+  }
+
   static func checkMediaPlaceholders() {
     let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
     let storage = editor.textStorage!
@@ -420,10 +456,19 @@ extension DraftBlockTests {
       precondition(lastLine() == below && layout.attachmentSize(forGlyphAt: 6) == frame.size)
       precondition(layout.lineFragmentUsedRect(forGlyphAt: 6, effectiveRange: nil).minY == frame.minY)
     }
+    // Media before the first line must stay in view and push the text down.
+    storage.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: markdown))
+    let top = job(0)
+    editor.showPendingMedia([top])
+    let firstLine = layout.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: nil).minY + editor.textContainerOrigin.y
+    precondition(placeholder(top).minY >= 0 && firstLine >= placeholder(top).maxY)
+    precondition(editor.frame.height >= layout.usedRect(for: editor.textContainer!).maxY + editor.textContainerOrigin.y)
+    editor.showPendingMedia([])
     print("PASS: Image and video placeholders match final attachment heights and keep following text in place")
   }
 
   static func checkBackgroundMedia(_ png: Data, draft: ContentDraft, context: ModelContext) async throws {
+    checkMediaChoices()
     checkMediaPlaceholders()
     let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
     editor.isRichText = true

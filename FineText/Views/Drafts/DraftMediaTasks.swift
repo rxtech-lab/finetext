@@ -100,6 +100,19 @@ struct DraftMediaProgress: View {
 struct DraftVideoPlayer: View {
   let source: DraftVideoSource
   let close: () -> Void
+  private let motion: LiveMotion?
+  @State private var showsTimeline = false
+
+  init(source: DraftVideoSource, close: @escaping () -> Void) {
+    self.source = source
+    self.close = close
+    motion = if case .saved(let url, _) = source { LiveMotion(contentsOf: url) } else { nil }
+  }
+
+  /// Nil for a movie file, which has no separate tracks to show.
+  private var film: FilmPreview? {
+    if case .live(let job) = source { job.preview } else { motion?.film }
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -107,6 +120,11 @@ struct DraftVideoPlayer: View {
         Image(systemName: "film").foregroundStyle(.tint).accessibilityHidden(true)
         Text(source.title).font(.headline).lineLimit(1).help(source.title)
         Spacer()
+        if film != nil {
+          Button("Open timeline", systemImage: "slider.horizontal.below.rectangle") { showsTimeline = true }
+            .buttonStyle(.plain).labelStyle(.iconOnly).font(.title3)
+            .foregroundStyle(.secondary).help("Open timeline")
+        }
         Button("Close video", systemImage: "xmark.circle.fill", action: close)
           .buttonStyle(.plain).labelStyle(.iconOnly).font(.title3)
           .foregroundStyle(.secondary).help("Close video")
@@ -121,19 +139,39 @@ struct DraftVideoPlayer: View {
     }
     .padding([.horizontal, .bottom], DraftVideoCard.inset)
     .draftMediaCard()
+    .sheet(isPresented: $showsTimeline) {
+      // Read the film here, so a video that is still being made keeps updating.
+      if let film { DraftTimelineSheet(title: source.title, film: film) }
+    }
   }
 
   @ViewBuilder private var player: some View {
-    switch source {
-    case .live(let job):
-      if let film = job.preview { FilmPreviewView(film: film, inline: true) }
-    case .saved(let url, _):
-      if let motion = LiveMotion(contentsOf: url) {
-        FilmPreviewView(film: motion.film, inline: true)
-      } else {
-        VideoPlayback(url: url)
-      }
+    if let film {
+      FilmPreviewView(film: film, inline: true, poster: motion?.poster, paused: showsTimeline)
+    } else if case .saved(let url, _) = source {
+      VideoPlayback(url: url)
     }
+  }
+}
+
+/// Frame-by-frame controls and every track, away from the draft.
+private struct DraftTimelineSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  let film: FilmPreview
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text(title).font(.headline).lineLimit(1)
+        Spacer()
+        Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+      .padding()
+      Divider()
+      FilmPreviewView(film: film).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .frame(minWidth: 720, idealWidth: 960, maxWidth: .infinity, minHeight: 520, idealHeight: 680, maxHeight: .infinity)
   }
 }
 

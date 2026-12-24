@@ -11,51 +11,50 @@ struct DraftMediaSheet: View {
 
   @State private var source: DraftMediaRequest.Source
   @State private var prompt: String
-  @State private var ratio = "16:9"
+  @State private var choices: DraftMediaChoices
   @State private var video: Bool
   @State private var model: ModelRef?
-  @State private var imageEngine: Engine = .flowcy
+  @State private var imageEngine: Engine
   @State private var videoEngine: Engine
   @State private var imageModels: [FlowcyImages.Model] = []
   @State private var videoModels: [FilmGenerationModel] = []
-  @State private var imageID = ""
-  @State private var videoID = ""
-  private enum Length: Hashable { case auto, preset(Int), custom }
-  @State private var motionLength = Length.auto
-  @State private var templateLength = Length.preset(8)
-  @State private var customLength = "2:00"
-  @State private var modelSeconds = 8
-  @State private var useDraftMedia = true
-  @State private var designModel: ModelRef?
-  @State private var options = DraftVideoOptions(narration: true, music: true)
-  private var selectedDesigner: ModelRef? { designModel ?? studio.workspace.preferences.lastModel(.rewrite) }
+  private typealias Engine = DraftMediaChoices.Engine
+  private typealias Length = DraftMediaChoices.Length
+  private var options: DraftVideoOptions { choices.options }
+  private var selectedDesigner: ModelRef? { choices.designModel ?? studio.workspace.preferences.lastModel(.rewrite) }
   private var needsSound: Bool { options.narration || options.music }
   @State private var catalogError: String?
   @State private var refresh = 0
   @State private var signingIn = false
-
-  private enum Engine: String {
-    case flowcy = "Flowcy"
-    case codex = "Codex"
-    case model = "Another provider"
-    case studioImage = "Film Studio"
-    case studioVideo = "Film Studio video model"
-    case motion = "Motion Video"
-    case template = "Film Studio template"
-  }
 
   private var engine: Engine { video ? videoEngine : imageEngine }
   private var installed: Bool { FilmStudioInstallation.shared.installed }
   private var flowcy: FlowcyImages {
     FlowcyImages { [account = providers.flowcy] refresh in try await account.accessToken(forceRefresh: refresh) }
   }
-  private var imageModel: FlowcyImages.Model? { imageModels.first { $0.id == imageID } }
-  private var videoModel: FilmGenerationModel? { videoModels.first { $0.id == videoID } }
+  private var imageModel: FlowcyImages.Model? {
+    imageModels.first { $0.id == choices.imageID } ?? imageModels.first { $0.isDefault == true } ?? imageModels.first
+  }
+  private var videoModel: FilmGenerationModel? {
+    videoModels.first { $0.id == choices.videoID } ?? videoModels.first { $0.isDefault == true } ?? videoModels.first
+  }
+  private var videoID: String { videoModel?.id ?? choices.videoID ?? "" }
+  private var ratio: String { choices.ratio(for: engine, video: video) }
+  private var modelSeconds: Int { choices.seconds(for: videoID) }
+  private var engineChoice: Binding<Engine> {
+    Binding(get: { engine }, set: {
+      if video { videoEngine = $0; choices.videoEngine = $0 }
+      else { imageEngine = $0; choices.imageEngine = $0 }
+    })
+  }
+  private var ratioChoice: Binding<String> {
+    Binding(get: { ratio }, set: { if video { choices.videoRatio = $0 } else { choices.imageRatio = $0 } })
+  }
   private var modelDurations: [Int] { FilmGenerationModel.durations(for: videoID) }
   private var length: Length {
     switch videoEngine {
-    case .motion: motionLength
-    case .template: templateLength
+    case .motion: choices.motionLength
+    case .template: choices.templateLength
     default: .preset(modelSeconds)
     }
   }
@@ -63,7 +62,7 @@ struct DraftMediaSheet: View {
     switch length {
     case .auto: nil
     case .preset(let value): value
-    case .custom: VideoLength.parse(customLength)
+    case .custom: VideoLength.parse(choices.customLength)
     }
   }
   private var timingModel: ModelRef? {
@@ -81,7 +80,7 @@ struct DraftMediaSheet: View {
     case .motion:
       return installed && selectedDesigner.map(providers.isAvailable) == true && (!needsSound || providers.flowcy.isSignedIn)
     case .studioVideo:
-      return installed && providers.flowcy.isSignedIn && videoModel != nil && catalogError == nil && modelDurations.contains(modelSeconds)
+      return installed && providers.flowcy.isSignedIn && videoModel != nil && catalogError == nil
     }
   }
 
@@ -96,9 +95,14 @@ struct DraftMediaSheet: View {
     self.draft = draft
     self.request = request
     self.controller = controller
+    let saved = DraftMediaChoices.load()
+    _choices = State(initialValue: saved)
     _source = State(initialValue: request.source)
-    _video = State(initialValue: request.video)
-    _videoEngine = State(initialValue: request.motion ? .motion : .studioVideo)
+    // Commands that name a type win. Upload and Media Library don't name one for the Generate tab.
+    _video = State(initialValue: request.video || (request.source != .generate && saved.video))
+    _videoEngine = State(initialValue: request.motion ? .motion : saved.videoEngine ?? .studioVideo)
+    _imageEngine = State(initialValue: saved.imageEngine ?? .flowcy)
+    _model = State(initialValue: saved.imageModel)
     _prompt = State(initialValue: request.prompt)
   }
 
@@ -119,15 +123,18 @@ struct DraftMediaSheet: View {
     }
     .frame(minWidth: 560, idealWidth: 620, maxWidth: .infinity, minHeight: 510, idealHeight: 580, maxHeight: .infinity)
     .onAppear {
-      if let last = studio.workspace.preferences.lastModel(.image), providers.isAvailable(last) {
-        if providers.isCodex(last) { imageEngine = .codex }
-        else if !providers.isFlowcy(last) { imageEngine = .model; model = last }
-      } else if providers.codex != nil { imageEngine = .codex }
+      let last = studio.workspace.preferences.lastModel(.image).flatMap { providers.isAvailable($0) ? $0 : nil }
+      let other = last.flatMap { providers.isCodex($0) || providers.isFlowcy($0) ? nil : $0 }
+      if model == nil { model = other }
+      if choices.imageEngine == nil {
+        if other != nil { imageEngine = .model }
+        else if last.map(providers.isCodex) ?? (providers.codex != nil) { imageEngine = .codex }
+      }
       FilmStudioInstallation.shared.refresh()
     }
     .sheet(isPresented: $signingIn) { FlowcySignInSheet { refresh += 1 } }
-    .onChange(of: engine) { adjustFormat() }
-    .onChange(of: videoID) { adjustFormat() }
+    .onChange(of: video) { choices.video = video }
+    .onChange(of: choices) { choices.save() }
     .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.image, .movie]) { result in
       do { try load(result.get(), fromLibrary: false) }
       catch { failure = error.localizedDescription }
@@ -198,11 +205,6 @@ struct DraftMediaSheet: View {
     .padding(20)
   }
 
-  private func adjustFormat() {
-    if !modelDurations.contains(modelSeconds) { modelSeconds = 8 }
-    if engine == .studioVideo, ratio == "1:1" { ratio = "16:9" }
-  }
-
   private var generate: some View {
     Form {
       Section {
@@ -233,15 +235,15 @@ struct DraftMediaSheet: View {
         HStack {
           Text("Format")
           Spacer()
-          DraftFormatPicker(ratio: $ratio, allowsSquare: engine != .studioVideo)
+          DraftFormatPicker(ratio: ratioChoice, allowsSquare: engine != .studioVideo)
         }
         .accessibilityElement(children: .contain)
         if engine == .studioVideo {
-          Picker("Duration", selection: $modelSeconds) {
+          Picker("Duration", selection: Binding(get: { modelSeconds }, set: { choices.modelSeconds = $0 })) {
             ForEach(modelDurations, id: \.self) { Text("\($0)s").tag($0) }
           }
         } else if video {
-          Picker(selection: engine == .motion ? $motionLength : $templateLength) {
+          Picker(selection: engine == .motion ? $choices.motionLength : $choices.templateLength) {
             Text(VideoLength.auto.title).tag(Length.auto)
             ForEach([8, 15, 30, 60, 90], id: \.self) { Text("\($0)s").tag(Length.preset($0)) }
             Text(VideoLength.custom.title).tag(Length.custom)
@@ -254,9 +256,9 @@ struct DraftMediaSheet: View {
       }
 
       Section {
-        Picker("Create with", selection: video ? $videoEngine : $imageEngine) {
+        Picker("Create with", selection: engineChoice) {
           ForEach(video ? [Engine.studioVideo, .motion, .template] : [.flowcy, .codex, .studioImage, .model], id: \.self) {
-            Text($0.rawValue).tag($0)
+            Text($0.title).tag($0)
           }
         }
         modelOptions
@@ -264,11 +266,11 @@ struct DraftMediaSheet: View {
 
       if video {
         Section {
-          TextField("Style", text: $options.style, prompt: Text("Optional"), axis: .vertical).lineLimit(1...4)
+          TextField("Style", text: $choices.options.style, prompt: Text("Optional"), axis: .vertical).lineLimit(1...4)
           if engine != .template {
-            DestinationLanguagePicker(code: $options.language)
+            DestinationLanguagePicker(code: $choices.options.language)
             if draft.originalText.contains("][finetext-") {
-              Toggle("Reference draft media", isOn: $useDraftMedia)
+              Toggle("Reference draft media", isOn: $choices.useDraftMedia)
                 .help("Use media titles and nearby text as context. Motion videos can also include compatible Film Studio takes.")
             }
           }
@@ -277,10 +279,10 @@ struct DraftMediaSheet: View {
 
       if engine == .motion {
         Section("Sound") {
-          Toggle("Narration", isOn: $options.narration)
-          if options.narration && providers.flowcy.isSignedIn { SpeechProviderPicker(selection: $options.speechProvider) }
-          Toggle("Music", isOn: $options.music)
-          if options.music && providers.flowcy.isSignedIn { FilmModelPicker(capability: .music, selection: $options.musicModel) }
+          Toggle("Narration", isOn: $choices.options.narration)
+          if options.narration && providers.flowcy.isSignedIn { SpeechProviderPicker(selection: $choices.options.speechProvider) }
+          Toggle("Music", isOn: $choices.options.music)
+          if options.music && providers.flowcy.isSignedIn { FilmModelPicker(capability: .music, selection: $choices.options.musicModel) }
           if needsSound && !providers.flowcy.isSignedIn { signInRow }
         }
       }
@@ -300,13 +302,13 @@ struct DraftMediaSheet: View {
     if length == .auto {
       if engine == .template {
         StepModelPicker(kind: .text, purpose: .rewrite, selected: options.timingModel, inline: true,
-                        label: "Timing model", defaultTitle: "Last rewrite model") { options.timingModel = $0 }
+                        label: "Timing model", defaultTitle: "Last rewrite model") { choices.options.timingModel = $0 }
         if timingModel.map(providers.isAvailable) != true {
           Text("Choose an available timing model.").foregroundStyle(.secondary)
         }
       }
     } else if length == .custom {
-      TextField(text: $customLength) {
+      TextField(text: $choices.customLength) {
         Text("Custom length")
         Text("Enter seconds, m:ss or h:mm:ss.").foregroundStyle(seconds == nil ? Color.red : Color.secondary)
       }
@@ -336,8 +338,8 @@ struct DraftMediaSheet: View {
   @ViewBuilder private var modelOptions: some View {
     if video || engine == .studioImage { FilmStudioInstallButton() }
     if engine == .motion {
-      StepModelPicker(kind: .text, purpose: .rewrite, selected: designModel, inline: true,
-                      label: "Design model", defaultTitle: "Last rewrite model") { designModel = $0 }
+      StepModelPicker(kind: .text, purpose: .rewrite, selected: choices.designModel, inline: true,
+                      label: "Design model", defaultTitle: "Last rewrite model") { choices.designModel = $0 }
       if selectedDesigner.map(providers.isAvailable) != true {
         Text("Choose an available design model.").foregroundStyle(.secondary)
       }
@@ -346,7 +348,7 @@ struct DraftMediaSheet: View {
         .foregroundStyle(.secondary)
     } else if engine == .model {
       StepModelPicker(kind: .image, purpose: .image, selected: model, inline: true,
-                      label: "Image model", defaultTitle: "Choose model") { model = $0 }
+                      label: "Image model", defaultTitle: "Choose model") { model = $0; choices.imageModel = $0 }
     } else if engine == .flowcy || engine == .studioVideo || engine == .studioImage {
       if !providers.flowcy.isSignedIn {
         signInRow
@@ -355,11 +357,11 @@ struct DraftMediaSheet: View {
           if let catalogError {
             Text(catalogError).font(.callout).foregroundStyle(.secondary).lineLimit(2)
           } else if engine == .flowcy, !imageModels.isEmpty {
-            Picker("Image model", selection: $imageID) {
+            Picker("Image model", selection: Binding(get: { imageModel?.id ?? "" }, set: { choices.imageID = $0 })) {
               ForEach(imageModels) { Text($0.displayName).tag($0.id) }
             }
           } else if engine == .studioVideo, !videoModels.isEmpty {
-            Picker("Video model", selection: $videoID) {
+            Picker("Video model", selection: Binding(get: { videoID }, set: { choices.videoID = $0 })) {
               ForEach(videoModels) { Text($0.displayName).tag($0.id) }
             }
           } else { ProgressView("Loading models…").controlSize(.small) }
@@ -377,13 +379,11 @@ struct DraftMediaSheet: View {
         let models = try await flowcy.models()
         try Task.checkCancellation()
         imageModels = models
-        if imageModel == nil { imageID = (models.first { $0.isDefault == true } ?? models.first)?.id ?? "" }
         if models.isEmpty { catalogError = "No Flowcy image models available." }
       } else if engine == .studioVideo, installed {
         let models = try await studio.filmStudio.videoModels(refresh: refresh > 0)
         try Task.checkCancellation()
         videoModels = models
-        if videoModel == nil { videoID = (models.first { $0.isDefault == true } ?? models.first)?.id ?? "" }
       }
     } catch {
       if !Task.isCancelled { catalogError = error.localizedDescription }
@@ -494,6 +494,8 @@ struct DraftMediaSheet: View {
 
   private func run() {
     guard canGenerate else { return }
+    choices.video = video
+    choices.save()
     let brief = prompt.trimmed
     let executor = studio.workflowEngine.executor
     let draftID = draft.id
@@ -502,7 +504,7 @@ struct DraftMediaSheet: View {
     if videoEngine == .template && length == .auto { options.timingModel = timingModel }
     let media: DraftMediaInputs?
     do {
-      media = video && videoEngine != .template && useDraftMedia
+      media = video && videoEngine != .template && choices.useDraftMedia
         ? try DraftMediaInputs(draft, context: studio.context, directory: ManagedMediaStore.defaultDirectory) : nil
     } catch { failure = error.localizedDescription; return }
     let submitted = studio.submitMedia(for: draft, request: request, controller: controller, prompt: brief, layout: mediaLayout) {
