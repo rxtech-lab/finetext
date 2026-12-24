@@ -40,6 +40,15 @@ struct MobileSettings: View {
             } icon: { Image(systemName: "cpu") }
           }
         } footer: { Text("Add an OpenAI-compatible provider to use it for rewrites and flows instead of Flowcy.") }
+        Section {
+          let sync = CloudSync.shared
+          Label {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(sync.title)
+              Text(sync.detail).font(.footnote).foregroundStyle(Color.secondary)
+            }
+          } icon: { Image(systemName: sync.symbolName).foregroundStyle(sync.hasFailed ? Color.orange : .accentColor) }
+        } footer: { Text("Media Library, accounts, flow runs and Quick Edit history stay on this device.") }
       }
     }
     .sheet(isPresented: $editingModel) { ProviderSettings() }

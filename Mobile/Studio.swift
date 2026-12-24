@@ -70,7 +70,8 @@ typealias StudioController = MobileStudio
   }
   var activeRun: WorkflowRun? {
     guard let draft = activeDraft, let id = draft.latestRunID else { return nil }
-    return runs.first { $0.id == id && $0.draftID == draft.id }
+    // The latest run may be on another device. Runs don't sync, so show the latest one here.
+    return runs.first { $0.id == id && $0.draftID == draft.id } ?? runs.first { $0.draftID == draft.id }
   }
 
   /// The agent tools refresh the Mac's cached lists. There is nothing cached here.
@@ -132,6 +133,7 @@ typealias StudioController = MobileStudio
   func deleteDraft(_ draft: ContentDraft) {
     let id = draft.id, images = draft.imageDirectory
     draft.deleteVersions(in: context)
+    draft.deleteStoredImages(in: context)
     context.delete(draft)
     guard commit("Draft deleted", symbol: "trash") else { return }
     try? FileManager.default.removeItem(at: images)

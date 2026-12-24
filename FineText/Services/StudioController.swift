@@ -49,7 +49,8 @@ extension Workspace {
 
   var activeRun: WorkflowRun? {
     guard let draft = activeDraft, let id = draft.latestRunID else { return nil }
-    return runs.first { $0.id == id && $0.draftID == draft.id }
+    // The latest run may be on another device. Runs don't sync, so show the latest one here.
+    return runs.first { $0.id == id && $0.draftID == draft.id } ?? runs.first { $0.draftID == draft.id }
   }
 
   private(set) var executingRun: WorkflowRun?
@@ -305,6 +306,7 @@ extension Workspace {
     let imageDirectory = draft.imageDirectory
     let id = draft.id
     draft.deleteVersions(in: context)
+    draft.deleteStoredImages(in: context)
     context.delete(draft)
     do {
       try context.save()

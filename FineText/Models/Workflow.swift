@@ -14,7 +14,14 @@ import SwiftData
   var updatedAt = Date.now
   var lastUsedAt: Date?
   var usageCount = 0
-  @Relationship(deleteRule: .cascade, inverse: \WorkflowVersion.workflow) var versions: [WorkflowVersion] = []
+  /// CloudKit requires optional relationships. Use `versions`.
+  @Relationship(deleteRule: .cascade, originalName: "versions", inverse: \WorkflowVersion.workflow)
+  var storedVersions: [WorkflowVersion]?
+
+  var versions: [WorkflowVersion] {
+    get { storedVersions ?? [] }
+    set { storedVersions = newValue }
+  }
 
   init(name: String, summary: String = "", isStarter: Bool = false) {
     self.name = name

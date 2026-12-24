@@ -665,6 +665,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     weak var scrollView: NSScrollView?
     private var imageIDs = Set<String>()
     private var lastSyncedMarkdown: String = ""
+    private var imports = CloudSync.shared.imports
     private var isApplyingInternalUpdate = false
     private var boundsObserver: NSObjectProtocol?
     /// Reloading replaces the text an older undo step points into, so the editor owns its history.
@@ -720,8 +721,17 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       parent.controller.refreshToolbarState()
     }
 
+    /// iCloud can deliver an image after the text that shows it.
+    private func imagesArrived() -> Bool {
+      guard CloudSync.shared.imports != imports else { return false }
+      imports = CloudSync.shared.imports
+      return lastSyncedMarkdown.contains("![Image][finetext-") && !Set(parent.draft.inlineImages.keys).isSubset(of: imageIDs)
+    }
+
     func syncFromExternalMarkdownIfNeeded(_ incoming: String) {
-      guard !isApplyingInternalUpdate, incoming != lastSyncedMarkdown else { return }
+      guard !isApplyingInternalUpdate else { return }
+      let arrived = imagesArrived()
+      guard arrived || incoming != lastSyncedMarkdown else { return }
       loadMarkdown(incoming)
     }
 

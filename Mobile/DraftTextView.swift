@@ -104,7 +104,7 @@ struct DraftTextEditor<Header: View>: UIViewRepresentable {
     let coordinator = context.coordinator
     coordinator.onEdit = onEdit
     view.setHeader(header())
-    if coordinator.typeSize != typeSize || draft.originalText != coordinator.markdown {
+    if coordinator.typeSize != typeSize || draft.originalText != coordinator.markdown || coordinator.imagesArrived(CloudSync.shared.imports) {
       coordinator.typeSize = typeSize
       coordinator.load(draft.originalText)
     }
@@ -118,6 +118,7 @@ struct DraftTextEditor<Header: View>: UIViewRepresentable {
     var typeSize: DynamicTypeSize?
     private(set) var markdown = ""
     private var imageIDs = Set<String>()
+    private var imports = CloudSync.shared.imports
 
     init(draft: ContentDraft, controller: DraftEditorController, onEdit: @escaping () -> Void) {
       self.draft = draft
@@ -133,6 +134,13 @@ struct DraftTextEditor<Header: View>: UIViewRepresentable {
       imageIDs = Set(document.images.keys)
       textView.load(document.render())
       deferRefresh()
+    }
+
+    /// iCloud can deliver an image after the text that shows it.
+    func imagesArrived(_ imports: Int) -> Bool {
+      guard imports != self.imports else { return false }
+      self.imports = imports
+      return markdown.contains("![Image][finetext-") && !Set(draft.inlineImages.keys).isSubset(of: imageIDs)
     }
 
     func publish() {

@@ -235,10 +235,10 @@ enum Persistence {
   static func makeContainer() -> ModelContainer {
     let schema = Schema([RefinementSession.self, RewriteItem.self, TranslationItem.self, ImageItem.self, GenerationCharge.self])
     do {
-      return try ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema))
+      return try ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema, cloudKitDatabase: .none))
     } catch {
       // Never block the app on a broken store; fall back to memory for this launch.
-      return try! ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema, isStoredInMemoryOnly: true))
+      return try! ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none))
     }
   }
 }

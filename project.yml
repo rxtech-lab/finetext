@@ -122,6 +122,7 @@ targets:
         PRODUCT_NAME: FineText
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: $(FINETEXT_ENTITLEMENTS)
+        PROVISIONING_PROFILE_SPECIFIER: $(FINETEXT_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
         LD_RUNPATH_SEARCH_PATHS: $(inherited) @executable_path/../Frameworks
         OTHER_LDFLAGS: $(inherited) -ObjC
@@ -169,6 +170,7 @@ targets:
       - FineText/Services/Publishing
       - FineText/Services/PerformanceTracking
       - FineText/Services/Insights
+      - FineText/Services/CloudSync.swift
       - FineText/Services/Flowcy.swift
       - FineText/Services/FlowcyEndpoint.swift
       - FineText/Services/Agent/AgentUISpec.swift
@@ -193,6 +195,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.rxlab.finetext$(MOBILE_BUNDLE_SUFFIX)
+        CODE_SIGN_ENTITLEMENTS: Configuration/FineText-Mobile.entitlements
         PRODUCT_NAME: FineText
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
@@ -209,6 +212,8 @@ targets:
         FlowcyOAuthClientID: $(FLOWCY_OAUTH_CLIENT_ID)
         # Passkeys need the associated-domains entitlement, which this target doesn't carry.
         FlowcyPasskeysEnabled: 'NO'
+        # CloudKit announces changes from other devices with silent pushes.
+        UIBackgroundModes: [remote-notification]
         CFBundleURLTypes:
           - CFBundleURLName: app.rxlab.finetext.oauth
             CFBundleURLSchemes: [finetext]

@@ -43,6 +43,7 @@ enum FineTextSchemaV2: VersionedSchema {
       MetricSnapshot.self,
       InsightReport.self,
       DraftVersion.self,
+      DraftImage.self,
       AgentChatSession.self,
     ]
   }
@@ -82,10 +83,22 @@ enum StudioPersistence {
   struct ContainerResult {
     let container: ModelContainer
     let health: StorageHealth
+    /// Drafts and flows are mirrored to iCloud.
+    var syncs = false
   }
 
   static var fullSchema: Schema {
     Schema(versionedSchema: FineTextSchemaV2.self)
+  }
+
+  /// Kept in their own store, the only one iCloud mirrors. Accounts, runs, media and history stay on the device.
+  static var syncedModels: [any PersistentModel.Type] {
+    [ContentDraft.self, DraftVersion.self, DraftImage.self, Workflow.self, WorkflowVersion.self]
+  }
+
+  private static var localModels: [any PersistentModel.Type] {
+    let synced = Set(syncedModels.map { ObjectIdentifier($0) })
+    return FineTextSchemaV2.models.filter { !synced.contains(ObjectIdentifier($0)) }
   }
 
   /// Only a freshly allocated demo store may receive sample content. An empty
@@ -93,7 +106,7 @@ enum StudioPersistence {
   @MainActor static func openWorkspace(for session: FineTextSession, userStoreURL: URL? = nil) -> ContainerResult {
     switch session {
     case .normal:
-      return makeContainer(url: userStoreURL)
+      return makeContainer(url: userStoreURL, syncs: userStoreURL == nil && CloudSync.isAvailable)
     case .storageFailure:
       return makeContainer(simulatePersistentFailure: true)
     case .demo, .empty:
@@ -128,55 +141,179 @@ enum StudioPersistence {
     }
   }
 
+  /// Every configuration names its CloudKit database. The default would upload any store once the app has the entitlement.
   static func makeContainer(
     url: URL? = nil,
-    simulatePersistentFailure: Bool = false
+    simulatePersistentFailure: Bool = false,
+    syncs: Bool = false
   ) -> ContainerResult {
     let schema = fullSchema
-    if simulatePersistentFailure {
-      let memConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-      let container = try! ModelContainer(for: schema, configurations: [memConfig])
-      return ContainerResult(
-        container: container,
-        health: .temporary(reason: "Persistent storage is unavailable (simulated failure).")
-      )
+    func temporary(_ reason: String) -> ContainerResult {
+      let memory = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+      return ContainerResult(container: try! ModelContainer(for: schema, configurations: [memory]), health: .temporary(reason: reason))
+    }
+    if simulatePersistentFailure { return temporary("Persistent storage is unavailable (simulated failure).") }
+
+    let local = url ?? ModelConfiguration(schema: schema, cloudKitDatabase: .none).url
+    let drafts = draftStoreURL(for: url)
+    do {
+      try separateDrafts(from: local, to: drafts)
+    } catch {
+      // Nothing has been removed from the original store, so keep using it on this device.
+      do {
+        let configuration = ModelConfiguration(schema: schema, url: local, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, migrationPlan: FineTextMigrationPlan.self, configurations: [configuration])
+        return ContainerResult(container: container, health: .persistent)
+      } catch {
+        return temporary(error.localizedDescription)
+      }
     }
 
+    func open(_ database: ModelConfiguration.CloudKitDatabase) throws -> ModelContainer {
+      try ModelContainer(for: schema, configurations: [
+        ModelConfiguration("Local", schema: Schema(localModels), url: local, cloudKitDatabase: .none),
+        ModelConfiguration("Drafts", schema: Schema(syncedModels), url: drafts, cloudKitDatabase: database),
+      ])
+    }
+    if syncs, let container = try? open(.private(CloudSync.containerID)) {
+      return ContainerResult(container: container, health: .persistent, syncs: true)
+    }
     do {
-      let configuration: ModelConfiguration
-      if let url {
-        configuration = ModelConfiguration(schema: schema, url: url)
-      } else {
-        configuration = ModelConfiguration(schema: schema)
-      }
-      // Attempt opening directly (SwiftData automatically performs lightweight additive migrations
-      // from unversioned V1 stores that contain RefinementSession/RewriteItem/TranslationItem/ImageItem/GenerationCharge).
-      let container = try ModelContainer(for: schema, configurations: [configuration])
-      return ContainerResult(container: container, health: .persistent)
+      return ContainerResult(container: try open(.none), health: .persistent)
     } catch {
-      // Fallback: try explicit migration plan if version metadata exists.
-      do {
-        let configuration: ModelConfiguration
-        if let url {
-          configuration = ModelConfiguration(schema: schema, url: url)
-        } else {
-          configuration = ModelConfiguration(schema: schema)
-        }
-        let container = try ModelContainer(
-          for: schema,
-          migrationPlan: FineTextMigrationPlan.self,
-          configurations: [configuration]
-        )
-        return ContainerResult(container: container, health: .persistent)
-      } catch let migrationError {
-        let memConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        let container = try! ModelContainer(for: schema, configurations: [memConfig])
-        return ContainerResult(
-          container: container,
-          health: .temporary(reason: migrationError.localizedDescription)
-        )
+      return temporary(error.localizedDescription)
+    }
+  }
+
+  static func draftStoreURL(for url: URL?) -> URL {
+    guard let url else { return FineTextSession.supportDirectory.appending(path: "FineText/Drafts.store") }
+    return url.deletingPathExtension().appendingPathExtension("drafts.store")
+  }
+
+  /// Earlier versions kept everything in one store. Back it up and copy the drafts and flows out once.
+  /// The old rows stay behind, so a second copy would bring back drafts deleted since. A marker file prevents that.
+  private static func separateDrafts(from local: URL, to drafts: URL) throws {
+    let files = FileManager.default
+    try files.createDirectory(at: drafts.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let marker = drafts.deletingPathExtension().appendingPathExtension("separated")
+    guard !files.fileExists(atPath: marker.path) else { return }
+    guard files.fileExists(atPath: local.path) else { return try Data().write(to: marker) }
+
+    let backup = drafts.deletingPathExtension().appendingPathExtension("before-icloud")
+    if !files.fileExists(atPath: backup.path) {
+      let partial = backup.appendingPathExtension("partial")
+      try? files.removeItem(at: partial)
+      try files.createDirectory(at: partial, withIntermediateDirectories: true)
+      let name = local.lastPathComponent
+      for item in [name, name + "-wal", name + "-shm", ".\(local.deletingPathExtension().lastPathComponent)_SUPPORT"] {
+        let source = local.deletingLastPathComponent().appending(path: item)
+        if files.fileExists(atPath: source.path) { try files.copyItem(at: source, to: partial.appending(path: item)) }
+      }
+      try files.moveItem(at: partial, to: backup)
+    }
+    try autoreleasepool { try copyDrafts(from: local, to: drafts) }
+    try Data().write(to: marker)
+  }
+
+  /// Saves once at the end, so an interrupted copy leaves nothing behind. Repeating it keeps the newer edit.
+  private static func copyDrafts(from local: URL, to drafts: URL) throws {
+    let schema = fullSchema, syncedSchema = Schema(syncedModels)
+    let old = ModelContext(try ModelContainer(for: schema, configurations: [
+      ModelConfiguration(schema: schema, url: local, cloudKitDatabase: .none),
+    ]))
+    let new = ModelContext(try ModelContainer(for: syncedSchema, configurations: [
+      ModelConfiguration("Drafts", schema: syncedSchema, url: drafts, cloudKitDatabase: .none),
+    ]))
+    new.autosaveEnabled = false
+
+    let copiedDrafts = Dictionary(try new.fetch(FetchDescriptor<ContentDraft>()).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for draft in try old.fetch(FetchDescriptor<ContentDraft>()) {
+      let existing = copiedDrafts[draft.id]
+      if let existing, existing.updatedAt >= draft.updatedAt { continue }
+      let copy = existing ?? ContentDraft()
+      copy.id = draft.id
+      copy.title = draft.title
+      copy.originalText = draft.originalText
+      copy.inlineImagesData = draft.inlineImagesData
+      copy.referencesData = draft.referencesData
+      copy.sourceRunID = draft.sourceRunID
+      copy.sourceStepID = draft.sourceStepID
+      copy.createdAt = draft.createdAt
+      copy.updatedAt = draft.updatedAt
+      copy.selectedWorkflowID = draft.selectedWorkflowID
+      copy.selectedWorkflowVersionNumber = draft.selectedWorkflowVersionNumber
+      copy.enabledPlatformsRaw = draft.enabledPlatformsRaw
+      copy.temporaryBranchesData = draft.temporaryBranchesData
+      copy.latestRunID = draft.latestRunID
+      copy.legacySessionID = draft.legacySessionID
+      copy.isArchived = draft.isArchived
+      if existing == nil { new.insert(copy) }
+      copy.storeImages(draft.inlineImages, in: new)
+    }
+
+    let copiedVersions = Set(try new.fetch(FetchDescriptor<DraftVersion>()).map(\.id))
+    for version in try old.fetch(FetchDescriptor<DraftVersion>()) where !copiedVersions.contains(version.id) {
+      let copy = DraftVersion(draftID: version.draftID, number: version.number, title: version.title, text: version.text,
+                              source: version.source, note: version.note, runID: version.runID)
+      copy.id = version.id
+      copy.sourceRaw = version.sourceRaw
+      copy.createdAt = version.createdAt
+      new.insert(copy)
+    }
+
+    let copiedFlows = Dictionary(try new.fetch(FetchDescriptor<Workflow>()).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for flow in try old.fetch(FetchDescriptor<Workflow>()) {
+      let existing = copiedFlows[flow.id]
+      let copy = existing ?? Workflow(name: flow.name)
+      if existing == nil { new.insert(copy) }
+      if existing.map({ $0.updatedAt < flow.updatedAt }) ?? true {
+        copy.id = flow.id
+        copy.name = flow.name
+        copy.summary = flow.summary
+        copy.isStarter = flow.isStarter
+        copy.isDeleted = flow.isDeleted
+        copy.currentVersionNumber = flow.currentVersionNumber
+        copy.createdAt = flow.createdAt
+        copy.updatedAt = flow.updatedAt
+        copy.lastUsedAt = flow.lastUsedAt
+        copy.usageCount = flow.usageCount
+      }
+      let ids = Set(copy.versions.map(\.id))
+      for version in flow.versions where !ids.contains(version.id) {
+        let next = WorkflowVersion(workflowID: version.workflowID, versionNumber: version.versionNumber,
+                                   changeNote: version.changeNote, steps: [])
+        next.id = version.id
+        next.createdAt = version.createdAt
+        next.stepsData = version.stepsData
+        next.edgesData = version.edgesData
+        copy.versions.append(next)
       }
     }
+    try new.save()
+  }
+
+  /// Two devices that save offline both use the next version number. Every device settles on the same new numbers.
+  static func resolveVersionConflicts(in context: ModelContext) {
+    let versions = (try? context.fetch(FetchDescriptor<DraftVersion>())) ?? []
+    for group in Dictionary(grouping: versions, by: \.draftID).values where Set(group.map(\.number)).count < group.count {
+      let ordered = group.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+      for (index, version) in ordered.enumerated() where version.number != index + 1 { version.number = index + 1 }
+    }
+    for flow in (try? context.fetch(FetchDescriptor<Workflow>())) ?? [] {
+      // Runs refer to flow versions by number, so the earlier one keeps it.
+      let ordered = flow.versions.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
+      var used = Set<Int>(), highest = ordered.map(\.versionNumber).max() ?? 0, moved = false
+      for version in ordered where !used.insert(version.versionNumber).inserted {
+        highest += 1
+        version.versionNumber = highest
+        used.insert(highest)
+        moved = true
+      }
+      // Never go back: the version this number refers to may still be on its way.
+      let current = moved ? ordered.last?.versionNumber ?? highest : max(highest, flow.currentVersionNumber)
+      if flow.currentVersionNumber != current { flow.currentVersionNumber = current }
+    }
+    if context.hasChanges { try? context.save() }
   }
 }
 

@@ -83,10 +83,18 @@ jobs:
           p12-password: ${{ secrets.P12_PASSWORD }}
       - name: Select Developer ID certificate for the configured team
         run: python3 scripts/ci/select-signing-identity.py
+      - name: Install iCloud provisioning profile
+        env:
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}
+        run: bash scripts/ci/install-profile.sh
       - name: Archive and sign
         run: |
           xcodegen generate --spec project.yml
-          python3 scripts/ci/xcodebuild.py -project FineText.xcodeproj -scheme FineText -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ARCHS=arm64 MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" archive
+          ICLOUD=()
+          if [[ -n "${ICLOUD_PROFILE:-}" ]]; then
+            ICLOUD=(FINETEXT_ENTITLEMENTS=Configuration/FineText-iCloud.entitlements FINETEXT_PROFILE="$ICLOUD_PROFILE")
+          fi
+          python3 scripts/ci/xcodebuild.py -project FineText.xcodeproj -scheme FineText -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ARCHS=arm64 MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" ${ICLOUD[@]+"${ICLOUD[@]}"} archive
           bash scripts/ci/sign-sparkle.sh
       - name: Package and notarize
         run: bash scripts/ci/notary.sh

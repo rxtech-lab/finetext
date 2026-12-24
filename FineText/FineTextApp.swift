@@ -21,6 +21,19 @@ import SwiftUI
   private let container: ModelContainer
 
   init() {
+    #if DEBUG
+    // Runs before any workspace opens.
+    if ProcessInfo.processInfo.arguments.contains("-FineTextInitializeCloudSchema") {
+      do {
+        try CloudSync.initializeSchema()
+        print("CloudKit schema created")
+        exit(0)
+      } catch {
+        print("CloudKit schema failed: \(error)")
+        exit(1)
+      }
+    }
+    #endif
     DefaultsKey.register()
     let session = FineTextSession.current
     if session == .normal { AppAnalytics.configure() }
@@ -44,6 +57,7 @@ import SwiftUI
     _presets = State(initialValue: presets)
     let workspace = Workspace(container: container, providers: providers, preferences: preferences, presets: presets)
     let studio = StudioController(container: container, storageHealth: persistence.health, workspace: workspace)
+    if persistence.syncs { CloudSync.shared.start(context: container.mainContext) { studio.reloadAll() } }
     let agentChat = StudioAgentChat(studio: studio, providers: providers)
     // Optional launch argument for deterministic UI screenshots in testing/verification
     if let idx = args.firstIndex(of: "-FineTextDestination"),
