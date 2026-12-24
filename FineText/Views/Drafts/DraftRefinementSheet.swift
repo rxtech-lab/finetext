@@ -133,7 +133,7 @@ struct DraftRefinementSheet: View {
     guard canSubmit else { return }
     let instructions = movie ? "Editing \(asset?.title ?? "video")" : prompt.trimmed
     let submitted = studio.submitMedia(for: draft, request: request, controller: controller,
-                                       prompt: instructions, video: target.isVideo) {
+                                       prompt: instructions, layout: target.isVideo ? .video : .image(aspectRatio: ratio)) {
       [target, studio, asset, model, ratio, motion, trim] job in
       switch target {
       case .image(let data):

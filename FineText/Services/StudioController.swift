@@ -15,6 +15,7 @@ extension Workspace {
 @MainActor @Observable final class StudioController {
   let context: ModelContext
   let workspace: Workspace
+  let autosave: DraftAutosave
   private(set) var storageHealth: StorageHealth
   let filmStudio: FilmStudioClient
   let workflowEngine: WorkflowExecutionEngine
@@ -89,7 +90,9 @@ extension Workspace {
     workspace: Workspace,
     filmStudio: FilmStudioClient? = nil
   ) {
-    self.context = container.mainContext
+    let context = container.mainContext
+    self.context = context
+    autosave = DraftAutosave { try context.save() }
     self.storageHealth = storageHealth
     self.workspace = workspace
     let filmStudio = filmStudio ?? FilmStudioClient(transport: LiveFilmStudioTransport(token: {
@@ -144,6 +147,15 @@ extension Workspace {
     self.insightsService = InsightsAgentService(context: container.mainContext)
 
     reloadAll()
+
+    autosave.onFailure = { [weak self] error in
+      self?.showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+    }
+    for name in [NSApplication.didResignActiveNotification, NSApplication.willTerminateNotification] {
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [autosave] _ in
+        MainActor.assumeIsolated { autosave.flush() }
+      }
+    }
 
     if selectedPublishedPostID == nil {
       selectedPublishedPostID = publishedPosts.first(where: { $0.title == "FineText launch" })?.id ?? publishedPosts.first?.id
@@ -284,23 +296,23 @@ extension Workspace {
     showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
   }
 
+  /// Every edit saves itself shortly after the last change.
+  func draftEdited(_ draft: ContentDraft) {
+    moveToFront(draft)
+    autosave.schedule()
+  }
+
   /// Keep the cached draft list in edit order without refetching the store on every keystroke.
-  func markDraftEdited(_ draft: ContentDraft) {
+  private func moveToFront(_ draft: ContentDraft) {
     draft.updatedAt = .now
     guard drafts.first?.id != draft.id, let index = drafts.firstIndex(where: { $0.id == draft.id }) else { return }
     drafts.remove(at: index)
     drafts.insert(draft, at: 0)
   }
 
-  func saveDraft(_ draft: ContentDraft, successMessage: String? = nil) {
-    markDraftEdited(draft)
-    do {
-      try context.save()
-      let message = storageHealth.isPersistent ? "Draft saved locally" : "Draft updated in temporary session"
-      showOverlay(successMessage ?? message, symbol: "checkmark.circle")
-    } catch {
-      showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
-    }
+  /// Saves an action's result right away and confirms it. Typing and toggles use `draftEdited`.
+  func saveDraft(_ draft: ContentDraft, successMessage: String) {
+    commitDraft(draft, message: successMessage, symbol: "checkmark.circle")
   }
 
   func deleteDraft(_ draft: ContentDraft) {
@@ -362,9 +374,9 @@ extension Workspace {
 
   @discardableResult
   private func commitDraft(_ draft: ContentDraft, message: String, symbol: String) -> Bool {
-    markDraftEdited(draft)
+    moveToFront(draft)
     do {
-      try context.save()
+      try autosave.save()
       showOverlay(message, symbol: symbol)
       return true
     } catch {
@@ -1098,7 +1110,7 @@ extension Workspace {
       if let modelRef { throw WorkflowEngineError.modelUnavailable(modelRef.modelID) }
       return nil
     }
-    let size: ImageSize = aspectRatio == "9:16" || aspectRatio == "4:5" ? .portrait : (aspectRatio == "1:1" ? .square : .landscape)
+    let size = ImageSize(aspectRatio: aspectRatio)
     if providers.isCodex(resolved) {
       guard let install = providers.codex else { throw CodexError.notInstalled }
       return try await CodexSession.generateImage(

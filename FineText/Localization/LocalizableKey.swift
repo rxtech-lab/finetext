@@ -313,6 +313,15 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case languageCount
   case imageCount
   case characterCount
+  case textStatistics
+  case statisticsWords
+  case statisticsWordsHint
+  case statisticsChinese
+  case statisticsParagraphs
+  case statisticsCharacters
+  case statisticsWithoutSpaces
+  case statisticsWithoutPunctuation
+  case statisticsPunctuation
   case again
   case translationSource
   case noArtDirection

@@ -37,7 +37,7 @@ struct DraftMediaSheet: View {
   private enum Engine: String {
     case flowcy = "Flowcy"
     case codex = "Codex"
-    case model = "Other image model"
+    case model = "Another provider"
     case studioImage = "Film Studio"
     case studioVideo = "Film Studio video model"
     case motion = "Motion Video"
@@ -104,26 +104,7 @@ struct DraftMediaSheet: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      HStack {
-        Text("Add Media").font(.title3.bold())
-        if source != .library {
-          Picker("Media type", selection: $video) {
-            Text("Image").tag(false)
-            Text("Video").tag(true)
-          }
-          .labelsHidden().pickerStyle(.segmented).frame(width: 165)
-        }
-        Spacer()
-        Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-      }
-      .padding(20)
-      Picker("Media source", selection: $source) {
-        ForEach(DraftMediaRequest.Source.allCases, id: \.self) { tab in
-          Text(tab.rawValue).tag(tab)
-        }
-      }
-      .labelsHidden().pickerStyle(.segmented)
-      .frame(width: 360).padding(.bottom, 18)
+      header
       Divider()
       Group {
         switch source {
@@ -133,8 +114,10 @@ struct DraftMediaSheet: View {
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+      Divider()
+      footer
     }
-    .frame(minWidth: 560, idealWidth: 620, maxWidth: .infinity, minHeight: 510, idealHeight: 660, maxHeight: .infinity)
+    .frame(minWidth: 560, idealWidth: 620, maxWidth: .infinity, minHeight: 510, idealHeight: 580, maxHeight: .infinity)
     .onAppear {
       if let last = studio.workspace.preferences.lastModel(.image), providers.isAvailable(last) {
         if providers.isCodex(last) { imageEngine = .codex }
@@ -145,7 +128,7 @@ struct DraftMediaSheet: View {
     .sheet(isPresented: $signingIn) { FlowcySignInSheet { refresh += 1 } }
     .onChange(of: engine) { adjustFormat() }
     .onChange(of: videoID) { adjustFormat() }
-    .fileImporter(isPresented: $pickingFile, allowedContentTypes: video ? [.movie] : [.image]) { result in
+    .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.image, .movie]) { result in
       do { try load(result.get(), fromLibrary: false) }
       catch { failure = error.localizedDescription }
     }
@@ -154,12 +137,51 @@ struct DraftMediaSheet: View {
     } message: { Text(failure ?? "") }
   }
 
+  private var header: some View {
+    ZStack {
+      Text("Add Media").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+      Picker("Media source", selection: $source) {
+        ForEach(DraftMediaRequest.Source.allCases, id: \.self) { tab in
+          Text(tab.rawValue).tag(tab)
+        }
+      }
+      .labelsHidden().pickerStyle(.segmented).fixedSize()
+    }
+    .padding(.horizontal, 20).padding(.vertical, 14)
+  }
+
+  private var footer: some View {
+    HStack(spacing: 10) {
+      Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 12)
+      Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+      if source == .generate {
+        Button("Generate & Insert", systemImage: "sparkles", action: run)
+          .buttonStyle(.borderedProminent)
+          // Return adds a line to the prompt.
+          .keyboardShortcut(.return, modifiers: .command)
+          .help("Generate and insert (⌘↩)")
+          .disabled(!canGenerate)
+      }
+    }
+    .controlSize(.large)
+    .padding(.horizontal, 20).padding(.vertical, 14)
+  }
+
+  private var note: String {
+    switch source {
+    case .upload: "FineText saves a copy in your Media Library."
+    case .generate: generationNote
+    case .library: libraryIsEmpty ? "" : "Click an item to insert it at the cursor."
+    }
+  }
+
   private var upload: some View {
     VStack(spacing: 14) {
-      Image(systemName: video ? "video.badge.plus" : "photo.badge.plus").font(.system(size: 38, weight: .light)).foregroundStyle(.tint)
-      Text(video ? "Drop a video here" : "Drop an image here").font(.headline)
-      Text("FineText saves a copy in your Media Library.").foregroundStyle(.secondary)
-      Button(video ? "Choose Video…" : "Choose Image…") { pickingFile = true }
+      Image(systemName: "photo.badge.plus").font(.system(size: 38, weight: .light)).foregroundStyle(.tint)
+        .accessibilityHidden(true)
+      Text("Drop an image or video here").font(.title3.weight(.semibold))
+      Button("Choose File…") { pickingFile = true }
         .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -173,7 +195,7 @@ struct DraftMediaSheet: View {
       catch { failure = error.localizedDescription }
       return true
     } isTargeted: { targeted = $0 }
-    .padding(24)
+    .padding(20)
   }
 
   private func adjustFormat() {
@@ -182,81 +204,96 @@ struct DraftMediaSheet: View {
   }
 
   private var generate: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          Label(request.prompt.isEmpty ? (video ? "Describe the video" : "Describe the image") : "Illustrate your selection",
-                systemImage: "sparkles").font(.headline)
-          TextEditor(text: $prompt)
-            .font(.body).scrollContentBackground(.hidden).padding(8)
-            .frame(minHeight: 104, idealHeight: 140, maxHeight: 210)
-            .background(.background, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
-            .focused($editingPrompt)
-            .accessibilityLabel(video ? "Video prompt" : "Image prompt")
-          Picker("Create with", selection: video ? $videoEngine : $imageEngine) {
-            ForEach(video ? [Engine.studioVideo, .motion, .template] : [.flowcy, .codex, .studioImage, .model], id: \.self) {
-              Text($0.rawValue).tag($0)
+    Form {
+      Section {
+        TextEditor(text: $prompt)
+          .font(.body).scrollContentBackground(.hidden)
+          .frame(height: 128)
+          .overlay(alignment: .topLeading) {
+            if prompt.isEmpty {
+              Text(video ? "Describe the scene, movement and mood" : "Describe the subject, style and mood")
+                .foregroundStyle(.tertiary).padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
             }
           }
-          modelOptions
-          HStack {
-            Picker("Format", selection: $ratio) {
-              Text("Landscape").tag("16:9")
-              if engine != .studioVideo { Text("Square").tag("1:1") }
-              Text("Portrait").tag("9:16")
-            }.pickerStyle(.segmented)
-            if engine == .studioVideo {
-              Picker("Duration", selection: $modelSeconds) {
-                ForEach(modelDurations, id: \.self) { Text("\($0)s").tag($0) }
-              }.frame(width: 135)
-            } else if video {
-              Picker("Duration", selection: engine == .motion ? $motionLength : $templateLength) {
-                Text(VideoLength.auto.title).tag(Length.auto)
-                ForEach([8, 15, 30, 60, 90], id: \.self) { Text("\($0)s").tag(Length.preset($0)) }
-                Text(VideoLength.custom.title).tag(Length.custom)
-              }.fixedSize()
-            }
+          .focused($editingPrompt)
+          .accessibilityLabel(video ? "Video prompt" : "Image prompt")
+      } header: {
+        HStack {
+          Text(request.prompt.isEmpty ? "Prompt" : "Illustrate your selection")
+          Spacer()
+          Picker("Media type", selection: $video) {
+            Text("Image").tag(false)
+            Text("Video").tag(true)
           }
-          if video {
-            durationDetails
-            TextField("Style prompt (optional)", text: $options.style, axis: .vertical)
-              .textFieldStyle(.roundedBorder).lineLimit(2...4)
-            if engine != .template {
-              DestinationLanguagePicker(code: $options.language)
-              if draft.originalText.contains("][finetext-") {
-                Toggle("Reference draft media", isOn: $useDraftMedia)
-                  .help("Use media titles and nearby text as context. Motion videos can also include compatible Film Studio takes.")
-              }
-            }
+          .labelsHidden().pickerStyle(.segmented).fixedSize()
+        }
+      }
+
+      Section {
+        HStack {
+          Text("Format")
+          Spacer()
+          DraftFormatPicker(ratio: $ratio, allowsSquare: engine != .studioVideo)
+        }
+        .accessibilityElement(children: .contain)
+        if engine == .studioVideo {
+          Picker("Duration", selection: $modelSeconds) {
+            ForEach(modelDurations, id: \.self) { Text("\($0)s").tag($0) }
           }
-          if engine == .motion {
-            HStack {
-              Toggle("Narration", isOn: $options.narration)
-              Toggle("Music", isOn: $options.music)
-            }.toggleStyle(.checkbox)
-            if needsSound && !providers.flowcy.isSignedIn {
-              Button("Sign In to Flowcy…") { signingIn = true }.disabled(!providers.flowcy.isConfigured)
-            } else {
-              if options.narration { SpeechProviderPicker(selection: $options.speechProvider) }
-              if options.music { FilmModelPicker(capability: .music, selection: $options.musicModel) }
+        } else if video {
+          Picker(selection: engine == .motion ? $motionLength : $templateLength) {
+            Text(VideoLength.auto.title).tag(Length.auto)
+            ForEach([8, 15, 30, 60, 90], id: \.self) { Text("\($0)s").tag(Length.preset($0)) }
+            Text(VideoLength.custom.title).tag(Length.custom)
+          } label: {
+            Text("Duration")
+            if length == .auto { Text("Fits your text and any narration") }
+          }
+          durationDetails
+        }
+      }
+
+      Section {
+        Picker("Create with", selection: video ? $videoEngine : $imageEngine) {
+          ForEach(video ? [Engine.studioVideo, .motion, .template] : [.flowcy, .codex, .studioImage, .model], id: \.self) {
+            Text($0.rawValue).tag($0)
+          }
+        }
+        modelOptions
+      }
+
+      if video {
+        Section {
+          TextField("Style", text: $options.style, prompt: Text("Optional"), axis: .vertical).lineLimit(1...4)
+          if engine != .template {
+            DestinationLanguagePicker(code: $options.language)
+            if draft.originalText.contains("][finetext-") {
+              Toggle("Reference draft media", isOn: $useDraftMedia)
+                .help("Use media titles and nearby text as context. Motion videos can also include compatible Film Studio takes.")
             }
           }
         }
-        .padding(3)
       }
-      Divider()
-      HStack(spacing: 18) {
-        Text(generationNote).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        Spacer()
-        Button("Generate & Insert", systemImage: "sparkles", action: run)
-          .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
-          .disabled(!canGenerate)
+
+      if engine == .motion {
+        Section("Sound") {
+          Toggle("Narration", isOn: $options.narration)
+          if options.narration && providers.flowcy.isSignedIn { SpeechProviderPicker(selection: $options.speechProvider) }
+          Toggle("Music", isOn: $options.music)
+          if options.music && providers.flowcy.isSignedIn { FilmModelPicker(capability: .music, selection: $options.musicModel) }
+          if needsSound && !providers.flowcy.isSignedIn { signInRow }
+        }
       }
     }
-    .padding(22)
+    .formStyle(.grouped)
     .onAppear { editingPrompt = true }
     .task(id: "\(engine.rawValue)-\(installed)-\(providers.flowcy.isSignedIn)-\(refresh)") { await loadCatalog() }
+  }
+
+  private var signInRow: some View {
+    LabeledContent("Flowcy account") {
+      Button("Sign In…") { signingIn = true }.disabled(!providers.flowcy.isConfigured)
+    }
   }
 
   @ViewBuilder private var durationDetails: some View {
@@ -268,15 +305,12 @@ struct DraftMediaSheet: View {
           Text("Choose an available timing model.").foregroundStyle(.secondary)
         }
       }
-      Text("Auto chooses a length that fits your text and any narration.")
-        .font(.callout).foregroundStyle(.secondary)
     } else if length == .custom {
-      HStack {
-        TextField("Custom length", text: $customLength)
-          .textFieldStyle(.roundedBorder).monospacedDigit().frame(width: 200)
-        Text("Enter seconds, m:ss or h:mm:ss.")
-          .font(.callout).foregroundStyle(seconds == nil ? Color.red : Color.secondary)
+      TextField(text: $customLength) {
+        Text("Custom length")
+        Text("Enter seconds, m:ss or h:mm:ss.").foregroundStyle(seconds == nil ? Color.red : Color.secondary)
       }
+      .monospacedDigit()
     }
   }
 
@@ -315,7 +349,7 @@ struct DraftMediaSheet: View {
                       label: "Image model", defaultTitle: "Choose model") { model = $0 }
     } else if engine == .flowcy || engine == .studioVideo || engine == .studioImage {
       if !providers.flowcy.isSignedIn {
-        Button("Sign In to Flowcy…") { signingIn = true }.disabled(!providers.flowcy.isConfigured)
+        signInRow
       } else if engine == .flowcy || (engine == .studioVideo && installed) {
         HStack {
           if let catalogError {
@@ -356,23 +390,25 @@ struct DraftMediaSheet: View {
     }
   }
 
+  private var libraryIsEmpty: Bool {
+    draftImages.isEmpty && !studio.mediaAssets.contains { $0.kind == .image || $0.kind.isVideoCompatible }
+  }
+
   private var library: some View {
     let assets = studio.mediaAssets.filter {
       ($0.kind == .image || $0.kind.isVideoCompatible) && (search.trimmed.isEmpty || $0.title.localizedStandardContains(search.trimmed))
     }
     let extras = draftImages.filter { search.trimmed.isEmpty || $0.title.localizedStandardContains(search.trimmed) }
     return VStack(spacing: 14) {
-      HStack {
-        TextField("Search images and videos", text: $search).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
-        Spacer()
-        Text("Click to insert at the cursor").font(.callout).foregroundStyle(.secondary)
+      if !libraryIsEmpty {
+        TextField("Search images and videos", text: $search).textFieldStyle(.roundedBorder).controlSize(.large)
       }
       if assets.isEmpty && extras.isEmpty {
-        if search.trimmed.isEmpty {
+        if libraryIsEmpty {
           ContentUnavailableView("No media yet", systemImage: "photo.on.rectangle",
                                  description: Text("Upload, generate, or paste an image or video into your draft to reuse it here."))
         } else {
-          ContentUnavailableView.search(text: search)
+          ContentUnavailableView.search(text: search).frame(maxHeight: .infinity)
         }
       } else {
         ScrollView {
@@ -413,7 +449,7 @@ struct DraftMediaSheet: View {
   private func load(_ url: URL, fromLibrary: Bool) throws {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    if !fromLibrary && video {
+    if !fromLibrary, UTType(filenameExtension: url.pathExtension)?.conforms(to: .audiovisualContent) == true {
       let asset = try studio.keepVideo(DraftLibraryVideo(url: url, title: url.lastPathComponent), for: draft)
       insertVideo(asset)
       return
@@ -446,6 +482,16 @@ struct DraftMediaSheet: View {
     studio.saveDraft(draft, successMessage: message)
   }
 
+  private var mediaLayout: DraftMediaLayout {
+    if video { return .video }
+    // Film Studio and Google accept aspect ratios. The other providers take pixel sizes.
+    if imageEngine == .studioImage || (imageEngine == .flowcy && imageModel?.provider == "google") {
+      return .image(aspectRatio: ratio)
+    }
+    let size = ImageSize(aspectRatio: ratio)
+    return .image(size.dimensions(for: imageEngine == .model ? model?.modelID ?? "" : ""))
+  }
+
   private func run() {
     guard canGenerate else { return }
     let brief = prompt.trimmed
@@ -459,7 +505,7 @@ struct DraftMediaSheet: View {
       media = video && videoEngine != .template && useDraftMedia
         ? try DraftMediaInputs(draft, context: studio.context, directory: ManagedMediaStore.defaultDirectory) : nil
     } catch { failure = error.localizedDescription; return }
-    let submitted = studio.submitMedia(for: draft, request: request, controller: controller, prompt: brief, video: video) {
+    let submitted = studio.submitMedia(for: draft, request: request, controller: controller, prompt: brief, layout: mediaLayout) {
       [video, videoEngine, videoID, seconds, ratio, imageEngine, imageModel, flowcy, model, options, designer] _ in
       if video {
         let design: DraftLibraryVideo.Design = switch videoEngine {
@@ -480,6 +526,41 @@ struct DraftMediaSheet: View {
     }
     if submitted { dismiss() }
     else { failure = "The draft changed. Choose an insertion point again." }
+  }
+}
+
+/// Shows each shape, so the choice reads without knowing the aspect ratio.
+private struct DraftFormatPicker: View {
+  @Binding var ratio: String
+  let allowsSquare: Bool
+
+  private var formats: [(name: String, ratio: String, size: CGSize)] {
+    [("Landscape", "16:9", CGSize(width: 20, height: 11.5)), ("Square", "1:1", CGSize(width: 14, height: 14)),
+     ("Portrait", "9:16", CGSize(width: 9, height: 16))].filter { allowsSquare || $0.1 != "1:1" }
+  }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ForEach(formats, id: \.ratio) { format in
+        let selected = ratio == format.ratio
+        let shape = RoundedRectangle(cornerRadius: 8)
+        Button { ratio = format.ratio } label: {
+          HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 2).strokeBorder(lineWidth: 1.5)
+              .frame(width: format.size.width, height: format.size.height)
+            Text(format.name)
+          }
+          .foregroundStyle(selected ? Color.accentColor : Color.primary)
+          .padding(.horizontal, 11).frame(height: 32)
+          .background(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08), in: shape)
+          .overlay(shape.strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.2))
+          .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .help("\(format.name) · \(format.ratio)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+      }
+    }
   }
 }
 

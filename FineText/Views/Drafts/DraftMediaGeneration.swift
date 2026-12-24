@@ -87,11 +87,33 @@ enum DraftMediaTarget: Equatable {
   }
 }
 
+/// Use the same geometry before and after the attachment arrives.
+enum DraftMediaLayout: Equatable {
+  case image(CGSize)
+  case video
+
+  static func image(aspectRatio: String) -> Self {
+    let parts = aspectRatio.split(separator: ":").compactMap { Int($0) }
+    guard parts.count == 2, parts.allSatisfy({ $0 > 0 }) else { return .image(CGSize(width: 1, height: 1)) }
+    return .image(CGSize(width: parts[0], height: parts[1]))
+  }
+
+  func height(for width: CGFloat) -> CGFloat {
+    switch self {
+    case .video: return DraftVideoCard.height(for: width)
+    case .image(let size):
+      guard size.width > 0, size.height > 0 else { return 0 }
+      return min(440, width * size.height / size.width)
+    }
+  }
+}
+
 @MainActor @Observable final class DraftMediaJob: Identifiable {
   let id = UUID()
   let draftID: UUID
   let anchor: DraftMediaAnchor
-  let video: Bool
+  let layout: DraftMediaLayout
+  var video: Bool { layout == .video }
   let prompt: String
   let started = Date.now
   var activity: AgentActivity.Key { .init(runID: id, stepID: draftID) }
@@ -105,10 +127,10 @@ enum DraftMediaTarget: Equatable {
   @ObservationIgnored var task: Task<Void, Never>?
   var temporaryFile: URL?
 
-  init(draftID: UUID, editor: RichDraftTextView, request: DraftMediaRequest, prompt: String, video: Bool) {
+  init(draftID: UUID, editor: RichDraftTextView, request: DraftMediaRequest, prompt: String, layout: DraftMediaLayout) {
     self.draftID = draftID
     anchor = DraftMediaAnchor(editor: editor, request: request)
-    self.video = video
+    self.layout = layout
     self.prompt = prompt
   }
 
@@ -175,14 +197,14 @@ enum DraftVideoCard {
 }
 
 extension View {
-  func draftVideoCard() -> some View {
+  func draftMediaCard() -> some View {
     let shape = RoundedRectangle(cornerRadius: DraftVideoCard.radius, style: .continuous)
     return background(Color(nsColor: .controlBackgroundColor), in: shape)
       .overlay(shape.strokeBorder(.separator, lineWidth: 1))
   }
 }
 
-struct DraftVideoPlaceholder: View {
+struct DraftMediaPlaceholder: View {
   let job: DraftMediaJob
 
   var body: some View {
@@ -194,7 +216,7 @@ struct DraftVideoPlaceholder: View {
         .labelStyle(.iconOnly).buttonStyle(.plain).font(.system(size: 36)).foregroundStyle(.tint)
         Text(job.title).font(.headline)
       } else {
-        Image(systemName: "film")
+        Image(systemName: job.video ? "film" : "photo")
           .font(.system(size: 28, weight: .medium))
           .foregroundStyle(.tint)
           .accessibilityHidden(true)
@@ -207,7 +229,7 @@ struct DraftVideoPlaceholder: View {
     }
     .padding(.horizontal, 20)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .draftVideoCard()
+    .draftMediaCard()
     .accessibilityElement(children: .contain)
   }
 }

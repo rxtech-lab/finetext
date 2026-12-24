@@ -9,10 +9,10 @@ enum DraftMediaOutput {
 extension StudioController {
   /// The sheet supplies immutable settings. Only the workspace owns the task.
   func submitMedia(for draft: ContentDraft, request: DraftMediaRequest, controller: RichDraftEditorController,
-                   prompt: String, video: Bool,
+                   prompt: String, layout: DraftMediaLayout,
                    generate: @escaping @MainActor (DraftMediaJob) async throws -> DraftMediaOutput) -> Bool {
     guard let editor = controller.textView, request.revision == controller.revision else { return false }
-    let job = DraftMediaJob(draftID: draft.id, editor: editor, request: request, prompt: prompt, video: video)
+    let job = DraftMediaJob(draftID: draft.id, editor: editor, request: request, prompt: prompt, layout: layout)
     draftMediaJobs.append(job)
     job.start { [self] job in
       defer { draftMediaJobs.removeAll { $0.id == job.id } }
@@ -39,7 +39,7 @@ extension StudioController {
           showOverlay("Draft changed. Insert the saved item from Media.", symbol: "photo.on.rectangle")
           return
         }
-        let media = video ? "Video" : "Image"
+        let media = job.video ? "Video" : "Image"
         saveDraft(draft, successMessage: media + (request.target == nil ? " inserted" : " refined"))
       } catch {
         if !Task.isCancelled {
@@ -120,7 +120,7 @@ struct DraftVideoPlayer: View {
         .environment(\.colorScheme, .dark)
     }
     .padding([.horizontal, .bottom], DraftVideoCard.inset)
-    .draftVideoCard()
+    .draftMediaCard()
   }
 
   @ViewBuilder private var player: some View {

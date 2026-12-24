@@ -92,7 +92,7 @@ struct FlowcyImages: Sendable {
       body["aspectRatio"] = ratio
       body["resolution"] = "1K"
     } else {
-      body["size"] = ratio == "1:1" ? "1024x1024" : ratio == "9:16" ? "1024x1536" : "1536x1024"
+      body["size"] = ImageSize(aspectRatio: ratio).value()
       body["format"] = "png"
     }
     struct Response: Decodable {

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftData
+import SwiftUI
 
 @MainActor enum DraftBlockTests {
   static func run(png: Data, file: URL, directory: URL) async throws {
@@ -346,24 +347,30 @@ extension DraftBlockTests {
     print("PASS: Inline playback follows the clicked video, stops on deletion, switching or close")
   }
 
-  static func checkVideoPlaceholder() {
+  static func checkMediaPlaceholders() {
     let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
     let storage = editor.textStorage!
     let layout = editor.layoutManager!
     let markdown = "Intro\n**After**"
     storage.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: markdown))
-    func job(_ offset: Int, video: Bool = true) -> DraftMediaJob {
-      let request = DraftMediaRequest(source: .generate, video: video, motion: false, prompt: "Test",
+    func job(_ offset: Int, _ media: DraftMediaLayout = .video) -> DraftMediaJob {
+      let request = DraftMediaRequest(source: .generate, video: media == .video, motion: false, prompt: "Test",
                                       location: offset, revision: UUID())
-      return DraftMediaJob(draftID: UUID(), editor: editor, request: request, prompt: request.prompt, video: video)
+      return DraftMediaJob(draftID: UUID(), editor: editor, request: request, prompt: request.prompt, layout: media)
     }
     func lastLine() -> CGFloat {
       layout.lineFragmentUsedRect(forGlyphAt: layout.numberOfGlyphs - 1, effectiveRange: nil).minY
     }
+    func placeholder(_ job: DraftMediaJob) -> NSRect {
+      editor.subviews.compactMap { $0 as? NSHostingView<DraftMediaPlaceholder> }
+        .first { $0.rootView.job === job }!.frame
+    }
     let before = lastLine()
     let first = job(5)
-    editor.showPendingVideos([first, job(5, video: false)])
+    editor.showPendingMedia([first])
+    let videoFrame = placeholder(first)
     let gap = lastLine() - before
+    precondition(videoFrame.height == DraftVideoCard.height(for: videoFrame.width))
     precondition(gap > 0 && DraftEditorDocument(storage).markdown == markdown)
     let preview = NSView()
     editor.player = { source, _ in
@@ -373,26 +380,51 @@ extension DraftBlockTests {
     first.lastPreview = FilmPreview(width: 640, height: 360, fps: 30, seconds: 8,
       animation: StudioWorkflowTests.motionSample, cuts: [], audio: [], visuals: [])
     editor.playPreview(first)
-    precondition(preview.superview === editor && preview.frame.height > gap && preview.frame.maxY <= lastLine())
+    precondition(preview.superview === editor && preview.frame == videoFrame && lastLine() == before + gap)
     editor.stopVideo()
     precondition(preview.superview == nil && lastLine() == before + gap)
     editor.playPreview(first)
-    editor.showPendingVideos([first, job(5)])
-    precondition(lastLine() > before + 2 * gap)
-    editor.showPendingVideos([])
+    let second = job(5, .image(aspectRatio: "1:1"))
+    editor.showPendingMedia([first, second])
+    precondition(placeholder(second).minY >= preview.frame.maxY && placeholder(second).height == 440)
+    precondition(lastLine() >= placeholder(second).maxY)
+    editor.showPendingMedia([])
     precondition(preview.superview == nil && lastLine() == before && DraftEditorDocument(storage).markdown == markdown)
-    editor.showPendingVideos([first])
+    editor.showPendingMedia([first])
     editor.insertText("Hi\n", replacementRange: NSRange(location: 0, length: 0))
     precondition(first.anchor.location == 8 && lastLine() > before + gap)
+    editor.layoutSubtreeIfNeeded()
+    let movedFrame = placeholder(first)
+    let afterEdit = lastLine()
     let id = UUID()
     precondition(first.anchor.apply(DraftEditorDocument.video(id: id, asset: nil), in: editor))
-    editor.showPendingVideos([])
+    editor.showPendingMedia([])
     precondition(DraftEditorDocument(storage).markdown == "Hi\nIntro\n\(DraftVideoReference.marker(id))\n**After**")
-    print("PASS: Inline video placeholders track edits, stack, clear and leave no draft markers")
+    precondition(lastLine() == afterEdit && layout.attachmentSize(forGlyphAt: 9) == movedFrame.size)
+
+    for size in [CGSize(width: 160, height: 90), CGSize(width: 150, height: 100),
+                 CGSize(width: 100, height: 100), CGSize(width: 90, height: 160)] {
+      storage.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: markdown))
+      let image = job(5, .image(size))
+      editor.showPendingMedia([image])
+      let frame = placeholder(image)
+      precondition(frame.height == min(440, frame.width * size.height / size.width))
+      precondition(DraftEditorDocument(storage).markdown == markdown)
+      let below = lastLine()
+      let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+      let data = bitmap.representation(using: .png, properties: [:])!
+      precondition(image.anchor.apply(DraftEditorDocument.image(data, block: .body)!, in: editor))
+      editor.showPendingMedia([])
+      precondition(lastLine() == below && layout.attachmentSize(forGlyphAt: 6) == frame.size)
+      precondition(layout.lineFragmentUsedRect(forGlyphAt: 6, effectiveRange: nil).minY == frame.minY)
+    }
+    print("PASS: Image and video placeholders match final attachment heights and keep following text in place")
   }
 
   static func checkBackgroundMedia(_ png: Data, draft: ContentDraft, context: ModelContext) async throws {
-    checkVideoPlaceholder()
+    checkMediaPlaceholders()
     let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
     editor.isRichText = true
     let controller = RichDraftEditorController()
@@ -402,7 +434,7 @@ extension DraftBlockTests {
     storage.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: "Intro\n**After**"))
     editor.setSelectedRange(NSRange(location: 5, length: 0))
     controller.openMedia(.generate)
-    let job = DraftMediaJob(draftID: UUID(), editor: editor, request: controller.mediaRequest!, prompt: "Art", video: false)
+    let job = DraftMediaJob(draftID: UUID(), editor: editor, request: controller.mediaRequest!, prompt: "Art", layout: .image(aspectRatio: "1:1"))
     controller.mediaRequest = nil
     precondition(DraftEditorDocument(storage).markdown == "Intro\n**After**")
     editor.insertText("😀 ", replacementRange: NSRange(location: 0, length: 0))
@@ -430,8 +462,8 @@ extension DraftBlockTests {
     storage.setAttributedString(DraftEditorDocument.video(id: id, asset: nil))
     editor.refineMedia(editor.refineItem(at: 0)!)
     precondition(controller.mediaRequest?.target == .video(id) && controller.mediaRequest?.video == true)
-    let video = DraftMediaJob(draftID: UUID(), editor: editor, request: controller.mediaRequest!, prompt: "Color", video: true)
-    editor.showPendingVideos([video])
+    let video = DraftMediaJob(draftID: UUID(), editor: editor, request: controller.mediaRequest!, prompt: "Color", layout: .video)
+    editor.showPendingMedia([video])
     precondition(editor.layoutManager?.delegate == nil)
     let film = FilmPreview(width: 640, height: 360, fps: 30, seconds: 8, animation: StudioWorkflowTests.motionSample,
                            cuts: [], audio: [], visuals: [])

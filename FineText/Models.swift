@@ -259,13 +259,26 @@ enum ImageSize: String, CaseIterable, Identifiable, Sendable {
     }
   }
 
-  func value(for modelID: String) -> String {
-    let dalle3 = modelID.lowercased().contains("dall-e-3")
-    switch self {
-    case .square: return "1024x1024"
-    case .landscape: return dalle3 ? "1792x1024" : "1536x1024"
-    case .portrait: return dalle3 ? "1024x1792" : "1024x1536"
+  init(aspectRatio: String) {
+    switch aspectRatio {
+    case "9:16", "4:5": self = .portrait
+    case "1:1": self = .square
+    default: self = .landscape
     }
+  }
+
+  func dimensions(for modelID: String = "") -> CGSize {
+    let longEdge: CGFloat = modelID.lowercased().contains("dall-e-3") ? 1792 : 1536
+    switch self {
+    case .square: return CGSize(width: 1024, height: 1024)
+    case .landscape: return CGSize(width: longEdge, height: 1024)
+    case .portrait: return CGSize(width: 1024, height: longEdge)
+    }
+  }
+
+  func value(for modelID: String = "") -> String {
+    let size = dimensions(for: modelID)
+    return "\(Int(size.width))x\(Int(size.height))"
   }
 }
 

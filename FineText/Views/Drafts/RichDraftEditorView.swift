@@ -260,6 +260,11 @@ import UniformTypeIdentifiers
 /// Automatically converts typed and pasted Markdown into styled rich text without showing raw syntax,
 /// and floats a formatting toolbar directly above any active text selection.
 struct RichDraftEditorView: View {
+  /// Room for the block handles. The title above lines up with the text.
+  static let textInset: CGFloat = 46
+  /// Lets the last line scroll clear of the controls floating over the text.
+  static let bottomInset: CGFloat = 64
+
   let draft: ContentDraft
   var actions: DraftEditorActions?
   @Bindable var controller: RichDraftEditorController
@@ -288,12 +293,12 @@ struct RichDraftEditorView: View {
           })
         }
 
-        if draft.originalText.isEmpty && controller.isEditorEmpty && !mediaJobs.contains(where: \.video) {
+        if draft.originalText.isEmpty && controller.isEditorEmpty && mediaJobs.isEmpty {
           Text(placeholder)
             .font(.system(size: 16))
             .foregroundStyle(.tertiary)
             .padding(.top, 2)
-            .padding(.leading, 46)
+            .padding(.leading, Self.textInset)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
@@ -671,6 +676,9 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     scrollView.drawsBackground = false
     scrollView.borderType = .noBorder
     scrollView.contentView.postsBoundsChangedNotifications = true
+    scrollView.automaticallyAdjustsContentInsets = false
+    scrollView.contentInsets.bottom = RichDraftEditorView.bottomInset
+    scrollView.scrollerInsets.bottom = -RichDraftEditorView.bottomInset
 
     let textStorage = NSTextStorage()
     let layoutManager = NSLayoutManager()
@@ -696,7 +704,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     textView.isAutomaticTextReplacementEnabled = false
     textView.isAutomaticLinkDetectionEnabled = false
     textView.usesFindBar = true
-    textView.textContainerInset = NSSize(width: 46, height: 2)
+    textView.textContainerInset = NSSize(width: RichDraftEditorView.textInset, height: 2)
     textView.typingAttributes = DraftMarkdown.attributes(for: .body)
     textView.linkTextAttributes = [
       .foregroundColor: NSColor.controlAccentColor,
@@ -732,7 +740,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     context.coordinator.syncFromExternalMarkdownIfNeeded(draft.originalText)
     if let view = controller.textView {
       for job in mediaJobs { job.anchor.attach(view) }
-      view.showPendingVideos(mediaJobs)
+      view.showPendingMedia(mediaJobs)
     }
   }
 
@@ -982,7 +990,7 @@ private class DraftImageCell: NSTextAttachmentCell {
       .attribute(.paragraphStyle, at: charIndex, effectiveRange: nil) as? NSParagraphStyle
     let indents = (style?.headIndent ?? 0) - min(0, style?.tailIndent ?? 0)
     let width = max(0, lineFrag.width - 2 * textContainer.lineFragmentPadding - indents)
-    let height = min(440, width * size.height / size.width)
+    let height = DraftMediaLayout.image(size).height(for: width)
     return NSRect(x: 0, y: 0, width: width, height: height)
   }
 
@@ -1009,39 +1017,46 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
   var pasteVideo: ((URL) -> MediaAsset?)?
   private var isAutoFormatting = false
 
-  // Reserve space in TextKit only. A pending movie must never become part of
+  // Reserve space in TextKit only. Pending media must never become part of
   // the draft, its undo history, or a selection copied to another app.
-  private var pendingVideos: [NSHostingView<DraftVideoPlaceholder>] = []
+  private var pendingMedia: [NSHostingView<DraftMediaPlaceholder>] = []
 
-  private func slotHeight(for job: DraftMediaJob) -> CGFloat {
-    playback?.jobID == job.id ? 320 + DraftVideoCard.header + DraftVideoCard.inset : 140
+  private static let mediaParagraph = DraftMarkdown.paragraphStyle(for: .body)
+
+  private func mediaWidth(in container: NSTextContainer) -> CGFloat {
+    max(0, container.containerSize.width - 2 * container.lineFragmentPadding)
   }
 
-  func showPendingVideos(_ jobs: [DraftMediaJob]) {
+  // TextKit adds both line and paragraph spacing to an attachment on its own line.
+  private func slotHeight(for job: DraftMediaJob, in container: NSTextContainer) -> CGFloat {
+    job.layout.height(for: mediaWidth(in: container)) + Self.mediaParagraph.lineSpacing + Self.mediaParagraph.paragraphSpacing
+  }
+
+  func showPendingMedia(_ jobs: [DraftMediaJob]) {
     if let id = playback?.jobID, !jobs.contains(where: { $0.id == id }) { stopVideo() }
-    let videos = jobs.filter { $0.video && $0.anchor.target == nil }
-    guard videos.map(\.id) != pendingVideos.map({ $0.rootView.job.id }) else { return }
-    let previous = Set(pendingVideos.map { $0.rootView.job.id })
-    for view in pendingVideos { view.removeFromSuperview() }
-    pendingVideos = videos.map { job in
-      let view = NSHostingView(rootView: DraftVideoPlaceholder(job: job))
+    let insertions = jobs.filter { $0.anchor.target == nil }
+    guard insertions.map(\.id) != pendingMedia.map({ $0.rootView.job.id }) else { return }
+    let previous = Set(pendingMedia.map { $0.rootView.job.id })
+    for view in pendingMedia { view.removeFromSuperview() }
+    pendingMedia = insertions.map { job in
+      let view = NSHostingView(rootView: DraftMediaPlaceholder(job: job))
       view.sizingOptions = []
       addSubview(view)
       return view
     }
-    layoutManager?.delegate = videos.isEmpty ? nil : self
-    refreshVideoLayout()
-    if let newest = pendingVideos.last, !newest.isHidden, !previous.contains(newest.rootView.job.id) {
+    layoutManager?.delegate = insertions.isEmpty ? nil : self
+    refreshMediaLayout()
+    if let newest = pendingMedia.last, !newest.isHidden, !previous.contains(newest.rootView.job.id) {
       scrollToVisible(newest.frame.insetBy(dx: 0, dy: -8))
     }
   }
 
-  private func refreshVideoLayout() {
+  private func refreshMediaLayout() {
     layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: string.utf16.count),
                                     actualCharacterRange: nil)
     minSize.height = 0
     sizeToFit()
-    positionPendingVideos()
+    positionPendingMedia()
     needsDisplay = true
   }
 
@@ -1050,9 +1065,9 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
                      in textContainer: NSTextContainer, forGlyphRange glyphs: NSRange) -> Bool {
     let range = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
     var changed = false
-    for view in pendingVideos {
+    for view in pendingMedia {
       guard let index = view.rootView.job.anchor.location else { continue }
-      let height = slotHeight(for: view.rootView.job)
+      let height = slotHeight(for: view.rootView.job, in: textContainer)
       if index == 0 && range.location == 0 {
         rect.pointee.origin.y += height
         used.pointee.origin.y += height
@@ -1066,7 +1081,7 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
 
   override func layout() {
     super.layout()
-    positionPendingVideos()
+    positionPendingMedia()
     positionPlayer()
   }
 
@@ -1091,7 +1106,7 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
     let view = player(source) { [weak self] in self?.stopVideo() }
     playback = (anchor, view, jobID)
     addSubview(view)
-    if anchor.target == nil { refreshVideoLayout() }
+    if anchor.target == nil { positionPendingMedia() }
     positionPlayer()
     scrollToVisible(view.frame)
   }
@@ -1100,13 +1115,13 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
     guard let playback else { return }
     self.playback = nil
     playback.view.removeFromSuperview()
-    if playback.anchor.target == nil { refreshVideoLayout() }
+    if playback.anchor.target == nil { positionPendingMedia() }
   }
 
   private func positionPlayer() {
     guard let (anchor, view, id) = playback else { return }
     if anchor.target == nil {
-      guard anchor.location != nil, let slot = pendingVideos.first(where: { $0.rootView.job.id == id }) else {
+      guard anchor.location != nil, let slot = pendingMedia.first(where: { $0.rootView.job.id == id }) else {
         stopVideo()
         return
       }
@@ -1119,33 +1134,39 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
       return
     }
     let glyph = layout.glyphIndexForCharacter(at: index)
-    view.frame = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+    var frame = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
       .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    frame.size = layout.attachmentSize(forGlyphAt: glyph)
+    view.frame = frame
   }
 
-  private func positionPendingVideos() {
-    guard !pendingVideos.isEmpty, let manager = layoutManager, let container = textContainer else { return }
+  private func positionPendingMedia() {
+    guard !pendingMedia.isEmpty, let manager = layoutManager, let container = textContainer else { return }
     manager.ensureLayout(for: container)
+    let width = mediaWidth(in: container)
     var nextY: [CGFloat: CGFloat] = [:]
     let origin = textContainerOrigin
-    for view in pendingVideos {
+    for view in pendingMedia {
       guard let index = view.rootView.job.anchor.location, index <= string.utf16.count else {
         view.isHidden = true
         continue
       }
       view.isHidden = playback?.jobID == view.rootView.job.id
-      let height = slotHeight(for: view.rootView.job)
+      let job = view.rootView.job
       let top: CGFloat
       if index == 0 {
         top = string.isEmpty ? manager.extraLineFragmentRect.maxY : 0
       } else {
         let glyph = manager.glyphIndexForCharacter(at: index - 1)
-        top = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxY
+        let used = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        let style = textStorage?.attribute(.paragraphStyle, at: index - 1, effectiveRange: nil) as? NSParagraphStyle
+        let spacing = style ?? Self.mediaParagraph
+        top = used.maxY + spacing.paragraphSpacing + (index == string.utf16.count && !string.hasSuffix("\n") ? spacing.lineSpacing : 0)
       }
       let y = nextY[top] ?? top
-      view.frame = NSRect(x: origin.x, y: origin.y + y + 8, width: container.containerSize.width,
-                          height: height - 16)
-      nextY[top] = y + height
+      view.frame = NSRect(x: origin.x + container.lineFragmentPadding, y: origin.y + y,
+                          width: width, height: job.layout.height(for: width))
+      nextY[top] = y + slotHeight(for: job, in: container)
     }
     // The last line has no following glyph to extend the scrollable area.
     let height = (nextY.values.max() ?? 0) + 2 * origin.y
@@ -1902,7 +1923,7 @@ private final class DraftVideoCell: DraftImageCell {
   ) -> NSRect {
     var frame = super.cellFrame(for: textContainer, proposedLineFragment: lineFrag,
                                 glyphPosition: position, characterIndex: charIndex)
-    frame.size.height = DraftVideoCard.height(for: frame.width)
+    frame.size.height = DraftMediaLayout.video.height(for: frame.width)
     return frame
   }
 

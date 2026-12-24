@@ -3058,6 +3058,8 @@ actor SendCounter {
     let imgFile = mediaDir.appending(path: "clipboard-test.png")
     try pngBytes.write(to: imgFile)
     try verifyDraftImages(pngBytes, file: imgFile, directory: tempDir)
+    try await DraftAutosaveTests.run()
+    DraftStatisticsTests.run()
     try await DraftBlockTests.run(png: pngBytes, file: imgFile, directory: tempDir)
     let imgAsset = MediaAsset(kind: .image, title: "Test PNG", relativeFilePath: "clipboard-test.png", mimeType: "image/png", source: .imported)
     precondition(MediaClipboard.copyAsset(imgAsset, in: mediaDir, to: testPasteboard))

@@ -79,42 +79,35 @@ struct NewTextView: View {
         TextField("Draft title", text: $draft.title)
           .textFieldStyle(.plain)
           .font(.largeTitle.weight(.bold))
-          .onChange(of: draft.title) { studio.markDraftEdited(draft) }
+          .onChange(of: draft.title) { studio.draftEdited(draft) }
 
         Divider()
-
-        RichDraftEditorView(draft: draft, actions: editorActions, controller: editorController, mediaJobs: jobs) {
-          studio.markDraftEdited(draft)
-        }
-        .padding(.horizontal, -22)
-        .id(draft.id)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        DraftMediaProgress(jobs: jobs)
       }
-      .padding(.horizontal, 24)
+      .padding(.horizontal, RichDraftEditorView.textInset)
       .padding(.top, 32)
       .padding(.bottom, 16)
-      .frame(maxWidth: 800)
 
-      Divider()
-
-      HStack(spacing: 10) {
-        ViewThatFits(in: .horizontal) {
-          Text(LocalizableKey.characterCount.format(draft.plainText.count))
-          Text(draft.plainText.count, format: .number)
-        }
-        .font(.callout.monospacedDigit())
-        .foregroundStyle(.secondary)
-        Spacer()
-        if studio.activeRun?.draftID == draft.id {
-          Button("Review Results") { studio.selectedDestination = .composer }
-        }
-        Button("Save Draft") { studio.saveDraft(draft) }
-          .keyboardShortcut("s", modifiers: .command)
+      RichDraftEditorView(draft: draft, actions: editorActions, controller: editorController, mediaJobs: jobs) {
+        studio.draftEdited(draft)
       }
-      .buttonStyle(.bordered)
-      .padding(.horizontal, 22)
-      .frame(minHeight: 66)
+      .id(draft.id)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .overlay(alignment: .bottomTrailing) {
+        HStack(spacing: 10) {
+          if studio.activeRun?.draftID == draft.id {
+            Button("Review Results") { studio.selectedDestination = .composer }
+              .buttonStyle(.glass).buttonBorderShape(.capsule).controlSize(.large)
+          }
+          DraftStatisticsButton(draft: draft)
+        }
+        .padding(16)
+      }
+
+      if !jobs.isEmpty {
+        DraftMediaProgress(jobs: jobs)
+          .padding(.horizontal, RichDraftEditorView.textInset)
+          .padding(.vertical, 12)
+      }
     }
     .background(Color(nsColor: .textBackgroundColor))
   }
@@ -335,7 +328,7 @@ struct NewTextView: View {
             draft.selectedWorkflowID = workflow.id
             draft.selectedWorkflowVersionNumber = workflow.currentVersionNumber
             draft.enabledPlatforms = workflow.targetPlatforms
-            studio.saveDraft(draft)
+            studio.draftEdited(draft)
           }
         )) {
           ForEach(studio.activeWorkflows) { workflow in
@@ -362,7 +355,7 @@ struct NewTextView: View {
         } else {
           draft.enabledPlatforms.removeAll { $0 == platform }
         }
-        studio.saveDraft(draft)
+        studio.draftEdited(draft)
       }
     )
 

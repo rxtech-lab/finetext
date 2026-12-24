@@ -174,6 +174,15 @@
 "languageCount" = "%lld 种语言";
 "imageCount" = "%lld 张图片";
 "characterCount" = "%lld 个字符";
+"textStatistics" = "文本统计";
+"statisticsWords" = "字数";
+"statisticsWordsHint" = "每个汉字计为一个字，其他文字按单词计。";
+"statisticsChinese" = "汉字";
+"statisticsParagraphs" = "段落";
+"statisticsCharacters" = "字符";
+"statisticsWithoutSpaces" = "不含空格";
+"statisticsWithoutPunctuation" = "不含空格和标点";
+"statisticsPunctuation" = "标点符号";
 "again" = "再次使用：%1$@ · %2$@";
 "translationSource" = "%1$@ · 来源：%2$@";
 "noArtDirection" = "无美术指导 · %@";
