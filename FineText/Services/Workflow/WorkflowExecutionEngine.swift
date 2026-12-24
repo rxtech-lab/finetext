@@ -143,6 +143,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     private let mediaDirectory: URL
     let executor: any WorkflowStepExecutor
     var isPaused = false
+    /// A step stopped while others in its flow are still running.
+    var onStepFinished: (@MainActor (WorkflowStepDefinition, WorkflowRun) -> Void)?
     private(set) var activeExternalJobNotice: String?
 
     init(
@@ -885,6 +887,10 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 }
                 guard let finished = try await group.next() else { break }
                 running.remove(finished)
+                // The caller reports the end of the flow, which covers its last step.
+                if !queue.isEmpty || !running.isEmpty, !Task.isCancelled, executed.contains(finished), let step = stepByID[finished] {
+                    onStepFinished?(step, run)
+                }
             }
         }
 
@@ -2170,7 +2176,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             } else {
                 var request = composition.productionPrompt(narration: narrate, music: score, length: step.videoLength)
                 if planLength, let existingVoice {
-                    request = "The existing narration lasts \(existingVoice)s. End naturally after it finishes.\n" + request
+                    request = "The existing narration lasts \(existingVoice)s. End naturally within a few seconds after it finishes.\n" + request
                 }
                 entry = try .init(plan: await corrected(.scriptAndScore, request) { reply in
                     let plan = try FilmProductionPlan.parse(reply, narration: narrate, music: score)
@@ -2213,14 +2219,13 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                         return voice.clip.parts[next].start
                     }
                     let length = voice.clip.duration ?? Double(composition.seconds)
-                    try composition.fit(narration: length, followVoice: planLength)
+                    try composition.fit(narration: length)
                     payloads += try Self.payloads(voice.clip, takes: voice.takes, title: step.title + " narration", captions: voice.clip.srt(trim: length))
                     audio.append(voice.clip)
                     await AgentActivity.show(FilmPreview(composition, animation: nil, audio: audio, visuals: cutaways))
                 }
-                if planLength, let existingVoice {
-                    // Auto has no target to honor, so a wrong estimate must not leave a silent tail.
-                    try composition.fit(narration: existingVoice, followVoice: !custom)
+                if let existingVoice {
+                    try composition.fit(narration: existingVoice)
                 }
                 if planLength {
                     let target = custom ? " (target \(VideoLength.formatted(step.videoSeconds)))" : ""
@@ -2247,9 +2252,9 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                 await soundtracks.set(nil as SoundtrackCache.Entry?, for: key)
                 throw FilmStudioError.filmUnavailable(id)
             }
-        } else if custom, let existingVoice {
-            // A local template needs no model request to time it to a recorded voice.
-            try composition.fit(narration: existingVoice, followVoice: true)
+        } else if custom || step.usesMotionAgent, let existingVoice {
+            // Timing the film to a recorded voice needs no model request.
+            try composition.fit(narration: existingVoice)
         }
 
         // The timeline fills in as sound arrives. The picture follows with the first usable draft.

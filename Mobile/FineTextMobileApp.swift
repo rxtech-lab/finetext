@@ -11,6 +11,7 @@ struct FineTextMobileApp: App {
     let workspace = StudioPersistence.openWorkspace(for: .current)
     let studio = MobileStudio(context: workspace.container.mainContext, storageHealth: workspace.health, feedback: Feedback())
     if workspace.syncs { CloudSync.shared.start(context: workspace.container.mainContext) { studio.reloadAll() } }
+    GenerationNotifier.shared.start { id, draftID in studio.openGeneration(id, draftID: draftID) }
     let chat = StudioAgentChat(studio: studio, providers: studio.providers)
     #if DEBUG
     if ProcessInfo.processInfo.arguments.contains("-FineTextAgentPreview") { chat.seedPreviewTranscript(includeQuestion: false) }

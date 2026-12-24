@@ -159,13 +159,14 @@ struct FilmStudioComposition: Sendable {
 }
 
 extension FilmStudioComposition {
-  /// Leave one beat after speech. With `followVoice` the film can shrink as well as grow.
-  mutating func fit(narration duration: Double, followVoice: Bool = false) throws {
+  /// Leave one beat after speech. Keep a planned ending that runs a little longer, but never a long silent tail.
+  mutating func fit(narration duration: Double) throws {
     guard duration >= 0, let required = Int(exactly: (duration + 1).rounded(.up)),
           VideoLength.validSeconds.contains(required) else {
       throw FilmStudioError.toolError("Invalid narration duration.")
     }
-    seconds = followVoice && duration > 0 ? required : max(seconds, required)
+    let ending = min(8, max(2, required / 20))
+    seconds = duration > 0 ? min(max(seconds, required), required + ending) : max(seconds, required)
   }
 
   mutating func applyPlannedLength(_ plan: FilmProductionPlan) throws {
@@ -199,10 +200,10 @@ extension FilmStudioComposition {
       Aim for about \(seconds) seconds. This is a flexible target. Choose durationSeconds near it at a natural pace. \
       Finish sooner if the material runs out, or go longer to finish an idea. Never pad, repeat, rush or cut off content to hit the target.
       """
-      limit = "Write for your chosen duration at a natural speaking pace. The final edit will follow the recording."
+      limit = "Write for your chosen duration at a natural speaking pace. The final edit will be adjusted to the recording."
     case .auto:
       timing = "Choose the film duration in whole seconds based on the source, creative direction and natural pacing. Allow time to read the text and hear any narration."
-      limit = "Write for your chosen duration at a natural speaking pace. The final edit will follow the recording."
+      limit = "Write for your chosen duration at a natural speaking pace. The final edit will be adjusted to the recording."
     default:
       timing = "You are directing a film of about \(seconds)s."
       limit = "It must fit \(seconds) seconds when spoken: at most \(Int(Double(seconds) * 2.3)) words, or \(seconds * 4) characters for Chinese, Japanese or Korean."

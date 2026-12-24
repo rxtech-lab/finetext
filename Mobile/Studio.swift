@@ -106,6 +106,13 @@ typealias StudioController = MobileStudio
     if isCompact { panel = nil }
   }
 
+  /// Opens the draft a notification is about, with its flow next to it.
+  func openGeneration(_ id: UUID, draftID: UUID) {
+    guard let draft = drafts.first(where: { $0.id == draftID }) else { return }
+    editDraft(draft)
+    if runs.contains(where: { $0.id == id }) { panel = .flow }
+  }
+
   /// Only one assistant is on screen at a time, so its confirmations have one place to appear.
   func openAssistant() {
     if !isCompact, destination == .drafts, activeDraft != nil { panel = .assistant } else { showsAssistant = true }
@@ -312,14 +319,17 @@ typealias StudioController = MobileStudio
   private func execute(_ run: WorkflowRun, draft: ContentDraft, with engine: WorkflowExecutionEngine) async {
     showOverlay("Running \(run.workflowName)…", symbol: "play.circle", isWorking: true)
     executingRun = run
+    GenerationNotifier.shared.prepare()
     let background = UIApplication.shared.beginBackgroundTask(withName: "Flow")
     let task = Task {
       do {
         _ = try await engine.execute(run: run, originalText: run.sourceText(for: draft), draftTitle: draft.title,
                                      storageHealth: storageHealth)
+        GenerationNotifier.shared.send(.init(flow: run))
         let failed = run.stepResults.contains { $0.state == .failed }
         feedback.show("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete", error: failed)
       } catch {
+        if !Task.isCancelled { GenerationNotifier.shared.send(.init(flow: run, error: error)) }
         feedback.show(Task.isCancelled ? "Flow stopped" : error.localizedDescription, error: !Task.isCancelled)
       }
     }

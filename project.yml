@@ -159,6 +159,7 @@ targets:
       - FineText/Services/StudioDestination.swift
       - FineText/Services/Keychain.swift
       - FineText/Services/DraftMarkdown.swift
+      - FineText/Services/GenerationNotifier.swift
       - FineText/Services/GenerationUsage.swift
       - FineText/Services/GrammarMarkup.swift
       - FineText/Services/OpenAIClient.swift

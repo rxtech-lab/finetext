@@ -23,6 +23,10 @@ To announce a feature, append a card with a unique `slug` to `WhatsNewFeature.al
 
 Open **Result** to reveal or save either file. **Save to Desktop** in Composer copies the movie and its captions together. To export captions again without regenerating the video, add **Export Captions** directly after **Generate Video** or **Translate Video Project** and choose WebVTT, SRT, or both.
 
+## Notifications
+
+FineText sends a notification when a video, a music track or a flow finishes, fails or needs review. In a flow, a video or music step reports on its own if other steps are still running, then the flow's notification replaces it. Nothing is sent when you stop the work yourself. Click a notification to open its flow or draft. FineText asks for permission the first time you start one of these. Change it later in **System Settings → Notifications**. On iPhone and iPad, flows send the same notifications.
+
 ## Writing checks
 
 Choose **Drafts → Check Writing** for one draft or **Flows → Add Step → Text** to reuse a check. Choose a text model in the sheet or step inspector. The model receives the draft and any retrieved excerpts.
@@ -72,7 +76,7 @@ Right-click an editable **Generate Video** step and choose **Translate Video Pro
 
 In a Flow, select **Generate Video** and choose **Video model** for cloud footage or **Remotion video** for an editable template or agent design. The video and music pickers list Film Studio models. **Generate Narrative** chooses a script writer from your text models and agents. **Generate Narration** chooses a speech provider. For an agent-designed Remotion video, enable Music or Narration to configure that track.
 
-For **Remotion video**, the **Length** menu offers **Short** (30 seconds, the default), **Medium** (1:30), **Long** (5 minutes), **Auto** and **Custom**. Auto lets the agent choose a duration from the draft and directions on each run. With narration, the film ends about a second after the voice. Custom accepts any positive whole-second length as seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Agent designs can grow to fit narration. Cloud clips use the durations supported by the selected video model.
+For **Remotion video**, the **Length** menu offers **Short** (30 seconds, the default), **Medium** (1:30), **Long** (5 minutes), **Auto** and **Custom**. Auto lets the agent choose a duration from the draft and directions on each run. With narration, agent designs are adjusted to end within a few seconds of the voice, whichever length you choose. Custom accepts any positive whole-second length as seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Cloud clips use the durations supported by the selected video model.
 
 For agent designs, the agent builds the animation in steps. It saves a skeleton with every scene timed, then draws one scene per edit. FineText checks each step in Film Studio and keeps the last working version if an edit fails, and the preview updates as scenes arrive. Models and agents that accept images then get one look at the rendered frames to fix layout problems. Local models, and models that can’t call tools, write the complete file in one reply instead.
 

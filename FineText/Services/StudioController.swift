@@ -149,6 +149,9 @@ extension Workspace {
 
     reloadAll()
 
+    workflowEngine.onStepFinished = { step, run in
+      GenerationNotifier.shared.send(.init(step: step, in: run))
+    }
     autosave.onFailure = { [weak self] error in
       self?.showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
     }
@@ -270,6 +273,16 @@ extension Workspace {
   func editDraft(_ draft: ContentDraft) {
     selectDraft(draft)
     selectedDestination = .drafts
+  }
+
+  /// Opens the flow or draft a notification is about.
+  func openGeneration(_ id: UUID, draftID: UUID) {
+    guard let draft = drafts.first(where: { $0.id == draftID }) else { return }
+    if let run = runs.first(where: { $0.id == id }) {
+      openFlow(for: draft, workflowID: run.workflowID)
+    } else {
+      editDraft(draft)
+    }
   }
 
   func createNewDraft(from session: RefinementSession? = nil) {
@@ -614,6 +627,7 @@ extension Workspace {
 
   private func performFlow(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope) async {
     let progressID = actionOverlay?.id
+    GenerationNotifier.shared.prepare()
     var failure: (step: String, error: FilmStudioError)?
     do {
       _ = try await workflowEngine.execute(
@@ -632,6 +646,7 @@ extension Workspace {
         showOverlay("Flow stopped. Submitted external jobs may continue.", symbol: "stop.circle")
         return
       }
+      GenerationNotifier.shared.send(.init(flow: run))
       // A different draft or run may have been opened while this one was executing.
       guard activeRun?.id == run.id else {
         if actionOverlay?.id == progressID { clearOverlay() }
@@ -646,6 +661,7 @@ extension Workspace {
       showOverlay("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete",
                   symbol: failed ? "exclamationmark.triangle" : "checkmark.circle", isError: failed)
     } catch {
+      if !Task.isCancelled { GenerationNotifier.shared.send(.init(flow: run, error: error)) }
       showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
     }
   }

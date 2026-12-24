@@ -3,7 +3,11 @@ import Foundation
 /// LinkedIn Posts API connector with independent member/organization analytics qualification.
 struct LinkedInPublishingConnector: PublishingConnector {
   let platform: PublishingPlatform = .linkedin
-  private static let apiVersion = "202501"
+  static let apiVersion = "202611"
+  var send: LinkedInMediaUpload.Send = { try await URLSession.shared.data(for: $0) }
+  var accessToken: @Sendable (PublishingAccountSnapshot) async throws -> String = {
+    try await SocialOAuthService.validAccessToken(for: $0)
+  }
 
   var capabilities: ConnectorCapabilities {
     ConnectorCapabilities(
@@ -28,8 +32,11 @@ struct LinkedInPublishingConnector: PublishingConnector {
     if let account, !account.publishingPermission.canDirectPublish {
       issues.append(.init(severity: .blocker, code: "auth", message: "LinkedIn publishing permission missing.", suggestedAction: "Reconnect LinkedIn"))
     }
-    if Self.composedText(for: composition).isEmpty {
-      let message = account == nil ? "Add post text to share on LinkedIn in your browser." : "LinkedIn post text cannot be empty."
+    if account != nil, let message = LinkedInMediaUpload.validate(mediaAssets, selected: composition.mediaAssetIDs) {
+      issues.append(.init(severity: .blocker, code: "media", message: message, suggestedAction: "Choose Media"))
+    }
+    if Self.composedText(for: composition).isEmpty && (account == nil || mediaAssets.isEmpty) {
+      let message = account == nil ? "Add post text to share on LinkedIn in your browser." : "Add text or media to your LinkedIn post."
       issues.append(.init(severity: .blocker, code: "empty", message: message, suggestedAction: "Add Post Copy"))
     }
     if composition.caption.count > 3000 {
@@ -71,6 +78,10 @@ struct LinkedInPublishingConnector: PublishingConnector {
       return PublishOutcome(state: .authorizationExpired, remotePostID: nil, remotePostURL: nil, errorMessage: "LinkedIn authorization expired.")
     }
 
+    if let issue = validate(composition: composition, mediaAssets: mediaAssets, account: account)
+      .first(where: { $0.severity == .blocker }) {
+      return PublishOutcome(state: .rejected, remotePostID: nil, remotePostURL: nil, errorMessage: issue.message)
+    }
     if account.isSimulated {
       let postID = "urn:li:share:\(idempotencyKey.prefix(10))"
       return PublishOutcome(
@@ -83,7 +94,7 @@ struct LinkedInPublishingConnector: PublishingConnector {
 
     let token: String
     do {
-      token = try await SocialOAuthService.validAccessToken(for: account)
+      token = try await accessToken(account)
     } catch {
       return PublishOutcome(state: .authorizationExpired, remotePostID: nil, remotePostURL: nil, errorMessage: error.localizedDescription)
     }
@@ -93,9 +104,9 @@ struct LinkedInPublishingConnector: PublishingConnector {
     }
 
     let visibility = composition.visibility == .publicPost ? "PUBLIC" : "CONNECTIONS"
-    let payload: [String: Any] = [
+    var payload: [String: Any] = [
       "author": account.remoteAccountID,
-      "commentary": composition.caption.trimmed,
+      "commentary": Self.composedText(for: composition),
       "visibility": visibility,
       "distribution": [
         "feedDistribution": "MAIN_FEED",
@@ -106,15 +117,24 @@ struct LinkedInPublishingConnector: PublishingConnector {
       "isReshareDisabledByAuthor": false,
     ]
 
-    var req = URLRequest(url: URL(string: "https://api.linkedin.com/rest/posts")!)
-    req.httpMethod = "POST"
-    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.setValue(Self.apiVersion, forHTTPHeaderField: "LinkedIn-Version")
-    req.setValue("2.0.0", forHTTPHeaderField: "X-Restli-Protocol-Version")
-    req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+    let client = LinkedInMediaUpload(owner: account.remoteAccountID, token: token, send: send)
+    if !mediaAssets.isEmpty {
+      let ordered = composition.mediaAssetIDs.compactMap { id in mediaAssets.first { $0.id == id } }
+      do {
+        payload["content"] = try await client.content(for: ordered)
+      } catch {
+        // No post request has been sent yet. Do not mark upload interruptions as ambiguous submissions.
+        let failure = error as? LinkedInMediaUpload.Failure
+        return PublishOutcome(
+          state: failure?.authorizationExpired == true ? .authorizationExpired : .rejected,
+          remotePostID: nil, remotePostURL: nil,
+          errorMessage: failure?.message ?? "LinkedIn media upload did not complete. No post was created. Try again."
+        )
+      }
+    }
 
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let req = try client.request("posts", json: payload)
+    let (data, resp) = try await send(req)
     guard let http = resp as? HTTPURLResponse else {
       return PublishOutcome(state: .needsVerification, remotePostID: nil, remotePostURL: nil, errorMessage: "Invalid response from LinkedIn API.")
     }
@@ -126,7 +146,10 @@ struct LinkedInPublishingConnector: PublishingConnector {
       return PublishOutcome(state: .rejected, remotePostID: nil, remotePostURL: nil, errorMessage: "LinkedIn rejected post (HTTP \(http.statusCode)): \(bodyText)")
     }
 
-    let postURN = http.value(forHTTPHeaderField: "x-restli-id") ?? "urn:li:share:\(idempotencyKey.prefix(10))"
+    guard let postURN = http.value(forHTTPHeaderField: "x-restli-id")?.trimmed, !postURN.isEmpty else {
+      return PublishOutcome(state: .needsVerification, remotePostID: nil, remotePostURL: nil,
+                            errorMessage: "LinkedIn accepted the request without returning a post ID. Check LinkedIn before retrying.")
+    }
     return PublishOutcome(
       state: .published,
       remotePostID: postURN,

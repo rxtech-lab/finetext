@@ -110,7 +110,7 @@ enum MotionDesignTests {
         // The film is finished, so an edit left broken is dropped at the end of the turn.
         check(await isRejected { try await session.edit("Sunrise<", with: "<path pathLength={1} /><") } != nil)
       case 4:
-        precondition(!turn.sheets.isEmpty && turn.prompt.contains("Sunrise<") && !turn.prompt.contains("pathLength"))
+        precondition(!turn.sheets.isEmpty && turn.prompt.contains("Sunrise<") && !turn.prompt.contains("<path pathLength="))
         check(await transport.reviewSamples.count == 2, "Review the repaired frames before export")
       case 5:
         precondition(turn.prompt.contains("completely off the canvas in some frames"), "An export error goes back to the agent")
@@ -578,6 +578,23 @@ enum MotionDesignTests {
 
   @MainActor private static func verifyFallback(tempDir: URL, text: ModelRef) async throws {
     let sample = StudioWorkflowTests.motionSample
+    let sourceOnly = AgentFilmTransport(film: FilmFixture.film)
+    await sourceOnly.setRejectFrame(false)
+    let calls = Mutex(0)
+    let (engine, job, _) = try run(tempDir, sourceOnly, text: text) { session, turn, _ in
+      switch calls.withLock({ $0 += 1; return $0 }) {
+      case 1: _ = try await session.write(sample)
+      case 2:
+        precondition(!turn.sheets.isEmpty)
+        return nil
+      case 3:
+        precondition(turn.sheets.isEmpty && turn.prompt.contains("Check occlusion") && turn.prompt.contains("Current src/Composition.tsx"))
+      default: preconditionFailure("The source-only check runs once")
+      }
+      return .init(text: "Done")
+    }
+    _ = try await engine.execute(run: job, originalText: "Draft", storageHealth: .persistent)
+    precondition(job.status == .completed && calls.withLock { $0 } == 3)
     let designers: [(asks: Int, MotionDesigner)] = [
       (1, { _, _, _ in nil }),
       (1, { _, _, _ in throw APIError.http(400, "Tools are not supported") }),

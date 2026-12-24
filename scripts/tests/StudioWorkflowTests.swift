@@ -182,7 +182,8 @@ actor MockFilmStudioTransport: FilmStudioTransport {
       return ["id": "sequence"]
     case "sequence_add_clip" where motionSource != nil && arguments["track"] as? String == "V2":
       precondition(arguments["source_id"] as? String == "remotion:remotion-item")
-      precondition(arguments["duration"] as? Double == 24)
+      // The 24s plan is pulled in to fit 12s of narration.
+      precondition(arguments["duration"] as? Double == 15)
       tracks.append("V2")
       return [:]
     case "sequence_add_clip" where motionSource != nil && arguments["track"] as? String == "V1":
@@ -199,7 +200,9 @@ actor MockFilmStudioTransport: FilmStudioTransport {
       maxConcurrentLocalRenders = max(maxConcurrentLocalRenders, activeLocalRenders)
       defer { activeLocalRenders -= 1 }
       try await Task.sleep(for: .milliseconds(50))
-      return try FilmFixture.tool(name, arguments)
+      var rendered = try FilmFixture.tool(name, arguments)
+      if motionSource != nil { rendered["duration"] = "15" }
+      return rendered
     case "video_job_status":
       statusCalls += 1
       return ["film_id": arguments["film_id"] as? String ?? "", "item_id": arguments["item_id"] as? String ?? "", "job_id": arguments["job_id"] as? String ?? "", "status": "interruptedResumable"]
@@ -1126,7 +1129,7 @@ actor SendCounter {
     let silentClips = await silentFilm.clips
     precondition(silentClips.last == "remotion:item 0-73")
     print("PASS: automatic template timing retries invalid lengths and silent agent motion uses the chosen duration")
-    try await verifyAutoFollowsVoice(text: text)
+    try await verifyLengthFitsVoice(text: text)
 
     var cloud = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube, instructions: "Slow pan",
                                        aspectRatio: "9:16", videoModelID: "cloud/action")
@@ -1295,7 +1298,7 @@ actor SendCounter {
     let source = await transport.motionSource ?? ""
     precondition(music == "Piano" && narration == "Softly")
     precondition(tracks == ["V2", "A1", "A2", "V1", "V1", "V2", "A1", "A2", "V1", "V1"] && rates == [24, 60])
-    precondition(source.contains("COMPOSITION_DURATION_IN_FRAMES = 576") && source.contains("Open"))
+    precondition(source.contains("COMPOSITION_DURATION_IN_FRAMES = 360") && source.contains("Open"))
     let assets = try context.fetch(FetchDescriptor<MediaAsset>())
     let other = run.result(for: motion.id)!.inspectorMedia(from: assets).other
     precondition(Set(other.map(\.kind)) == [.image, .video])
@@ -1348,11 +1351,11 @@ actor SendCounter {
   }
 
   /// The planner guesses the length before anything is recorded. A wrong guess must not leave a silent tail.
-  @MainActor static func verifyAutoFollowsVoice(text: ModelRef) async throws {
+  @MainActor static func verifyLengthFitsVoice(text: ModelRef) async throws {
     // The recorded take lasts 40s. The earlier step's voice lasts 52.4s.
     let earlier = FilmStudioClip(kind: .narration, filmID: "film",
       parts: [FilmTrackPart(source: "narration:take", start: 0, duration: 52.4, length: 52.4, text: "Draft", fileURL: nil)], brief: "Draft")
-    for (planned, voice, seconds) in [(600, nil, 41), (20, nil, 41), (600, earlier, 54), (20, earlier, 54)] as [(Int, FilmStudioClip?, Int)] {
+    for (planned, voice, seconds) in [(600, nil, 43), (20, nil, 41), (42, nil, 42), (600, earlier, 56), (20, earlier, 54)] as [(Int, FilmStudioClip?, Int)] {
       let transport = AgentFilmTransport(film: FilmFixture.film)
       await transport.setRejectFrame(false)
       let executor = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
@@ -1374,7 +1377,7 @@ actor SendCounter {
       let clips = await transport.clips
       precondition(clips.contains("remotion:item 0-\(seconds)"), "Planned \(planned)s, got \(clips)")
     }
-    print("PASS: Auto length ends with recorded or existing narration")
+    print("PASS: film length stays close to recorded or existing narration")
   }
 
   static func verifyVideoLengths() async throws {
@@ -1405,10 +1408,14 @@ actor SendCounter {
     var timed = try FilmStudioComposition(step: flexible, text: "Natural pacing")
     try timed.applyPlannedLength(FilmProductionPlan(durationSeconds: 426))
     precondition(timed.seconds == 426)
-    try timed.fit(narration: 387.2, followVoice: true)
-    precondition(timed.seconds == 389 && timed.sectionCount == 9 && flexible.videoSeconds == 420)
-    try timed.fit(narration: 429.1, followVoice: true)
+    try timed.fit(narration: 387.2)
+    precondition(timed.seconds == 397 && timed.sectionCount == 9 && flexible.videoSeconds == 420)
+    try timed.fit(narration: 429.1)
     precondition(timed.seconds == 431)
+    // A planned ending close to the voice stays as it is.
+    try timed.applyPlannedLength(FilmProductionPlan(durationSeconds: 435))
+    try timed.fit(narration: 429.1)
+    precondition(timed.seconds == 435)
     let request = timed.productionPrompt(narration: true, music: false, length: .custom)
     precondition(request.contains("flexible target") && !request.contains("at most"))
     for seconds in [10, 15, 60] {
@@ -2936,6 +2943,7 @@ actor SendCounter {
 
   @MainActor static func main() async throws {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
+    try await LinkedInPublishingTests.run(in: tempDir)
     try await verifyGoogleLoopback()
     try await verifyEmailStepAndOAuth(in: tempDir)
     try await verifyRewritePresets()
@@ -2956,6 +2964,7 @@ actor SendCounter {
     try await verifyRewriteDestinations(in: tempDir)
     try await PostContentTests.run(in: tempDir)
     await FlowExplainerTests.run()
+    try await GenerationNoticeTests.run(in: tempDir)
     try await DraftImprovementTests.run(in: tempDir)
     try DraftSyncTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)

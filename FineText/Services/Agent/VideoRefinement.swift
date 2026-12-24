@@ -305,8 +305,22 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     guard let prompt = prompt?.trimmed, !prompt.isEmpty else { throw ToolError("Describe the new \(kind.rawValue).") }
     studio.showOverlay("Generating \(kind.displayName.lowercased())…", symbol: kind.symbolName, isWorking: true)
     defer { studio.clearOverlay() }
-    let film = try await studio.filmStudio.composition(current.video)
-    let id = current.video.filmID
+    var failure: (any Error)?
+    if kind == .music { GenerationNotifier.shared.prepare() }
+    defer { if kind == .music { notify(.music, error: failure) } }
+    do {
+      return try await generateAudio(kind, prompt: prompt, direction: direction, chapters: chapters, current: current.video, keeping: audio)
+    } catch {
+      failure = error
+      throw error
+    }
+  }
+
+  private func generateAudio(_ kind: MediaAssetKind, prompt: String, direction: String?, chapters: [JSONValue],
+                             current video: FilmStudioClip, keeping tracks: [FilmStudioClip]) async throws -> [String: Any] {
+    var audio = tracks
+    let film = try await studio.filmStudio.composition(video)
+    let id = video.filmID
     let sound = kind == .narration
       ? try await studio.filmStudio.recordNarration(filmID: id, passages: [.init(text: prompt)], instructions: direction ?? "", canCreateFilm: false)
       : try await studio.filmStudio.composeScore(filmID: id, chapters: try Self.score(prompt, chapters: chapters, seconds: Double(film.seconds)), canCreateFilm: false)
@@ -322,6 +336,11 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     await loadPreview()
     return ["duration_seconds": clip.duration ?? 0, "film_duration_seconds": film.seconds,
             "next": "Retime the scenes and film length to fit the narration, then call render_video."]
+  }
+
+  private func notify(_ media: GenerationNotice.Media, error: (any Error)? = nil) {
+    guard !Task.isCancelled, let run else { return }
+    GenerationNotifier.shared.send(.init(media, id: run.id, draftID: run.draftID, name: step?.title ?? run.workflowName, error: error))
   }
 
   static func score(_ prompt: String, chapters: [JSONValue], seconds: Double) throws -> [FilmScoreChapter] {
@@ -386,6 +405,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
         hasUnrenderedChanges = false
         studio.reloadAll()
         studio.showOverlay("Updated \(step.title)", symbol: "checkmark.circle")
+        notify(.video)
         let outdated = run.stepResults.filter { $0.state == .outdated }.map(\.stepKind.title)
         let duration = VideoLength.formatted(film.seconds)
         return "Rendered the updated video (\(duration))." + (outdated.isEmpty ? "" : " Rerun \(outdated.joined(separator: ", ")).")
@@ -394,11 +414,13 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
           studio.clearOverlay()
           throw CancellationError()
         }
+        notify(.video, error: error)
         studio.showOverlay("Couldn’t render the video", symbol: "exclamationmark.triangle", isError: true)
         throw error
       }
     }
     rendering = true
+    GenerationNotifier.shared.prepare()
     studio.showOverlay("Rendering \(step.title)…", symbol: "film", isWorking: true)
     return Self.queued
   }

@@ -1,0 +1,15 @@
+rules:
+  dead-code:
+    enabled: true
+    severity: error
+  lsp-swift:
+    enabled: true
+  max-file-lines:
+    enabled: true
+    options:
+      maxLines: 800
+    severity: error
+  swiftui-missing-environment:
+    enabled: true
+    severity: error
+schemaVersion: 1
