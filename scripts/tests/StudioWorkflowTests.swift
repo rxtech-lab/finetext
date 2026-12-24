@@ -417,6 +417,39 @@ actor SendCounter {
 // MARK: - Main Test Runner
 
 @main struct StudioWorkflowTests {
+  @MainActor static func verifyGoogleLoopback() async throws {
+    let server = LoopbackOAuthServer()
+    defer { server.stop() }
+    let redirect = try await server.start()
+    precondition(redirect.scheme == "http" && redirect.host == "127.0.0.1")
+    precondition((redirect.port ?? 0) > 0 && redirect.path == "/callback")
+
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let unrelated = redirect.deletingLastPathComponent().appending(path: "callback-other")
+    let (_, missing) = try await session.data(for: URLRequest(url: unrelated, timeoutInterval: 3))
+    precondition((missing as? HTTPURLResponse)?.statusCode == 404)
+
+    // The browser can redirect before the app reaches waitForCallback().
+    let expected = redirect.appending(queryItems: [
+      URLQueryItem(name: "state", value: "test-state"),
+      URLQueryItem(name: "code", value: "test-code")
+    ])
+    let (page, response) = try await session.data(for: URLRequest(url: expected, timeoutInterval: 3))
+    precondition((response as? HTTPURLResponse)?.statusCode == 200 && !page.isEmpty)
+    let callback = try await server.waitForCallback(timeoutSeconds: 3)
+    precondition(callback == expected)
+
+    let idle = LoopbackOAuthServer()
+    defer { idle.stop() }
+    _ = try await idle.start()
+    do {
+      _ = try await idle.waitForCallback(timeoutSeconds: 0.05)
+      preconditionFailure("A missing OAuth callback must time out")
+    } catch SocialOAuthError.userCancelled {}
+    print("PASS: Gmail and YouTube loopback startup, callback delivery, unrelated requests and timeout")
+  }
+
   @MainActor static func verifyEmailStepAndOAuth(in directory: URL) async throws {
     // 1. OAuth authorize URLs & PKCE parameters for Gmail and Outlook
     let pkce = OAuthPKCEHelper.generatePKCE()
@@ -680,7 +713,7 @@ actor SendCounter {
   @MainActor static func verifyRewritePresets() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let catalog = try PresetCatalog.decode(Data(contentsOf: root.appending(path: "FineText/Resources/presets.json")))
-    for platform in PublishingPlatform.allCases {
+    for platform in PublishingPlatform.connectedPlatforms {
       let options = RewritePresets(platform: platform, presetID: nil, catalog: catalog)
       precondition(options.selected?.id == platform.defaultPresetID, "Missing preset for \(platform)")
       precondition(!options.choices.contains { $0.id == "grammar" })
@@ -737,6 +770,83 @@ actor SendCounter {
     let narrative = try await prompt(.x, "x", kind: .generateNarrative)
     precondition(!shared.contains("guidelines:") && !narrative.contains("280"))
     print("PASS: Platform rewrite presets, template rendering, tone overrides and branch isolation")
+  }
+
+  @MainActor static func verifyCustomPlatforms(in directory: URL) async throws {
+    let url = directory.appending(path: "custom-posts.store")
+    let store = StudioPersistence.makeContainer(url: url)
+    let context = store.container.mainContext
+    let draft = ContentDraft(originalText: "Friday launch", enabledPlatforms: [.custom])
+    context.insert(draft)
+    let platform = CustomPlatform(name: "Bulletin", instruction: "Keep the day", symbol: "newspaper",
+                                  tone: .professional, characterLimit: 80, variants: [
+      .init(name: "Brief", instruction: "No hashtags", tone: .bold, characterLimit: 9),
+      .init(name: "Digest", instruction: "Add an intro")
+    ])
+    let short = platform.choices[1]
+    let long = platform.choices[2]
+    var temporary = TemporaryBranchOverride(platform: .custom)
+    temporary.customPlatform = platform
+    temporary.presetID = short.presetID
+    draft.temporaryBranches = [temporary]
+    let temporarySteps = WorkflowExecutionEngine.effectiveSteps(from: [], enabledPlatforms: [.custom],
+                                                               temporaryBranches: draft.temporaryBranches)
+    precondition(temporarySteps.first?.customChoice == short)
+    draft.temporaryBranches = []
+    precondition(short.id != long.id && long.tone == .professional && long.characterLimit == 80)
+    let item = RewriteItem(presetID: "message", tone: .natural, model: ModelRef(providerID: UUID(), modelID: "writer"))
+    item.apply(short)
+    precondition(item.defaultTone == .bold && item.characterLimit == 9 && item.platformSymbol == "newspaper")
+    precondition(item.customPlatformInstruction?.contains("at most 9 characters") == true)
+    var a = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .custom, presetID: short.presetID, wordLimit: 2)
+    a.customPlatform = platform
+    var b = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .custom, orderIndex: 1, presetID: long.presetID)
+    b.customPlatform = platform
+    b.publishURL = "https://example.org/post"
+    var edited = a
+    edited.customPlatform?.instruction = "Updated"
+    precondition(edited.configurationFingerprint != a.configurationFingerprint)
+    let steps = [WorkflowStepDefinition(kind: .originalText),
+                 WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.custom]), a, b]
+    let executor = LiveWorkflowStepExecutor(textGenerator: { prompt, _ in
+      precondition(prompt.contains("Keep the day") && prompt.contains("Friday launch"))
+      if prompt.contains("Bulletin · Brief") {
+        precondition(prompt.contains("Tone: bold") && prompt.contains("No hashtags") && prompt.contains("at most 9 characters"))
+        return (prompt.contains("Previous attempt:") ? "Friday 🚀" : "Friday launch", "mock", nil)
+      }
+      precondition(prompt.contains("Bulletin · Digest") && prompt.contains("Tone: professional"))
+      precondition(!prompt.contains("Previous attempt:") && !prompt.contains("No hashtags"))
+      return ("Join us on Friday", "mock", nil)
+    }, imageGenerator: { _, _, _ in nil })
+    let engine = WorkflowExecutionEngine(context: context, executor: executor)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    precondition(posts.count == 2 && run.frozenSteps == steps)
+    let brief = posts.first { $0.rewriteStepID == a.id }!
+    let digest = posts.first { $0.rewriteStepID == b.id }!
+    precondition(brief.caption == "Friday 🚀" && brief.captionLimit == 9 && brief.isManual && brief.destinationSymbol == "newspaper")
+    precondition(run.result(for: a.id)?.rewriteHistory?.attempts == ["Friday launch"])
+    precondition(digest.caption == "Join us on Friday" && digest.captionLimit == 80 && digest.destinationName == long.name)
+    try context.save()
+    let reopened = StudioPersistence.makeContainer(url: url)
+    let saved = try reopened.container.mainContext.fetch(FetchDescriptor<PlatformComposition>())
+    precondition(saved.count == 2 && saved.allSatisfy { $0.customPlatform == platform })
+    let service = PublishingService(context: context, registry: .live, mediaDirectory: directory)
+    precondition(service.validate(composition: brief, mediaAssets: [], account: nil).isEmpty)
+    let stubborn = LiveWorkflowStepExecutor(textGenerator: { _, _ in ("An overlong caption", "mock", nil) },
+                                            imageGenerator: { _, _, _ in nil })
+    var charactersOnly = a
+    charactersOnly.wordLimit = nil
+    let failed = try await stubborn.rewrite(charactersOnly, source: draft.originalText, original: draft.originalText, allowFallback: true)
+    precondition(failed.state == .failed && failed.errorMessage?.contains("characters") == true)
+    precondition(BrowserSharePlan.make(for: PlatformCompositionSnapshot(brief)) == nil)
+    precondition(BrowserSharePlan.make(for: PlatformCompositionSnapshot(digest))?.url.absoluteString == b.publishURL)
+    digest.caption = String(repeating: "a", count: 81)
+    precondition(BrowserSharePlan.make(for: PlatformCompositionSnapshot(digest)) == nil)
+    precondition(service.validate(composition: digest, mediaAssets: [], account: nil, forBrowserShare: true).first?.code == "length")
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(a.id))
+    precondition(digest.caption.count == 81)
+    print("PASS: Custom platform snapshots, independent variants, limits and manual delivery")
   }
 
   @MainActor static func verifyRewriteWordLimits(in directory: URL) async throws {
@@ -1841,6 +1951,40 @@ actor SendCounter {
     precondition(post.captionLimit == nil)
   }
 
+  @MainActor static func verifyStepAliases() throws {
+    let source = WorkflowStepDefinition(kind: .originalText)
+    var translate = WorkflowStepDefinition(kind: .translate, orderIndex: 1, targetLanguageCode: "ja")
+    let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 2, splitPlatforms: [.x])
+    var first = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x)
+    let second = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 1)
+    let original = [source, translate, split, first, second]
+    let oldData = try JSONEncoder().encode(original)
+    let decoded = try JSONDecoder().decode([WorkflowStepDefinition].self, from: oldData)
+    precondition(decoded.allSatisfy { $0.stepAlias == nil && $0.displayLabel == $0.defaultLabel })
+
+    translate.setStepAlias("  Localize launch  ")
+    first.setStepAlias("Draft headline")
+    let version = WorkflowVersion(workflowID: UUID(), versionNumber: 1, steps: [source, translate, split, first, second])
+    let saved = version.steps
+    precondition(saved[1].displayLabel == "Localize launch" && saved[3].displayLabel == "Draft headline")
+    precondition(version.orderedStepSummary.contains("Localize launch"))
+    precondition(saved.map(\.configurationFingerprint) == original.map(\.configurationFingerprint))
+    let posts = WorkflowGraphBuilder.destinations(for: .x, in: saved)
+    precondition(posts.count == 1 && posts[0].alias == nil && posts[0].steps == [first, second])
+    precondition(WorkflowGraphBuilder.deriveEdges(from: saved).contains { $0.fromStepID == first.id && $0.toStepID == second.id })
+
+    first.destinationAlias = "Newsletter"
+    first.setStepAlias("Polish headline")
+    precondition(first.displayLabel == "Polish headline" && first.alias == "Newsletter")
+    first.setStepAlias("  ")
+    precondition(first.stepAlias == nil && first.displayLabel == "Rewrite · Newsletter")
+    translate.targetLanguageCode = "es"
+    precondition(translate.displayLabel == "Localize launch")
+    translate.setStepAlias("")
+    precondition(translate.displayLabel == "Translate → Spanish")
+    print("PASS: step aliases persist, clear to current labels and preserve destination routing and execution settings")
+  }
+
   @MainActor static func verifyAliasReplacement(in directory: URL) async throws {
     let source = WorkflowStepDefinition(kind: .originalText)
     let split = WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.x, .linkedin])
@@ -2010,6 +2154,7 @@ actor SendCounter {
 
     var edits = steps
     edits[2].destinationAlias = "Updates"
+    edits[2].setStepAlias("Write summary")
     edits[2].preferredAccountID = UUID()
     let copy = try flow.duplicate(named: flow.suggestedCopyName(in: [flow]), steps: edits)
     precondition(copy.name == "Social Copy" && flow.suggestedCopyName(in: [flow, copy]) == "Social Copy 2")
@@ -2607,8 +2752,10 @@ actor SendCounter {
 
   @MainActor static func main() async throws {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
+    try await verifyGoogleLoopback()
     try await verifyEmailStepAndOAuth(in: tempDir)
     try await verifyRewritePresets()
+    try await verifyCustomPlatforms(in: tempDir)
     try await verifyRewriteWordLimits(in: tempDir)
     try await testStepModels(in: tempDir)
     try await verifyChecks()
@@ -2619,8 +2766,11 @@ actor SendCounter {
     verifyIntroductions()
     try verifyWorkspaceIsolation(in: tempDir)
     try verifyFlowDuplication(in: tempDir)
+    try verifyStepAliases()
     try await verifyAliasReplacement(in: tempDir)
     try await verifyRewriteDestinations(in: tempDir)
+    try await PostContentTests.run(in: tempDir)
+    try await DraftImprovementTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)
     try await verifyAddedSteps(in: tempDir)
     try await verifyRunControls(in: tempDir)
@@ -2812,10 +2962,10 @@ actor SendCounter {
     let pubService = PublishingService(context: context, registry: .live, mediaDirectory: mediaDir)
     precondition(PublishingPlatform.socialPlatforms.count == 7)
     precondition(PublishingPlatform.emailPlatforms == [.gmail, .outlook])
-    precondition(PublishingPlatform.allCases.count == 9)
-    for platform in PublishingPlatform.allCases {
+    precondition(PublishingPlatform.connectedPlatforms.count == 9 && pubService.registry.connector(for: .custom) == nil)
+    for platform in PublishingPlatform.connectedPlatforms {
       let connector = pubService.registry.connector(for: platform)
-      precondition(connector.platform == platform)
+      precondition(connector?.platform == platform)
     }
 
     // Short X shares need no account and keep the whole caption in one query value.

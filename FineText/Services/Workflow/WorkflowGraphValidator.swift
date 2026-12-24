@@ -6,6 +6,8 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
   case missingTranslationParts
   case missingVideoLanguage
   case invalidWordLimit
+  case invalidLoop
+  case missingDraftTarget
   case emptyWorkflow
   case missingStep(UUID)
 
@@ -22,6 +24,10 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
       return "Choose a target language for Translate Video Project."
     case .invalidWordLimit:
       return "Enter a positive whole number for the word limit or leave it blank."
+    case .invalidLoop:
+      return "Choose where the loop starts and 2 to 10 passes. A loop repeats writing, check, review and Update Draft steps directly before it on the same card."
+    case .missingDraftTarget:
+      return "Choose which draft the Update Draft step should update."
     case .emptyWorkflow:
       return "Add at least one step before running this flow."
     case .missingStep(let id):
@@ -93,6 +99,14 @@ enum WorkflowGraphValidator {
       let cyclicIDs = Set(steps.map(\.id)).subtracting(ordered)
       let names = steps.filter { cyclicIDs.contains($0.id) }.map(\.displayLabel)
       throw WorkflowValidationError.circularConnection(stepTitles: names)
+    }
+
+    for step in steps where step.kind == .loop {
+      guard step.usesPreviousOutput, WorkflowStepDefinition.loopPassRange.contains(step.loopPasses),
+            !WorkflowGraphBuilder.loopBody(of: step, in: steps).isEmpty else { throw WorkflowValidationError.invalidLoop }
+    }
+    if steps.contains(where: { $0.kind == .updateDraft && $0.updateTarget == .existing && $0.targetDraftID == nil }) {
+      throw WorkflowValidationError.missingDraftTarget
     }
 
     for step in steps where step.kind == .translateVideo {
@@ -185,6 +199,7 @@ enum WorkflowGraphValidator {
     let splitPlatforms = remaining.first(where: { $0.kind == .splitByPlatform })?.splitPlatforms ?? []
     let allPlatforms = Set(splitPlatforms).union(remaining.compactMap(\.branchPlatform)).union(selectedPlatforms)
     var affected = Set<UUID>()
+    var copies: [PublishingPlatform: UUID] = [:]
 
     for platform in PublishingPlatform.allCases where allPlatforms.contains(platform) {
       var branch = remaining.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
@@ -198,6 +213,7 @@ enum WorkflowGraphValidator {
         copy.orderIndex = 0
         branch.insert(copy, at: 0)
         affected.insert(copy.id)
+        copies[platform] = copy.id
       }
 
       for (idx, var b) in branch.enumerated() {
@@ -207,6 +223,7 @@ enum WorkflowGraphValidator {
     }
 
     remaining = renumbered
+    for (platform, copy) in copies { remaining.replacePostSources([stepID: copy], for: platform) }
     return (remaining, affected)
   }
 
@@ -292,6 +309,7 @@ enum WorkflowGraphValidator {
       }
     }
     remaining = result
+    remaining.replacePostSources(Dictionary(uniqueKeysWithValues: removing.map { ($0, canonical.id) }))
     return remaining
   }
 

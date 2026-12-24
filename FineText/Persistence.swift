@@ -81,9 +81,16 @@ import SwiftData
     }
   }
 
+  func apply(_ platform: CustomPlatform) {
+    customPlatformID = platform.id
+    customPlatformName = platform.name
+    customPlatformInstruction = platform.guidelines
+    preset = PresetSnapshot(platform.entry)
+  }
+
   var isCustomPlatform: Bool { customPlatformID != nil }
   var platformTitle: String { customPlatformName ?? preset?.title ?? platformRaw }
-  var platformSymbol: String { isCustomPlatform ? "slider.horizontal.3" : preset?.symbol ?? "text.bubble" }
+  var platformSymbol: String { preset?.symbol ?? (isCustomPlatform ? "slider.horizontal.3" : "text.bubble") }
   var fields: [PresetField]? { isCustomPlatform || isGrammar ? nil : preset?.fields }
   /// Grammar presets proofread the original and mark corrections inline instead of rewriting it.
   var isGrammar: Bool {
@@ -96,8 +103,8 @@ import SwiftData
     if isGrammar || !GrammarMarkup.fixes(in: output).isEmpty { return GrammarMarkup.plainText(output) }
     return StructuredOutput.plainText(output, fields: fields)
   }
-  var characterLimit: Int? { isCustomPlatform ? nil : preset?.characterLimit }
-  var defaultTone: Tone { isCustomPlatform ? .natural : preset?.defaultTone ?? .natural }
+  var characterLimit: Int? { preset?.characterLimit }
+  var defaultTone: Tone { preset?.defaultTone ?? .natural }
 
   /// Preserve the Cantonese restriction for history and cached catalogs predating language metadata.
   var allowedTargetLanguages: [Language]? {

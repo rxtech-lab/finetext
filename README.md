@@ -30,7 +30,25 @@ Sign in to **Flowcy** from the check sheet, step inspector or **Settings → Flo
 
 Select a highlighted correction to inspect the explanation, choose an alternative or keep the original. Orange marks flag claims for manual review. Check the quoted passages and links before accepting factual changes. **Apply to Draft** updates the original text. In a flow, **Approve & Continue** passes plain text to later steps and leaves the original draft intact.
 
+## References, versions and self-improving flows
+
+- **References** keep a draft's sources. Select text and click the quotation mark in the toolbar to link it to one. Click a linked passage or a reference in the list to preview its title, quote and note. **Open Source** opens the page in your browser.
+- In **Composer**, turn on **Include References** to append a numbered list of all saved titles and available web addresses to that post. Quotes and notes stay private. Use **Update from Draft** to refresh the list after a change. Turning the option off leaves links in the caption intact.
+- In **References**, right-click a source (touch and hold on iPhone or iPad) and choose **Check Reference**, or choose **Check All** to check every saved source. Each check sends the source title, its quote and the sentences citing it to the text model. Notes are excluded. Web citations are checked against their own public HTTPS page. Sources without a URL use up to three Flowcy searches each when signed in. Expand a result to inspect the evidence. Results stay in the sheet and checks leave the draft unchanged.
+- **Ask** (⌘J) queues an edit for the selected text in the assistant, such as finding references or rewriting. Send the queue when you're ready. Each reply shows its changes as a diff with Undo.
+- **Version History**, in the draft's menu, lists every change made by the assistant or a flow. Restoring a version adds a new one.
+- **Previous chats** are saved in the assistant window.
+- **Update Draft** saves a flow's text to the input draft, a chosen draft or a new one. **Loop** repeats the writing, check, review and Update Draft steps before it for 2 to 10 passes. With a goal, a model checks each pass and tells the next one what to improve. Each pass uses your models again.
+
+The iPhone and iPad app runs these steps. On iPhone, open **Draft Actions** to find **References** and **Version History**.
+
 ## Platform presets
+
+On Mac, open **Composer → Custom Platforms** to set a name, icon, default tone, character limit and rewrite instructions. Use **Add Variant** inside the editor for a shorter version or a different audience. Variants inherit the platform’s instructions and icon. They can add instructions and override the tone or limit.
+
+Select multiple variants when creating a flow, or use **Composer → Add Variant** to copy a caption and its media into an independent post. Choose **Run** to rewrite the copy. The menu bar uses the same library. Saved flows, posts and rewrite history keep their own copies of the rules when you edit or delete a platform.
+
+Custom posts support copy and export. Set an optional HTTPS publish URL to copy the caption and open the destination in your browser. FineText checks the character limit before opening the page.
 
 The platform presets in **Add Platform** are Markdown files in [`website/presets`](website/presets/README.md). Directories become menus, nested to any depth, and the preset bodies are Jinja-style templates. The website serves them at `/api/presets`. Debug builds read `http://localhost:3000/api/presets` (run `bun run dev` in `website/`), and Release builds read `https://finetext.app/api/presets`. The app checks every 4 hours and caches the last good catalog for offline use, with a bundled copy for first launch. Presets with `fields` (such as Email · Send and Reddit · Post) show each part in its own box with its own copy button. Run `python3 scripts/test-presets.py` to check the app's template renderer against the website's shared cases.
 
@@ -72,9 +90,29 @@ FineText runs a local [MCP](https://modelcontextprotocol.io) server so other app
 
 `rewrite` and `humanize` accept `text` or `fields`, `template_id`, `tone`, `model`, `instructions`, `context` (reference facts), `humanization` overrides (`mode`, `rounds`, `target_score`, `engine`) and `preserve_placeholders`, which keeps every `{{ … }}` placeholder and discards humanization rounds that lose one. MCP spend is recorded in the costs ledger under its own session. **Settings → MCP → View Request Log** lists every request with live progress and the full request and response. Connect Claude Code with `claude mcp add --transport http finetext http://127.0.0.1:47821/mcp`. [vc-email](https://github.com/sirily11/vc-email) uses this server for all of its rewriting.
 
-Requires macOS 26 or later and Apple silicon.
+## iPhone and iPad
 
-This repository contains the SwiftUI macOS app in [`FineText/`](FineText/) and the Next.js website in [`website/`](website/).
+Run `xcodegen generate`, open `FineText.xcodeproj` and select **FineTextMobile** with an iOS or iPadOS 26 or later destination. [Mobile/](Mobile/) contains the SwiftUI workspace. It uses the same SwiftData schema, Markdown parser, workflow engine and publishing services as the Mac app. Each installation stores its workspace locally. There is no cross-device sync.
+
+**Drafts → New Draft** opens a full-page editor. The formatting toolbar sits above the text on iPad and above the keyboard on iPhone. Markdown shortcuts such as `# ` and `**bold**` format as you type. **Flow** and **Assistant** open beside the editor on iPad and as sheets on iPhone.
+
+The assistant uses the same tools as the Mac agent window and runs on Flowcy. Sign in under **Settings → Flowcy**. Flow steps that need the Mac, such as images and video, are marked **Requires Mac**.
+
+To prepare posts offline, create a flow in **Flows** with translation and rewriting off. Open the draft, choose **Flow → Run Flow** and review the posts there or in **Composer**. Import attachments from Files in **Media Library**. Share a post with the system share sheet or confirm publishing to a supported connected account.
+
+Quick Edit, translations, checks and platform rewrites also use Flowcy. To use another provider for them, add an OpenAI-compatible endpoint under **Settings → Text Model**. The text then goes to that provider. Desktop agents, local Mac models, Film Studio CLI, Google desktop OAuth and email delivery are unavailable on mobile. Debug builds use localhost for the OAuth broker, so a physical device needs a reachable broker to connect broker-backed platforms.
+
+Run the workspace smoke test on a disposable simulator with a distinct bundle identifier. The test launches with `-FineTextDemo`, checks the sidebar badge and exercises draft editing and offline post preparation.
+
+```sh
+xcodebuild -project FineText.xcodeproj -scheme FineTextMobile \
+  -destination 'platform=iOS Simulator,id=<simulator-UDID>' \
+  MOBILE_BUNDLE_SUFFIX=.verification test
+```
+
+## Mac setup
+
+The [Mac app](FineText/) requires macOS 26 or later and Apple silicon. The Next.js website is in [website/](website/).
 
 *The image above is an AI-generated illustration of the workflow.*
 

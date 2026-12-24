@@ -1,8 +1,11 @@
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AuthenticationServices
 import Foundation
 import Network
-import os
 
 /// Result returned by a completed live OAuth authorization flow.
 struct OAuthAuthorizationResult: Sendable {
@@ -65,7 +68,7 @@ enum SocialOAuthError: LocalizedError, Sendable {
     case .tokenRefreshFailed(let msg):
       return "Token refresh failed: \(msg)"
     case .missingAccessToken:
-      return "No OAuth access token found in macOS Keychain. Reconnect the account."
+      return "No OAuth access token found in Keychain. Reconnect the account."
     case .loopbackFailed(let msg):
       return "Local OAuth callback listener failed: \(msg)"
     }
@@ -162,11 +165,13 @@ enum OAuthAppConfig {
   }
 }
 
+#if os(macOS)
 /// Ephemeral localhost HTTP listener (`http://127.0.0.1:<port>/callback`) for Google Desktop OAuth PKCE.
-final class LoopbackOAuthServer: @unchecked Sendable {
+@MainActor
+final class LoopbackOAuthServer {
   private var listener: NWListener?
+  private var callbacks: AsyncThrowingStream<URL, Error>?
   private let queue = DispatchQueue(label: "app.rxlab.finetext.oauth.loopback")
-  private var port: UInt16 = 0
 
   func start() async throws -> URL {
     let params = NWParameters.tcp
@@ -174,105 +179,127 @@ final class LoopbackOAuthServer: @unchecked Sendable {
     let listener = try NWListener(using: params)
     self.listener = listener
 
-    return try await withCheckedThrowingContinuation { continuation in
-      let resumed = OSAllocatedUnfairLock(initialState: false)
-      listener.stateUpdateHandler = { [weak self] state in
-        switch state {
-        case .ready:
-          guard let boundPort = listener.port?.rawValue, boundPort > 0 else { return }
-          self?.port = boundPort
-          let shouldResume = resumed.withLock { flag -> Bool in
-            guard !flag else { return false }
-            flag = true
-            return true
-          }
-          if shouldResume, let url = URL(string: "http://127.0.0.1:\(boundPort)/callback") {
-            continuation.resume(returning: url)
-          }
-        case .failed(let error):
-          let shouldResume = resumed.withLock { flag -> Bool in
-            guard !flag else { return false }
-            flag = true
-            return true
-          }
-          if shouldResume {
-            continuation.resume(throwing: SocialOAuthError.loopbackFailed(error.localizedDescription))
-          }
-        default:
-          break
-        }
+    let (ready, startup) = AsyncThrowingStream<URL, Error>.makeStream()
+    let (callbacks, callback) = AsyncThrowingStream<URL, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    self.callbacks = callbacks
+
+    // Network requires a handler before start. Buffer the redirect even if the
+    // browser returns before waitForCallback() starts consuming it.
+    listener.newConnectionHandler = { @Sendable [weak listener, queue] connection in
+      guard let port = listener?.port?.rawValue else {
+        connection.cancel()
+        return
       }
-      listener.start(queue: queue)
+      connection.start(queue: queue)
+      Self.receive(connection, port: port, callback: callback)
+    }
+    listener.stateUpdateHandler = { @Sendable [weak listener] state in
+      switch state {
+      case .ready:
+        guard let port = listener?.port?.rawValue, port > 0,
+              let url = URL(string: "http://127.0.0.1:\(port)/callback") else {
+          startup.finish(throwing: SocialOAuthError.loopbackFailed("No callback port was assigned."))
+          return
+        }
+        startup.yield(url)
+        startup.finish()
+      case .failed(let error):
+        let failure = SocialOAuthError.loopbackFailed(error.localizedDescription)
+        startup.finish(throwing: failure)
+        callback.finish(throwing: failure)
+      case .cancelled:
+        startup.finish()
+        callback.finish()
+      default:
+        break
+      }
+    }
+    listener.start(queue: queue)
+
+    do {
+      var iterator = ready.makeAsyncIterator()
+      guard let url = try await iterator.next() else { throw SocialOAuthError.userCancelled }
+      return url
+    } catch {
+      stop()
+      throw error
     }
   }
 
   func waitForCallback(timeoutSeconds: TimeInterval = 180) async throws -> URL {
-    guard let listener else {
+    guard let listener, let callbacks else {
       throw SocialOAuthError.loopbackFailed("Loopback server was not started.")
     }
-    let port = self.port
-    return try await withCheckedThrowingContinuation { continuation in
-      let resumed = OSAllocatedUnfairLock(initialState: false)
-      let finish: @Sendable (Result<URL, Error>) -> Void = { result in
-        let shouldResume = resumed.withLock { flag -> Bool in
-          guard !flag else { return false }
-          flag = true
-          return true
-        }
-        guard shouldResume else { return }
-        listener.cancel()
-        continuation.resume(with: result)
-      }
+    let timeout = Task {
+      try await Task.sleep(for: .seconds(timeoutSeconds))
+      listener.cancel()
+    }
+    defer {
+      timeout.cancel()
+      stop()
+    }
+    var iterator = callbacks.makeAsyncIterator()
+    guard let url = try await iterator.next() else { throw SocialOAuthError.userCancelled }
+    return url
+  }
 
-      queue.asyncAfter(deadline: .now() + timeoutSeconds) {
-        finish(.failure(SocialOAuthError.userCancelled))
+  private nonisolated static func receive(
+    _ connection: NWConnection, port: UInt16, callback: AsyncThrowingStream<URL, Error>.Continuation
+  ) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+      guard let data, let request = String(data: data, encoding: .utf8),
+            let firstLine = request.split(separator: "\r\n").first else {
+        connection.cancel()
+        return
       }
-
-      listener.newConnectionHandler = { [weak self] connection in
-        guard let self else { return }
-        connection.start(queue: self.queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
-          defer { connection.cancel() }
-          guard let data, let request = String(data: data, encoding: .utf8),
-                let firstLine = request.split(separator: "\r\n").first else { return }
-          let parts = firstLine.split(separator: " ")
-          guard parts.count >= 2 else { return }
-          let pathAndQuery = String(parts[1])
-          guard pathAndQuery.hasPrefix("/callback") else {
-            let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(notFound.utf8), completion: .idempotent)
-            return
-          }
-          let html = """
-          <!doctype html><html><head><meta charset="utf-8"><title>FineText</title>
-          <style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111;color:#f5f5f7;}
-          .card{text-align:center;padding:32px;border-radius:14px;background:#1c1c1e;max-width:420px;}</style></head>
-          <body><div class="card"><h2>Connected to FineText</h2><p>Authorization complete. You can close this browser tab and return to FineText.</p></div></body></html>
-          """
-          let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
-          connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
-            if let callbackURL = URL(string: "http://127.0.0.1:\(port)\(pathAndQuery)") {
-              finish(.success(callbackURL))
-            } else {
-              finish(.failure(SocialOAuthError.missingAuthorizationCode))
-            }
-          })
-        }
+      let parts = firstLine.split(separator: " ")
+      guard parts.count >= 3, parts[0] == "GET",
+            parts[1] == "/callback" || parts[1].hasPrefix("/callback?"),
+            let url = URL(string: "http://127.0.0.1:\(port)\(parts[1])") else {
+        let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        return
       }
+      let html = """
+      <!doctype html><html><head><meta charset="utf-8"><title>FineText</title>
+      <style>body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111;color:#f5f5f7;}
+      .card{text-align:center;padding:32px;border-radius:14px;background:#1c1c1e;max-width:420px;}</style></head>
+      <body><div class="card"><h2>Connected to FineText</h2><p>Authorization complete. You can close this browser tab and return to FineText.</p></div></body></html>
+      """
+      let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
+      connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+        connection.cancel()
+        callback.yield(url)
+        callback.finish()
+      })
     }
   }
 
   func stop() {
     listener?.cancel()
     listener = nil
+    callbacks = nil
   }
 }
 
-/// Provides a macOS presentation window anchor for `ASWebAuthenticationSession`.
+#endif
+
 @MainActor
-private final class MacPresentationContextProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
+private final class OAuthPresentationContextProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
+  #if os(iOS)
+  let anchor: ASPresentationAnchor
+
+  init(anchor: ASPresentationAnchor) {
+    self.anchor = anchor
+  }
+  #endif
+
   func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    #if os(macOS)
     NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
+    #else
+    anchor
+    #endif
   }
 }
 
@@ -290,12 +317,19 @@ enum SocialOAuthService {
     switch platform {
     case .x:
       return try await authorizeX(grantPublishing: grantPublishing, grantAnalytics: grantAnalytics)
+    #if os(macOS)
     case .youtube:
       return try await authorizeYouTube(grantPublishing: grantPublishing, grantAnalytics: grantAnalytics)
     case .gmail:
       return try await authorizeGmail(grantSending: grantPublishing)
+    #else
+    case .youtube, .gmail:
+      throw SocialOAuthError.invalidConfiguration("Google desktop sign-in requires FineText on Mac.")
+    #endif
     case .outlook:
       return try await authorizeOutlook(grantSending: grantPublishing)
+    case .custom:
+      throw SocialOAuthError.invalidConfiguration("Custom platforms use manual posting.")
     case .threads, .instagram, .facebook, .linkedin, .tiktok:
       return try await authorizeViaBroker(
         platform: platform,
@@ -378,6 +412,7 @@ enum SocialOAuthService {
     )
   }
 
+  #if os(macOS)
   // MARK: - YouTube (Direct Google Desktop PKCE with loopback redirect, zero backend)
 
   @MainActor
@@ -597,6 +632,8 @@ enum SocialOAuthService {
       analyticsPermission: .noAccess
     )
   }
+
+  #endif
 
   // MARK: - Outlook (Direct Microsoft Entra Desktop PKCE, zero backend — same callback flow as X)
 
@@ -915,6 +952,8 @@ enum SocialOAuthService {
         ]
       )
 
+    case .custom:
+      throw SocialOAuthError.invalidConfiguration("Custom platforms use manual posting.")
     case .threads, .instagram, .facebook, .linkedin, .tiktok:
       let base = OAuthAppConfig.brokerBaseURL
       guard let url = URL(string: "\(base)/api/oauth/\(account.platform.rawValue)/refresh") else {
@@ -951,7 +990,16 @@ enum SocialOAuthService {
 
   @MainActor
   private static func runWebAuthSession(url: URL, callbackScheme: String) async throws -> URL {
-    let provider = MacPresentationContextProvider()
+    #if os(iOS)
+    guard let anchor = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+      .first(where: { $0.activationState == .foregroundActive })?.keyWindow else {
+      throw SocialOAuthError.invalidConfiguration("Open FineText to connect an account.")
+    }
+    let provider = OAuthPresentationContextProvider(anchor: anchor)
+    #else
+    let provider = OAuthPresentationContextProvider()
+    #endif
+    defer { withExtendedLifetime(provider) {} }
     return try await withCheckedThrowingContinuation { continuation in
       // AuthenticationServices may complete off the main actor. Only resume the continuation here.
       let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { @Sendable callbackURL, error in

@@ -5,6 +5,7 @@ options:
   bundleIdPrefix: app.rxlab
   deploymentTarget:
     macOS: '26.0'
+    iOS: '26.0'
 packages:
   MotionSwift:
     url: https://github.com/rxtech-lab/MotionSwift.git
@@ -143,7 +144,95 @@ targets:
         SUEnableAutomaticChecks: true
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+  FineTextMobile:
+    type: application
+    platform: iOS
+    sources:
+      - Mobile
+      - FineText/Models.swift
+      - FineText/Models
+      - FineText/Persistence.swift
+      - FineText/Localization
+      - FineText/Resources/presets.json
+      - FineText/Assets.xcassets
+      - FineText/Services/StudioDestination.swift
+      - FineText/Services/Keychain.swift
+      - FineText/Services/DraftMarkdown.swift
+      - FineText/Services/GenerationUsage.swift
+      - FineText/Services/GrammarMarkup.swift
+      - FineText/Services/OpenAIClient.swift
+      - FineText/Services/Presets.swift
+      - FineText/Services/PresetTemplate.swift
+      - FineText/Services/Workflow
+      - FineText/Services/Research
+      - FineText/Services/FilmStudio/FilmStudioClient.swift
+      - FineText/Services/Publishing
+      - FineText/Services/PerformanceTracking
+      - FineText/Services/Insights
+      - FineText/Services/Flowcy.swift
+      - FineText/Services/FlowcyEndpoint.swift
+      - FineText/Services/Agent/AgentUISpec.swift
+      - FineText/Services/Agent/StudioAgentChat.swift
+      - FineText/Services/Agent/StudioAgentTools.swift
+      - FineText/Views/Agent/AgentJSONUIView.swift
+      - FineText/Views/Agent/AgentPromptSuggestion.swift
+      - FineText/Views/Agent/AgentQuestionCardView.swift
+      - FineText/Views/Agent/DraftChangeViews.swift
+      - FineText/Views/Drafts/DraftDiffView.swift
+      - FineText/Views/Drafts/DraftReferenceEditor.swift
+      - FineText/Views/GrammarCorrectionsView.swift
+      - FineText/Views/WritingEvidenceRow.swift
+      - path: AppIcon.icon
+        buildPhase: resources
+    dependencies:
+      - package: RxAgentSDK
+      - package: RxAuthSwift
+        product: RxAuthSwift
+      - package: RxAuthSwift
+        product: RxAuthSwiftUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.rxlab.finetext$(MOBILE_BUNDLE_SUFFIX)
+        PRODUCT_NAME: FineText
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+    info:
+      path: Generated/Mobile-Info.plist
+      properties:
+        PresetsURL: $(PRESETS_URL)
+        OAuthBrokerBaseURL: $(OAUTH_BROKER_BASE_URL)
+        FlowcyOAuthClientID: $(FLOWCY_OAUTH_CLIENT_ID)
+        # Passkeys need the associated-domains entitlement, which this target doesn't carry.
+        FlowcyPasskeysEnabled: 'NO'
+        CFBundleURLTypes:
+          - CFBundleURLName: app.rxlab.finetext.oauth
+            CFBundleURLSchemes: [finetext]
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+  FineTextMobileUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [MobileUITests]
+    dependencies:
+      - target: FineTextMobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.rxlab.finetext.mobileUITests
+        TARGETED_DEVICE_FAMILY: "1,2"
 schemes:
+  FineTextMobile:
+    build:
+      targets:
+        FineTextMobile: all
+    test:
+      targets: [FineTextMobileUITests]
+      environmentVariables:
+        FINETEXT_TEST_APP_ID: $(PRODUCT_BUNDLE_IDENTIFIER)
   FineText:
     build:
       targets:

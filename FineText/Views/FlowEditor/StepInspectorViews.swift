@@ -28,6 +28,7 @@ struct StepInspectorHeader: View {
   let location: String
   let state: StepExecutionState?
   @Binding var tab: StepInspectorTab
+  let editStep: () -> Void
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -50,6 +51,10 @@ struct StepInspectorHeader: View {
             .lineLimit(1)
         }
         Spacer(minLength: 0)
+        Button("Edit Step…", systemImage: "pencil", action: editStep)
+          .labelStyle(.iconOnly)
+          .buttonStyle(.borderless)
+          .help("Edit Step")
         if let state { status(state) }
       }
       Text(step.kind.subtitle)

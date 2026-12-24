@@ -71,7 +71,7 @@ import SwiftData
       _ = await SocialOAuthService.refreshAccountIfNeeded(account)
       guard post.modelContext != nil else { return nil }
     }
-    let connector = registry.connector(for: post.platform)
+    guard let connector = registry.connector(for: post.platform) else { return nil }
 
     do {
       let outcome = try await connector.fetchAnalytics(

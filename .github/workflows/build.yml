@@ -31,6 +31,8 @@ jobs:
         run: python3 scripts/test-presets.py
       - name: Check localizations
         run: python3 scripts/check-localizations.py
+      - name: Build iPhone and iPad app (unsigned)
+        run: xcodebuild -project FineText.xcodeproj -scheme FineTextMobile -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
       - name: Build (unsigned)
         run: python3 scripts/ci/xcodebuild.py -project FineText.xcodeproj -scheme FineText -configuration Release -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO build
   notarization:

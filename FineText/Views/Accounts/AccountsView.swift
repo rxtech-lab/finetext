@@ -240,6 +240,7 @@ private struct PlatformIcon: View {
     case .tiktok: .teal
     case .gmail: .red
     case .outlook: .blue
+    case .custom: .secondary
     }
   }
 
@@ -445,7 +446,7 @@ struct ConnectAccountSheet: View {
 
       Form {
         Picker("Platform", selection: $platform) {
-          ForEach(PublishingPlatform.allCases) { p in
+          ForEach(PublishingPlatform.connectedPlatforms) { p in
             Label(p.displayName, systemImage: p.symbolName).tag(p)
           }
         }
@@ -608,7 +609,7 @@ private struct APISetupSheet: View {
           }
           Section {
             VStack(spacing: 8) {
-              ForEach(PublishingPlatform.allCases.filter { !$0.isEmail && $0 != .x && $0 != .youtube }) { platform in
+              ForEach(PublishingPlatform.connectedPlatforms.filter { !$0.isEmail && $0 != .x && $0 != .youtube }) { platform in
                 documentation(for: platform)
               }
             }
@@ -652,7 +653,7 @@ private struct APISetupSheet: View {
   }
 
   private func documentation(for platform: PublishingPlatform, detail: String? = nil) -> some View {
-    let capabilities = studio.publishingService.registry.connector(for: platform).capabilities
+    let capabilities = studio.publishingService.registry.connector(for: platform)?.capabilities
     return HStack(spacing: 12) {
       if detail != nil {
         PlatformIcon(platform: platform)
@@ -670,7 +671,7 @@ private struct APISetupSheet: View {
         }
       }
       Spacer()
-      if let url = URL(string: capabilities.officialDocsURL) {
+      if let capabilities, let url = URL(string: capabilities.officialDocsURL) {
         Link(destination: url) {
           Label("API Docs", systemImage: "arrow.up.right")
         }

@@ -1,4 +1,10 @@
+#if os(macOS)
 import AppKit
+typealias DraftFont = NSFont
+#else
+import UIKit
+typealias DraftFont = UIFont
+#endif
 import Foundation
 import SwiftUI
 
@@ -271,16 +277,22 @@ enum DraftMarkdown {
   }
 
   static func baseFontSize(for block: DraftBlockStyle) -> CGFloat {
-    switch block {
+    let size: CGFloat = switch block {
     case .body, .bulletList, .numberedList, .blockquote: 16
     case .heading1: 26
     case .heading2: 21
     case .heading3: 18
     case .codeBlock: 14
     }
+    #if os(macOS)
+    return size
+    #else
+    // One point larger for reading at arm's length, then the user's text size.
+    return UIFontMetrics.default.scaledValue(for: size + 1)
+    #endif
   }
 
-  static func baseFontWeight(for block: DraftBlockStyle) -> NSFont.Weight {
+  static func baseFontWeight(for block: DraftBlockStyle) -> DraftFont.Weight {
     switch block {
     case .heading1: .bold
     case .heading2, .heading3: .semibold
@@ -288,32 +300,43 @@ enum DraftMarkdown {
     }
   }
 
-  static func font(for block: DraftBlockStyle, style: InlineStyle) -> NSFont {
+  static func font(for block: DraftBlockStyle, style: InlineStyle) -> DraftFont {
     let size = baseFontSize(for: block)
     if block == .codeBlock || style.isInlineCode {
       let monoSize = block == .codeBlock ? size : max(13, size - 1.5)
-      let weight: NSFont.Weight = style.isBold ? .semibold : .regular
-      return NSFont.monospacedSystemFont(ofSize: monoSize, weight: weight)
+      let weight: DraftFont.Weight = style.isBold ? .semibold : .regular
+      return DraftFont.monospacedSystemFont(ofSize: monoSize, weight: weight)
     }
 
-    let weight: NSFont.Weight
+    let weight: DraftFont.Weight
     if style.isBold {
       weight = .bold
     } else {
       weight = baseFontWeight(for: block)
     }
 
-    let base = NSFont.systemFont(ofSize: size, weight: weight)
+    let base = DraftFont.systemFont(ofSize: size, weight: weight)
     if style.isItalic || block == .blockquote {
+      #if os(macOS)
       let descriptor = base.fontDescriptor.withSymbolicTraits(base.fontDescriptor.symbolicTraits.union(.italic))
       if let italic = NSFont(descriptor: descriptor, size: size) {
         return italic
       }
+      #else
+      if let descriptor = base.fontDescriptor.withSymbolicTraits(base.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+        return UIFont(descriptor: descriptor, size: size)
+      }
+      #endif
     }
     return base
   }
 
   static func attributes(for block: DraftBlockStyle, style: InlineStyle = InlineStyle()) -> [NSAttributedString.Key: Any] {
+    #if os(macOS)
+    let accent = NSColor.controlAccentColor, label = NSColor.labelColor, secondary = NSColor.secondaryLabelColor
+    #else
+    let accent = UIColor.tintColor, label = UIColor.label, secondary = UIColor.secondaryLabel
+    #endif
     var attrs: [NSAttributedString.Key: Any] = [
       .font: font(for: block, style: style),
       .paragraphStyle: paragraphStyle(for: block),
@@ -332,20 +355,20 @@ enum DraftMarkdown {
     }
 
     if let rawURL = style.linkURL, !rawURL.isEmpty {
-      attrs[.foregroundColor] = NSColor.controlAccentColor
+      attrs[.foregroundColor] = accent
       if let url = normalizedURL(from: rawURL) {
         attrs[.link] = url
       } else {
         attrs[.link] = rawURL
       }
     } else if block == .blockquote {
-      attrs[.foregroundColor] = NSColor.secondaryLabelColor
+      attrs[.foregroundColor] = secondary
     } else {
-      attrs[.foregroundColor] = NSColor.labelColor
+      attrs[.foregroundColor] = label
     }
 
     if style.isInlineCode && block != .codeBlock {
-      attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.08)
+      attrs[.backgroundColor] = label.withAlphaComponent(0.08)
     }
 
     return attrs
@@ -423,7 +446,7 @@ enum DraftMarkdown {
     return result
   }
 
-  /// Renders canonical Markdown as rich AppKit `NSMutableAttributedString` without Markdown syntax.
+  /// Renders canonical Markdown as a rich `NSMutableAttributedString` without Markdown syntax.
   static func attributedString(fromMarkdown markdown: String) -> NSMutableAttributedString {
     guard !markdown.isEmpty else { return NSMutableAttributedString() }
     let lines = parseMarkdown(markdown)
@@ -449,6 +472,7 @@ enum DraftMarkdown {
     return output
   }
 
+  #if os(macOS)
   /// Renders canonical Markdown as a SwiftUI `AttributedString` for read-only draft previews.
   static func swiftUIAttributedString(fromMarkdown markdown: String) -> AttributedString {
     let lines = parseMarkdown(markdown)
@@ -485,6 +509,8 @@ enum DraftMarkdown {
 
     return (try? AttributedString(output, including: \.appKit)) ?? AttributedString(plainText(fromMarkdown: markdown))
   }
+
+  #endif
 
   /// Converts Markdown to clean plain text suitable for plain-text social platforms, counts, and previews.
   static func plainText(fromMarkdown markdown: String) -> String {
@@ -707,6 +733,77 @@ enum DraftMarkdown {
     }
 
     return leading + core + trailing
+  }
+
+  // MARK: - Typing Triggers
+
+  /// The block a line becomes once its typed prefix is complete, such as `## `.
+  static func blockTrigger(_ prefix: String) -> DraftBlockStyle? {
+    switch prefix {
+    case "# ": return .heading1
+    case "## ": return .heading2
+    case "### ": return .heading3
+    case "- ", "* ", "+ ": return .bulletList
+    case "> ": return .blockquote
+    case "``` ": return .codeBlock
+    default:
+      // Numbered list: "1. ", "2. ", etc.
+      guard prefix.hasSuffix(". ") else { return nil }
+      let digits = prefix.dropLast(2)
+      return !digits.isEmpty && digits.count <= 4 && digits.allSatisfy { $0.isASCII && $0.isNumber } ? .numberedList : nil
+    }
+  }
+
+  struct InlineTrigger {
+    /// UTF-16 length of the typed Markdown to replace.
+    let length: Int
+    let text: String
+    let style: InlineStyle
+  }
+
+  /// Markdown emphasis, code or a link completed by the last typed character.
+  static func inlineTrigger(_ prefix: String) -> InlineTrigger? {
+    let pattern: String
+    var style = InlineStyle()
+    if prefix.hasSuffix(")") {
+      guard let found = trailing(#"\[([^\[\]\n]+)\]\(([^\s()\n]+)\)$"#, in: prefix) else { return nil }
+      style.linkURL = found[2]
+      return InlineTrigger(length: found[0].utf16.count, text: found[1], style: style)
+    } else if prefix.hasSuffix("`") {
+      pattern = #"`([^`\n]+)`$"#
+      style.isInlineCode = true
+    } else if prefix.hasSuffix("***") {
+      pattern = #"\*\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*\*$"#
+      style.isBold = true
+      style.isItalic = true
+    } else if prefix.hasSuffix("**") {
+      pattern = #"(?<!\*)\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*$"#
+      style.isBold = true
+    } else if prefix.hasSuffix("__") {
+      pattern = #"(?<![\p{L}\p{N}_])__([^\s_\n](?:[^_\n]*[^\s_\n])?)__$"#
+      style.isBold = true
+    } else if prefix.hasSuffix("~~") {
+      pattern = #"~~([^\s~\n](?:[^~\n]*[^\s~\n])?)~~$"#
+      style.isStrikethrough = true
+    } else if prefix.hasSuffix("*") {
+      // The opening * must not follow another *, so **bold* doesn't trigger early.
+      pattern = #"(?<!\*)\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*$"#
+      style.isItalic = true
+    } else if prefix.hasSuffix("_") {
+      // A word boundary before the opening _ leaves snake_case_ untouched.
+      pattern = #"(?<![\p{L}\p{N}_])_([^\s_\n](?:[^_\n]*[^\s_\n])?)_$"#
+      style.isItalic = true
+    } else {
+      return nil
+    }
+    guard let found = trailing(pattern, in: prefix) else { return nil }
+    return InlineTrigger(length: found[0].utf16.count, text: found[1], style: style)
+  }
+
+  private static func trailing(_ pattern: String, in text: String) -> [String]? {
+    guard let regex = try? NSRegularExpression(pattern: pattern),
+          let hit = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+    return (0..<hit.numberOfRanges).map { Range(hit.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
   }
 
   // MARK: - Block & Inline Parsing Helpers

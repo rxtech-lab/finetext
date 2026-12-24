@@ -1,25 +1,36 @@
 import Foundation
 import Observation
 import RxAgentSDK
+import SwiftData
+#if os(iOS)
+import UIKit
+#endif
 
 /// Central `@Observable` controller for FineText's dedicated Agent Chat window.
 /// Supports all local coding agents (Codex, Claude Code, Google Antigravity, ACP agents)
 /// and the user's Flowcy subscription behind one unified `RxAgentSDK` event stream and toolset.
+/// iPhone and iPad can't launch coding agents, so there it always runs on Flowcy.
 @MainActor @Observable final class StudioAgentChat: StudioAgentInteractionHost {
   enum Source: String, CaseIterable, Sendable {
+    #if os(macOS)
     case local
+    #endif
     case flowcy
 
     var title: String {
       switch self {
+      #if os(macOS)
       case .local: "Coding Agents"
+      #endif
       case .flowcy: "Flowcy"
       }
     }
 
     var icon: String {
       switch self {
+      #if os(macOS)
       case .local: "terminal"
+      #endif
       case .flowcy: "cloud"
       }
     }
@@ -40,30 +51,26 @@ import RxAgentSDK
     var fast: Bool?
   }
 
-  private struct PersistedChat: Codable {
-    var messages: [PersistedMessage]
-    var uiCards: [String: [AgentUICard]]
-  }
-
-  private struct PersistedMessage: Codable {
-    var id: UUID
-    var role: String
-    var text: String
-    var timestamp: Date
-  }
-
   private static let preferenceKey = "agentChatPreference"
 
   let studio: StudioController
   let providers: ProviderStore
+  #if os(macOS)
   /// Set when this chat refines one video instead of the whole workspace.
   let video: VideoRefinement?
   let local = StudioLocalAgents()
+  private var isWorkspaceChat: Bool { video == nil }
 
   var source: Source = .local
+  private var appliedVideoModel: VideoModel?
+  private static let workingDirectory = StudioLocalAgents.workingDirectory
+  #else
+  private let isWorkspaceChat = true
+  var source: Source = .flowcy
+  private static let workingDirectory = FileManager.default.temporaryDirectory.appending(path: "FineTextAgent", directoryHint: .isDirectory)
+  #endif
   var flowcyModel = ""
   private var preferredFlowcyModel: String?
-  private var appliedVideoModel: VideoModel?
 
   var messages: [AgentMessage] = []
   /// Live message being streamed during the active turn (tool calls + text deltas).
@@ -72,6 +79,11 @@ import RxAgentSDK
   var uiCardsByMessageID: [UUID: [AgentUICard]] = [:]
   /// JSON UI cards emitted during the currently streaming turn.
   var pendingUICards: [AgentUICard] = []
+  /// Draft edits shown as diffs under the reply that made them.
+  var changesByMessageID: [UUID: [DraftChange]] = [:]
+  var pendingChanges: [DraftChange] = []
+  /// Send the queued passages as soon as the current reply ends.
+  private(set) var sendsQueueNext = false
   /// Currently presented dialog-mode or expanded JSON UI card.
   var presentedDialogUI: AgentUICard?
 
@@ -94,19 +106,19 @@ import RxAgentSDK
   var busy: Bool { turnTask != nil }
   var flowcy: FlowcyAccount { providers.flowcy }
 
-  private var chatFileURL: URL {
+  private var legacyChatURL: URL {
     FineTextSession.supportDirectory
       .appending(path: "FineText", directoryHint: .isDirectory)
       .appending(path: "agent-chat.json")
   }
 
+  #if os(macOS)
   init(studio: StudioController, providers: ProviderStore, video: VideoRefinement? = nil) {
     self.studio = studio
     self.providers = providers
     self.video = video
 
-    if let data = DefaultsKey.store.data(forKey: Self.preferenceKey),
-       let saved = try? JSONDecoder().decode(SavedPreference.self, from: data) {
+    if let saved = Self.savedPreference {
       source = Source(rawValue: saved.source) ?? .local
       preferredFlowcyModel = saved.flowcyModel
       flowcyModel = saved.flowcyModel ?? ""
@@ -122,32 +134,56 @@ import RxAgentSDK
 
     useVideoModel()
     syncFlowcyModelSelection()
-    loadPersistedChat()
+    restoreLastSession()
+  }
+  #else
+  init(studio: StudioController, providers: ProviderStore) {
+    self.studio = studio
+    self.providers = providers
+    preferredFlowcyModel = Self.savedPreference?.flowcyModel
+    flowcyModel = preferredFlowcyModel ?? ""
+    syncFlowcyModelSelection()
+    restoreLastSession()
+  }
+  #endif
+
+  #if os(iOS)
+  static var savedFlowcyModel: String? { savedPreference?.flowcyModel }
+  #endif
+
+  private static var savedPreference: SavedPreference? {
+    DefaultsKey.store.data(forKey: preferenceKey).flatMap { try? JSONDecoder().decode(SavedPreference.self, from: $0) }
   }
 
   // MARK: - Provider & Model Selection
 
   var modelName: String {
     switch source {
+    #if os(macOS)
     case .local:
       return local.modelName
+    #endif
     case .flowcy:
       if flowcyModel.isEmpty { return "Flowcy" }
       return flowcy.alias(for: flowcyModel) ?? flowcyModel
     }
   }
 
+  #if os(macOS)
   var localEffortLabel: String? { effortLabel(for: local.effort) }
 
   func effortLabel(for effort: String?) -> String? {
     guard source == .local, !local.levels.isEmpty else { return nil }
     return local.levels.first { $0.id == effort }?.displayName ?? "Default"
   }
+  #endif
 
   var notice: String? {
     switch source {
+    #if os(macOS)
     case .local:
       return local.notice
+    #endif
     case .flowcy:
       if !flowcy.isConfigured {
         return "Flowcy OAuth is not configured in this build."
@@ -168,6 +204,7 @@ import RxAgentSDK
     }
   }
 
+  #if os(macOS)
   /// The model a video chat starts with: the one that made the video.
   /// Nil when this chat can't run it, such as a model from a custom API.
   var videoModel: VideoModel? {
@@ -197,11 +234,13 @@ import RxAgentSDK
       source = .local
     }
   }
+  #endif
 
   func remember() {
     // A video's model belongs to that video, not to the workspace chat.
-    guard video == nil else { return }
+    guard isWorkspaceChat else { return }
     if !flowcyModel.isEmpty { preferredFlowcyModel = flowcyModel }
+    #if os(macOS)
     let pref = SavedPreference(
       source: source.rawValue,
       flowcyModel: preferredFlowcyModel,
@@ -210,6 +249,9 @@ import RxAgentSDK
       effort: local.effort,
       fast: local.fast
     )
+    #else
+    let pref = SavedPreference(source: source.rawValue, flowcyModel: preferredFlowcyModel)
+    #endif
     if let data = try? JSONEncoder().encode(pref) {
       DefaultsKey.store.set(data, forKey: Self.preferenceKey)
     }
@@ -352,30 +394,41 @@ import RxAgentSDK
     }
   }
 
+  /// A turn that edits one draft several times shows a single diff.
+  func attachDraftChange(_ change: DraftChange) {
+    if let index = pendingChanges.firstIndex(where: { $0.draftID == change.draftID }) {
+      pendingChanges[index].merge(change)
+    } else {
+      pendingChanges.append(change)
+    }
+  }
+
   // MARK: - Messaging & Turns
 
+  /// Passages waiting for this chat. A video's chat never takes them.
+  var queue: [DraftEditRequest] { isWorkspaceChat ? studio.agentQueue : [] }
+
+  func sendQueue() {
+    if busy { sendsQueueNext.toggle() } else { send() }
+  }
+
+  func removeQueued(_ request: DraftEditRequest) {
+    studio.agentQueue.removeAll { $0.id == request.id }
+    if studio.agentQueue.isEmpty { sendsQueueNext = false }
+  }
+
   func stop() {
+    sendsQueueNext = false
     cancelQuestion()
     cancelPublish()
     cancelAddAccount()
     turnTask?.cancel()
+    #if os(macOS)
     video?.renderTurn.cancel()
+    #endif
     if let cancel = activeTurnCancel {
       Task { await cancel() }
     }
-  }
-
-  func clear() {
-    stop()
-    messages = []
-    streamingMessage = nil
-    uiCardsByMessageID = [:]
-    pendingUICards = []
-    presentedDialogUI = nil
-    draft = ""
-    attachments = []
-    error = nil
-    persistChat()
   }
 
   func attach(_ items: [AgentAttachment]) {
@@ -389,14 +442,17 @@ import RxAgentSDK
   func send() {
     let text = draft.trimmed
     let turnAttachments = attachments
-    guard !busy, !text.isEmpty else { return }
+    let requests = queue
+    guard !busy, !text.isEmpty || !requests.isEmpty else { return }
 
     switch source {
+    #if os(macOS)
     case .local:
       guard local.ready else {
         sheet = .agents
         return
       }
+    #endif
     case .flowcy:
       syncFlowcyModelSelection()
       guard flowcy.isSignedIn, !flowcyModel.isEmpty, !flowcy.isLimitReached else {
@@ -408,24 +464,34 @@ import RxAgentSDK
     let priorHistory = messages
     let userMessage = AgentMessage(
       role: .user,
-      blocks: [.text(id: UUID(), text)],
+      blocks: [.text(id: UUID(), (requests.map(\.summary) + (text.isEmpty ? [] : [text])).joined(separator: "\n\n"))],
       attachments: turnAttachments
     )
     messages.append(userMessage)
     draft = ""
+    if !requests.isEmpty { studio.agentQueue = [] }
+    sendsQueueNext = false
+    pendingChanges = []
     attachments = []
     pendingUICards = []
     streamingMessage = AgentMessage(role: .assistant, isStreaming: true)
 
+    #if os(iOS)
+    // Give a reply time to arrive when the user switches apps.
+    let background = UIApplication.shared.beginBackgroundTask(withName: "Agent reply")
+    #endif
     turnTask = Task {
       defer {
+        #if os(iOS)
+        UIApplication.shared.endBackgroundTask(background)
+        #endif
         turnTask = nil
         activeTurnCancel = nil
         streamingMessage = nil
       }
       do {
         let reply = try await runTurn(
-          prompt: text,
+          prompt: DraftEditRequest.prompt(for: requests, message: text),
           attachments: turnAttachments,
           history: priorHistory
         )
@@ -434,23 +500,31 @@ import RxAgentSDK
         if !cards.isEmpty {
           uiCardsByMessageID[reply.id] = cards
         }
+        keepChanges(for: reply.id)
         messages.append(reply)
       } catch is CancellationError {
-        finalizeCancelledTurn(originalPrompt: text, originalAttachments: turnAttachments)
+        finalizeCancelledTurn(originalPrompt: text, originalAttachments: turnAttachments, requests: requests)
       } catch {
         finalizeFailedTurn(
           error: error,
           originalPrompt: text,
-          originalAttachments: turnAttachments
+          originalAttachments: turnAttachments,
+          requests: requests
         )
+        sendsQueueNext = false
       }
       persistChat()
-      if source == .flowcy && !Task.isCancelled {
+      if sendsQueueNext {
+        // Runs once this turn has ended.
+        Task { send() }
+      }
+      if source == .flowcy, !Task.isCancelled {
         await refreshFlowcy()
       }
     }
   }
 
+  #if os(macOS)
   /// The model can finish its turn (and release its MCP server) as soon as the export
   /// is queued. Keep Stop and the transcript active until the local task finishes.
   private func runTurn(prompt: String, attachments: [AgentAttachment], history: [AgentMessage]) async throws -> AgentMessage {
@@ -498,27 +572,40 @@ import RxAgentSDK
     if let finalCard { message.blocks.append(finalCard) }
     return message
   }
+  #else
+  private func runTurn(prompt: String, attachments: [AgentAttachment], history: [AgentMessage]) async throws -> AgentMessage {
+    try await executeTurn(prompt: prompt, attachments: attachments, history: history)
+  }
+  #endif
 
   private func executeTurn(
     prompt: String,
     attachments: [AgentAttachment],
     history: [AgentMessage]
   ) async throws -> AgentMessage {
+    #if os(macOS)
     let tools = video?.tools(host: self) ?? StudioAgentTools.makeTools(studio: studio, host: self)
+    #else
+    let tools = StudioAgentTools.makeTools(studio: studio, host: self)
+    #endif
     try Task.checkCancellation()
     let toolNames = tools.map(\.name)
     let threadID = AgentThreadID()
-    try FileManager.default.createDirectory(at: StudioLocalAgents.workingDirectory, withIntermediateDirectories: true)
-    let toolContext = AgentToolContext(threadID: threadID, workingDirectory: StudioLocalAgents.workingDirectory)
+    try FileManager.default.createDirectory(at: Self.workingDirectory, withIntermediateDirectories: true)
+    let toolContext = AgentToolContext(threadID: threadID, workingDirectory: Self.workingDirectory)
 
-    let contextText = buildContextText(history: source == .local ? history : [])
     let client: any AgentClient
     let request: AgentSendRequest
+    #if os(macOS)
+    let contextText = buildContextText(history: source == .local ? history : [])
     var publishedLocalServer = false
 
     var attachments = attachments
     // Coding agents accept images. Hosted Flowcy models may be text only.
     if source == .local, let frames = await video?.frames() { attachments.append(frames) }
+    #else
+    let contextText = buildContextText(history: [])
+    #endif
 
     switch source {
     case .flowcy:
@@ -540,7 +627,7 @@ import RxAgentSDK
         threadID: threadID,
         prompt: prompt,
         attachments: attachments,
-        workingDirectory: StudioLocalAgents.workingDirectory,
+        workingDirectory: Self.workingDirectory,
         model: chosenModel,
         contextText: contextText,
         permissions: AllowAllPermissions(),
@@ -551,6 +638,7 @@ import RxAgentSDK
         maxToolIterations: 16
       )
 
+    #if os(macOS)
     case .local:
       guard let localClient = try local.makeClient(for: local.clientID) else {
         throw AgentError.agentReported("Selected coding agent is not ready.")
@@ -572,7 +660,7 @@ import RxAgentSDK
         threadID: threadID,
         prompt: prompt,
         attachments: attachments,
-        workingDirectory: StudioLocalAgents.workingDirectory,
+        workingDirectory: Self.workingDirectory,
         model: local.model,
         effort: local.effort,
         fastMode: local.fast,
@@ -584,6 +672,7 @@ import RxAgentSDK
         allowedTools: activeTools.map(\.name),
         disallowedTools: .claudeDefaultTools()
       )
+    #endif
     }
 
     let turnID = request.turnID
@@ -592,11 +681,15 @@ import RxAgentSDK
     }
 
     defer {
+      #if os(macOS)
       let shouldWithdraw = publishedLocalServer
+      #endif
       Task {
+        #if os(macOS)
         if shouldWithdraw {
           await LocalToolServer.shared.withdraw(threadID: threadID)
         }
+        #endif
         await client.endSession(thread: threadID)
       }
     }
@@ -607,7 +700,11 @@ import RxAgentSDK
       try Task.checkCancellation()
       _ = reducer.apply(event)
       if let assistant = reducer.messages.last(where: { $0.role == .assistant }) {
+        #if os(macOS)
         streamingMessage = video?.renderTurn.submitted == true ? renderMessage(assistant) : assistant
+        #else
+        streamingMessage = assistant
+        #endif
       }
       switch event {
       case .failed(let err):
@@ -634,26 +731,29 @@ import RxAgentSDK
     if blocks.isEmpty {
       return AgentMessage(
         role: .assistant,
-        blocks: [.text(id: UUID(), pendingUICards.isEmpty ? "Done." : "")]
+        blocks: [.text(id: UUID(), pendingUICards.isEmpty && pendingChanges.isEmpty ? "Done." : "")]
       )
     }
     return AgentMessage(role: .assistant, blocks: blocks, isStreaming: false)
   }
 
   private func buildContextText(history: [AgentMessage]) -> String {
+    #if os(macOS)
     var parts: [String] = [video?.instructions ?? StudioAgentTools.instructions]
+    #else
+    var parts: [String] = [StudioAgentTools.instructions, StudioAgentTools.mobileInstructions]
+    #endif
 
     // Snapshot of current active workspace focus so the agent knows what the user is looking at.
     var focus: [String] = []
-    if video != nil {
-      // The video tools return everything this chat needs.
-    } else if let draft = studio.activeDraft {
-      focus.append("Active draft: \"\(draft.displayTitle)\" (id: \(draft.id.uuidString)).")
+    // A video's tools return everything its chat needs.
+    if isWorkspaceChat, let draft = studio.activeDraft {
+      focus.append("Active draft: \"\(draft.displayTitle)\" (id: \(draft.id.uuidString), \(draft.references.count) references).")
     }
-    if video == nil, let flow = studio.selectedWorkflow {
+    if isWorkspaceChat, let flow = studio.selectedWorkflow {
       focus.append("Selected flow: \"\(flow.name)\" v\(flow.currentVersionNumber) (id: \(flow.id.uuidString)).")
     }
-    if video == nil {
+    if isWorkspaceChat {
       focus.append("Connected accounts: \(studio.accounts.count). Saved flows: \(studio.activeWorkflows.count). Drafts: \(studio.drafts.count).")
       parts.append("Current Workspace Context:\n" + focus.joined(separator: "\n"))
     }
@@ -673,31 +773,49 @@ import RxAgentSDK
     return parts.joined(separator: "\n\n")
   }
 
-  private func finalizeCancelledTurn(originalPrompt: String, originalAttachments: [AgentAttachment]) {
+  private func keepChanges(for messageID: UUID) {
+    if !pendingChanges.isEmpty { changesByMessageID[messageID] = pendingChanges }
+    pendingChanges = []
+  }
+
+  /// Puts an unanswered prompt back in the composer.
+  private func restorePrompt(_ prompt: String, attachments original: [AgentAttachment], requests: [DraftEditRequest]) {
+    guard draft.isEmpty else { return }
+    draft = prompt
+    attachments = original
+    if !requests.isEmpty { studio.agentQueue.insert(contentsOf: requests, at: 0) }
+    if messages.last?.role == .user { messages.removeLast() }
+  }
+
+  private func finalizeCancelledTurn(originalPrompt: String, originalAttachments: [AgentAttachment], requests: [DraftEditRequest]) {
     let cards = pendingUICards
     pendingUICards = []
-    if let partial = streamingMessage, !partial.blocks.isEmpty || !cards.isEmpty {
+    if let partial = streamingMessage, !partial.blocks.isEmpty || !cards.isEmpty || !pendingChanges.isEmpty {
       var finished = partial
       finished.isStreaming = false
       if !cards.isEmpty { uiCardsByMessageID[finished.id] = cards }
+      keepChanges(for: finished.id)
       messages.append(finished)
-    } else if draft.isEmpty {
-      draft = originalPrompt
-      attachments = originalAttachments
-      if messages.last?.role == .user { messages.removeLast() }
+    } else {
+      restorePrompt(originalPrompt, attachments: originalAttachments, requests: requests)
     }
   }
 
   private func finalizeFailedTurn(
     error: any Error,
     originalPrompt: String,
-    originalAttachments: [AgentAttachment]
+    originalAttachments: [AgentAttachment],
+    requests: [DraftEditRequest]
   ) {
     pendingUICards = []
-    if draft.isEmpty {
-      draft = originalPrompt
-      attachments = originalAttachments
-      if messages.last?.role == .user { messages.removeLast() }
+    if pendingChanges.isEmpty {
+      restorePrompt(originalPrompt, attachments: originalAttachments, requests: requests)
+    } else {
+      // The draft already changed. Keep the diff so the user can check or undo it.
+      var partial = streamingMessage ?? AgentMessage(role: .assistant)
+      partial.isStreaming = false
+      keepChanges(for: partial.id)
+      messages.append(partial)
     }
     if let flowcyErr = error as? FlowcyError {
       if flowcyErr == .signedOut || flowcyErr == .sessionExpired || flowcyErr == .limitReached {
@@ -711,46 +829,161 @@ import RxAgentSDK
     }
   }
 
-  // MARK: - Persistence
+  // MARK: - Sessions
 
-  private func persistChat() {
-    guard FineTextSession.current == .normal, video == nil else { return }
-    if messages.isEmpty {
-      try? FileManager.default.removeItem(at: chatFileURL)
-      return
+  private struct PersistedChat: Codable {
+    var messages: [PersistedMessage]
+    var uiCards: [String: [AgentUICard]]
+    /// Missing in chats saved before sessions.
+    var changes: [String: [DraftChange]]?
+  }
+
+  private struct PersistedMessage: Codable {
+    var id: UUID
+    var role: String
+    var text: String
+    var timestamp: Date
+    var blocks: [PersistedBlock]?
+
+    init(_ message: AgentMessage) {
+      id = message.id
+      role = message.role.rawValue
+      text = message.plainText
+      timestamp = message.timestamp
+      blocks = message.blocks.compactMap { block in
+        switch block {
+        case .text(_, let text): .text(text)
+        case .thinking: nil
+        case .toolCall(let call): .tool(id: call.id, name: call.name, input: call.input, result: call.result, isError: call.isError)
+        }
+      }
     }
-    let persistedMessages = messages.map {
-      PersistedMessage(id: $0.id, role: $0.role.rawValue, text: $0.plainText, timestamp: $0.timestamp)
-    }
-    let cards = Dictionary(uniqueKeysWithValues: uiCardsByMessageID.map { ($0.key.uuidString, $0.value) })
-    let payload = PersistedChat(messages: persistedMessages, uiCards: cards)
-    do {
-      try FileManager.default.createDirectory(at: chatFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-      let data = try JSONEncoder().encode(payload)
-      try data.write(to: chatFileURL, options: .atomic)
-    } catch {
-      // Non-fatal persistence error
+
+    var message: AgentMessage {
+      let restored: [AgentBlock] = blocks.map { $0.map { block in
+        switch block {
+        case .text(let text):
+          return .text(id: UUID(), text)
+        case .tool(let id, let name, let input, let result, let isError):
+          // A call cut short by Stop never finishes. Don't restore it as running.
+          return .toolCall(AgentToolCall(id: id, name: name, input: input, result: result ?? "Stopped",
+                                         isError: isError || result == nil, hasCompleteInput: true))
+        }
+      } } ?? (text.isEmpty ? [] : [.text(id: UUID(), text)])
+      return AgentMessage(id: id, role: AgentRole(rawValue: role) ?? .assistant, blocks: restored, timestamp: timestamp)
     }
   }
 
-  private func loadPersistedChat() {
-    guard FineTextSession.current == .normal, video == nil,
-          let data = try? Data(contentsOf: chatFileURL),
-          let saved = try? JSONDecoder().decode(PersistedChat.self, from: data) else {
+  private enum PersistedBlock: Codable {
+    case text(String)
+    case tool(id: String, name: String, input: [String: JSONValue], result: String?, isError: Bool)
+  }
+
+  /// Saved conversations, newest first. Video chats belong to their video and aren't listed.
+  private(set) var sessions: [AgentChatSession] = []
+  private(set) var sessionID: UUID?
+
+  /// The current conversation stays in the list.
+  func startNewSession() {
+    guard !busy else { return }
+    reset()
+    sessionID = nil
+  }
+
+  func open(_ session: AgentChatSession) {
+    guard !busy, session.id != sessionID else { return }
+    do {
+      let saved = try JSONDecoder().decode(PersistedChat.self, from: session.transcript)
+      reset()
+      show(saved)
+      sessionID = session.id
+    } catch {
+      self.error = "This chat couldn’t be opened. \(error.localizedDescription)"
+    }
+  }
+
+  func delete(_ session: AgentChatSession) {
+    guard !busy else { return }
+    let id = session.id
+    studio.context.delete(session)
+    do {
+      try studio.context.save()
+      if id == sessionID { startNewSession() }
+      loadSessions()
+      studio.showOverlay("Chat deleted", symbol: "trash")
+    } catch {
+      self.error = error.localizedDescription
+    }
+  }
+
+  private func loadSessions() {
+    sessions = (try? studio.context.fetch(FetchDescriptor<AgentChatSession>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
+  }
+
+  private func reset() {
+    stop()
+    messages = []
+    streamingMessage = nil
+    uiCardsByMessageID = [:]
+    changesByMessageID = [:]
+    pendingUICards = []
+    pendingChanges = []
+    presentedDialogUI = nil
+    pendingQuestion = nil
+    error = nil
+  }
+
+  private func show(_ saved: PersistedChat) {
+    func keyed<Value>(_ values: [String: Value]) -> [UUID: Value] {
+      Dictionary(values.compactMap { key, value in UUID(uuidString: key).map { ($0, value) } }, uniquingKeysWith: { $1 })
+    }
+    messages = saved.messages.map(\.message)
+    uiCardsByMessageID = keyed(saved.uiCards)
+    changesByMessageID = keyed(saved.changes ?? [:])
+  }
+
+  private func persistChat() {
+    guard isWorkspaceChat, let first = messages.first(where: { $0.role == .user }) else { return }
+    func keyed<Value>(_ values: [UUID: Value]) -> [String: Value] {
+      Dictionary(uniqueKeysWithValues: values.map { ($0.key.uuidString, $0.value) })
+    }
+    let payload = PersistedChat(messages: messages.map(PersistedMessage.init), uiCards: keyed(uiCardsByMessageID),
+                                changes: keyed(changesByMessageID))
+    do {
+      let data = try JSONEncoder().encode(payload)
+      let session: AgentChatSession
+      if let saved = sessions.first(where: { $0.id == sessionID }) {
+        session = saved
+      } else {
+        session = AgentChatSession()
+        session.createdAt = first.timestamp
+        studio.context.insert(session)
+      }
+      let line = first.plainText.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Chat"
+      session.title = String(line.prefix(80))
+      session.preview = String((messages.last { !$0.plainText.trimmed.isEmpty }?.plainText ?? "").trimmed.prefix(160))
+      session.transcript = data
+      session.updatedAt = messages.last?.timestamp ?? .now
+      try studio.context.save()
+      sessionID = session.id
+      loadSessions()
+    } catch {
+      studio.showOverlay("This chat couldn’t be saved. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
+  /// Reopens the last conversation. The single chat kept by earlier versions becomes the first session.
+  private func restoreLastSession() {
+    guard isWorkspaceChat else { return }
+    loadSessions()
+    if FineTextSession.current == .normal, let data = try? Data(contentsOf: legacyChatURL),
+       let saved = try? JSONDecoder().decode(PersistedChat.self, from: data), !saved.messages.isEmpty {
+      show(saved)
+      persistChat()
+      if sessionID != nil { try? FileManager.default.removeItem(at: legacyChatURL) }
       return
     }
-    messages = saved.messages.map { item in
-      let role = AgentRole(rawValue: item.role) ?? .assistant
-      let blocks: [AgentBlock] = item.text.isEmpty ? [] : [.text(id: UUID(), item.text)]
-      return AgentMessage(id: item.id, role: role, blocks: blocks, timestamp: item.timestamp)
-    }
-    var restoredCards: [UUID: [AgentUICard]] = [:]
-    for (key, value) in saved.uiCards {
-      if let uuid = UUID(uuidString: key) {
-        restoredCards[uuid] = value
-      }
-    }
-    uiCardsByMessageID = restoredCards
+    if let latest = sessions.first { open(latest) }
   }
 
   // MARK: - Preview / Verification Transcript
@@ -826,6 +1059,17 @@ import RxAgentSDK
       reply,
     ]
     uiCardsByMessageID = [reply.id: [card]]
+    changesByMessageID = [:]
+    if let active = studio.activeDraft, let line = active.originalText.components(separatedBy: .newlines).first(where: { $0.count > 60 }) {
+      let revised = active.originalText.replacingOccurrences(of: line, with: "Today we’re launching a faster way to **write once and publish everywhere** with *reusable* FineText flows.")
+      let source = DraftReference(title: "FineText release notes", url: "https://finetext.app/notes", quote: "Flows reuse one draft for every platform.")
+      changesByMessageID[reply.id] = [DraftChange(draftID: active.id, draftTitle: active.displayTitle, note: "Tightened the opening.",
+                                                  before: active.originalText, after: revised, version: 2, references: [source])]
+      studio.agentQueue = [
+        DraftEditRequest(draftID: active.id, draftTitle: active.displayTitle, passage: "Review every post before publishing", action: .findReferences),
+        DraftEditRequest(draftID: active.id, draftTitle: active.displayTitle, passage: "One draft, tailored for every channel.", action: .rewrite),
+      ]
+    }
 
     if includeQuestion {
       pendingQuestion = AgentQuestionPrompt(questions: [

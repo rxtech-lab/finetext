@@ -13,6 +13,41 @@ struct CustomPlatform: Codable, Identifiable, Hashable, Sendable {
   /// Submenu path such as "Work/Clients"; nil keeps the preset at the top level.
   var folder: String? = nil
 
+  var symbol: String?
+  var tone: Tone?
+  var characterLimit: Int?
+  var variants: [Variant]?
+
+  struct Variant: Codable, Hashable, Identifiable, Sendable {
+    var id = UUID()
+    var name = ""
+    var instruction = ""
+    var tone: Tone?
+    var characterLimit: Int?
+  }
+
+  var icon: String { symbol ?? "slider.horizontal.3" }
+  var presetID: String { "custom-" + id.uuidString }
+  var guidelines: String {
+    let instruction = self.instruction.isEmpty ? "Adapt the text for this audience." : self.instruction
+    guard let characterLimit else { return instruction }
+    return "\(instruction)\nUse at most \(characterLimit) characters in the entire output, including hashtags."
+  }
+
+  /// A variant inherits the platform rules and can specialize its tone and length.
+  var choices: [CustomPlatform] {
+    [self] + (variants ?? []).map { variant in
+      CustomPlatform(id: variant.id, name: "\(name) · \(variant.name)",
+                     instruction: [instruction, variant.instruction].filter { !$0.isEmpty }.joined(separator: "\n"),
+                     folder: folder, symbol: symbol, tone: variant.tone ?? tone,
+                     characterLimit: variant.characterLimit ?? characterLimit)
+    }
+  }
+
+  func choice(_ presetID: String?) -> CustomPlatform {
+    choices.first { $0.presetID == presetID } ?? self
+  }
+
   /// Folder names from the outermost submenu inwards.
   var folderPath: [String] { Self.path(folder ?? "") }
 
@@ -49,7 +84,7 @@ enum CustomPlatformNode: Identifiable, Hashable, Sendable {
   func contains(_ id: UUID?) -> Bool {
     switch self {
     case .folder(_, _, let children): children.contains { $0.contains(id) }
-    case .platform(let platform): platform.id == id
+    case .platform(let platform): platform.choices.contains { $0.id == id }
     }
   }
 
@@ -290,6 +325,7 @@ enum DefaultsKey {
   static let hasSeenWelcome = "hasSeenWelcome"
   static let seenWhatsNew = "seenWhatsNewSlugs"
 
+  #if os(macOS)
   static func register() {
     DefaultsKey.store.register(defaults: [
       humanizeRounds: 3,
@@ -300,6 +336,7 @@ enum DefaultsKey {
       targetAIScore: 20.0,
     ])
   }
+  #endif
 }
 
 extension String {

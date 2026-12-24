@@ -59,8 +59,25 @@ enum StepExecutionState: String, CaseIterable, Codable, Hashable, Sendable {
 struct RewriteHistory: Codable, Sendable {
   let original: String
   let input: String?
-  let limit: Int
+  /// Retain the original word-limit key for saved histories.
+  let limit: Int?
+  var characterLimit: Int?
   var attempts: [String] = []
+}
+
+/// Where a loop stands. Saved after every pass so an interrupted run continues with the current one.
+struct LoopProgress: Codable, Sendable {
+  struct Pass: Codable, Sendable {
+    let text: String
+    var feedback: String?
+  }
+  /// The text before the first pass. A different source starts the loop over.
+  let source: String
+  /// The text the current pass starts from.
+  var input: String
+  var passes: [Pass] = []
+  /// Why the loop ended.
+  var outcome: String?
 }
 
 /// Persistent output, status, job recovery identifiers, and usage metadata for one step in a `WorkflowRun`.
@@ -80,6 +97,11 @@ struct RewriteHistory: Codable, Sendable {
   var rewriteHistory: RewriteHistory? {
     get { rewriteHistoryData.flatMap { try? JSONDecoder().decode(RewriteHistory.self, from: $0) } }
     set { rewriteHistoryData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+  }
+  private var loopData: Data?
+  var loopProgress: LoopProgress? {
+    get { loopData.flatMap { try? JSONDecoder().decode(LoopProgress.self, from: $0) } }
+    set { loopData = newValue.flatMap { try? JSONEncoder().encode($0) } }
   }
   /// Comma-separated UUIDs of `MediaAsset` items generated or attached by this step.
   var outputMediaAssetIDsRaw = ""
@@ -118,6 +140,7 @@ struct RewriteHistory: Codable, Sendable {
     outputMediaAssetIDs = []
     correctionMarkup = nil
     rewriteHistory = nil
+    loopProgress = nil
     errorMessage = nil
     progressFraction = nil
     progressLabel = nil

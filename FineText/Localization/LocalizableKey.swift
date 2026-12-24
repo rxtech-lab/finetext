@@ -46,6 +46,18 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case showBeforeRefinement
   case showAfterRefinement
   case customPlatforms
+  case platformIcon
+  case platformLimit
+  case platformUnlimited
+  case platformInherit
+  case platformInvalidLimit
+  case platformVariants
+  case platformAddVariant
+  case platformEditVariant
+  case platformDeleteVariant
+  case platformVariantName
+  case platformVariantHint
+  case platformVariantDuplicate
   case noCustomPlatforms
   case customPlatformsHint
   case newCustomPlatform

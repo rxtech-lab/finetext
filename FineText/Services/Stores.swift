@@ -4,38 +4,6 @@ import Foundation
 import Security
 import RxAgentSDK
 
-// MARK: - Keychain
-
-enum Keychain {
-  private static let service = FineTextSession.keychainService("app.rxlab.finetext.providers")
-
-  private static func query(_ account: String) -> [String: Any] {
-    [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-  }
-
-  static func set(_ value: String, account: String) {
-    SecItemDelete(query(account) as CFDictionary)
-    guard !value.isEmpty else { return }
-    var item = query(account)
-    item[kSecValueData as String] = Data(value.utf8)
-    item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-    SecItemAdd(item as CFDictionary, nil)
-  }
-
-  static func get(account: String) -> String {
-    var item = query(account)
-    item[kSecReturnData as String] = true
-    item[kSecMatchLimit as String] = kSecMatchLimitOne
-    var result: AnyObject?
-    guard SecItemCopyMatching(item as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return "" }
-    return String(decoding: data, as: UTF8.self)
-  }
-
-  static func delete(account: String) {
-    SecItemDelete(query(account) as CFDictionary)
-  }
-}
-
 // MARK: - Providers
 
 @MainActor @Observable final class ProviderStore {
@@ -336,7 +304,7 @@ enum Keychain {
   enum Purpose: String { case rewrite, translate, image }
 
   var customPlatforms: [CustomPlatform] { stored.customPlatforms ?? [] }
-  var lastCustomPlatform: CustomPlatform? { customPlatforms.first { $0.id == stored.lastCustomPlatformID } }
+  var lastCustomPlatform: CustomPlatform? { customPlatforms.flatMap(\.choices).first { $0.id == stored.lastCustomPlatformID } }
   var lastPresetID: String? { stored.lastPlatform }
 
   func saveCustomPlatform(_ platform: CustomPlatform) {
@@ -345,8 +313,15 @@ enum Keychain {
     clean.name = clean.name.trimmed
     clean.instruction = clean.instruction.trimmed
     clean.folder = CustomPlatform.normalizedFolder(clean.folder)
-    guard !clean.name.isEmpty, !clean.instruction.isEmpty else { return }
+    guard !clean.name.isEmpty, (clean.characterLimit ?? 1) > 0,
+          clean.variants?.allSatisfy({ !$0.name.trimmed.isEmpty && ($0.characterLimit ?? 1) > 0 }) != false else { return }
     if let index = platforms.firstIndex(where: { $0.id == clean.id }) {
+      let updated = clean.choices
+      for old in platforms[index].choices {
+        let new = updated.first { $0.id == old.id }
+        if new == nil || new?.tone != old.tone { stored.tones[old.presetID] = nil }
+        if new == nil && stored.lastCustomPlatformID == old.id { stored.lastCustomPlatformID = nil }
+      }
       platforms[index] = clean
     } else {
       platforms.append(clean)
@@ -355,9 +330,12 @@ enum Keychain {
   }
 
   func deleteCustomPlatform(_ id: UUID) {
+    guard let platform = customPlatforms.first(where: { $0.id == id }) else { return }
+    for choice in platform.choices {
+      stored.tones[choice.presetID] = nil
+      if stored.lastCustomPlatformID == choice.id { stored.lastCustomPlatformID = nil }
+    }
     stored.customPlatforms = customPlatforms.filter { $0.id != id }
-    stored.tones["custom-" + id.uuidString] = nil
-    if stored.lastCustomPlatformID == id { stored.lastCustomPlatformID = nil }
   }
 
   func remember(customPlatform: CustomPlatform) {

@@ -39,6 +39,11 @@ import UniformTypeIdentifiers
   /// Called only when attachments change. Never discard a paste if the media folder is unavailable.
   func replaceInlineImages(_ images: [String: Data]) {
     let previous = imageFiles
+    // A saved version may still show an image that the current text doesn't.
+    let saved = modelContext.map { versions(in: $0).map(\.text) } ?? []
+    let kept = Set(previous.keys.filter { key in
+      images[key] == nil && saved.contains { $0.contains(DraftImageReference.marker(key)) }
+    })
     var extensions: [String: String] = [:]
     do {
       if !images.isEmpty {
@@ -56,20 +61,27 @@ import UniformTypeIdentifiers
         try data.write(to: imageDirectory.appending(component: uuid.uuidString + "." + ext), options: .atomic)
         extensions[key] = ext
       }
-      inlineImagesData = images.isEmpty ? nil : try PropertyListEncoder().encode(extensions)
+      for key in kept { extensions[key] = previous[key]?.pathExtension }
+      inlineImagesData = extensions.isEmpty ? nil : try PropertyListEncoder().encode(extensions)
     } catch {
       inlineImagesData = try? PropertyListEncoder().encode(images)
     }
 
     // Undo keeps the original bytes in the attachment. Only unlink after the new draft is durable.
-    let removed = previous.filter { images[$0.key] == nil }
+    let removed = previous.filter { images[$0.key] == nil && !kept.contains($0.key) }
     guard !removed.isEmpty, let modelContext, (try? modelContext.save()) != nil else { return }
     for file in removed.values { try? FileManager.default.removeItem(at: file) }
   }
 
   var textMarkdown: String {
-    DraftImageReference.removingImages(from: originalText)
+    DraftReferenceLinks.removingInternal(from: DraftImageReference.removingImages(from: originalText))
   }
+
+  /// JSON `[DraftReference]`. Read and write it through `references`.
+  var referencesData: Data?
+  /// The Update Draft step that created this draft, so later passes of the same run update it.
+  var sourceRunID: UUID?
+  var sourceStepID: UUID?
 
   var createdAt = Date.now
   var updatedAt = Date.now
@@ -136,6 +148,12 @@ import UniformTypeIdentifiers
   /// Exportable plain-text/markdown snapshot usable even during a temporary session.
   func exportMarkdown() -> String {
     let platforms = enabledPlatforms.map(\.displayName).joined(separator: ", ")
+    let sources = references.map { reference in
+      var line = "- " + (reference.webURL.map { "[\(reference.displayTitle)](\($0.absoluteString))" } ?? reference.displayTitle)
+      if !reference.quote.isEmpty { line += "\n  > " + reference.quote.split(whereSeparator: \.isNewline).joined(separator: "\n  > ") }
+      if !reference.note.isEmpty { line += "\n  " + reference.note.split(whereSeparator: \.isNewline).joined(separator: "\n  ") }
+      return line
+    }
     return """
     # \(displayTitle)
 
@@ -144,8 +162,8 @@ import UniformTypeIdentifiers
 
     ## Original Text
 
-    \(DraftImageReference.export(originalText, images: inlineImages))
-    """
+    \(DraftImageReference.export(DraftReferenceLinks.removingInternal(from: originalText), images: inlineImages))
+    """ + (sources.isEmpty ? "" : "\n\n## References\n\n" + sources.joined(separator: "\n"))
   }
 }
 
@@ -158,6 +176,15 @@ enum DraftImageReference {
   static func removingImages(from markdown: String) -> String {
     guard markdown.contains("![Image][finetext-") else { return markdown }
     return pattern.stringByReplacingMatches(in: markdown, range: NSRange(markdown.startIndex..., in: markdown), withTemplate: "")
+  }
+
+  /// Flows work on text alone. Keep the images of the draft they write back to.
+  static func keepingImages(of previous: String, in text: String) -> String {
+    guard previous.contains("![Image][finetext-") else { return text }
+    let markers = pattern.matches(in: previous, range: NSRange(previous.startIndex..., in: previous))
+      .compactMap { Range($0.range, in: previous).map { String(previous[$0]) } }
+      .filter { !text.contains($0) }
+    return ([text] + markers).joined(separator: "\n\n")
   }
 
   static func export(_ markdown: String, images: [String: Data]) -> String {
@@ -243,6 +270,8 @@ struct StudioDraftSelections {
 struct TemporaryBranchOverride: Codable, Hashable, Identifiable, Sendable {
   var id = UUID()
   var platform: PublishingPlatform
+  var customPlatform: CustomPlatform?
+  var presetID: String?
   var languageCode: String?
   var customInstructions: String
   var includeMedia: Bool

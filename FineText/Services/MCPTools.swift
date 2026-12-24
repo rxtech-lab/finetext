@@ -171,16 +171,17 @@ import Foundation
       }
       return item
     }
-    templates += preferences.customPlatforms.map { platform in
+    templates += preferences.customPlatforms.flatMap(\.choices).map { platform in
       var item: [String: Any] = [
         "id": platform.id.uuidString,
         "kind": "custom",
         "title": (platform.folderPath + [platform.name]).joined(separator: " · "),
         "path": platform.folderPath + [platform.name],
         "prompt_title": platform.name,
-        "default_tone": Tone.natural.rawValue,
+        "default_tone": (platform.tone ?? .natural).rawValue,
       ]
-      if includeGuidelines { item["guidelines"] = platform.instruction }
+      if let limit = platform.characterLimit { item["character_limit"] = limit }
+      if includeGuidelines { item["guidelines"] = platform.guidelines }
       return item
     }
     return ["templates": templates, "catalog_version": presets.catalog.version]
@@ -230,7 +231,7 @@ import Foundation
     if let templateID = (arguments["template_id"] as? String)?.trimmed, !templateID.isEmpty {
       if let entry = presets.entry(id: templateID) {
         preset = entry
-      } else if let platform = preferences.customPlatforms.first(where: { $0.id.uuidString.caseInsensitiveCompare(templateID) == .orderedSame }) {
+      } else if let platform = preferences.customPlatforms.flatMap(\.choices).first(where: { $0.id.uuidString.caseInsensitiveCompare(templateID) == .orderedSame }) {
         custom = platform
       } else {
         throw Failure(message: "Unknown template_id \"\(templateID)\". Call list_templates for the available ids.")

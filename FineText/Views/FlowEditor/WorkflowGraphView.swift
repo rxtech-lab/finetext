@@ -8,8 +8,8 @@ struct WorkflowGraphView<StepContent: View>: View {
   /// Draws this step's input and consumers in the accent color.
   var selectedStepID: UUID? = nil
   let addStep: ((Branch?) -> Void)?
-  var setAlias: ((Branch) -> Void)? = nil
-  var editDestination: ((WorkflowStepDefinition) -> Void)? = nil
+  var editDestination: ((Branch) -> Void)? = nil
+  var editContent: ((Branch) -> Void)? = nil
   var addPlatform: (() -> Void)? = nil
   var deleteBranch: ((Branch) -> Void)? = nil
   @ViewBuilder let stepContent: (WorkflowStepDefinition) -> StepContent
@@ -57,7 +57,7 @@ struct WorkflowGraphView<StepContent: View>: View {
               }
               ForEach(branches) { branch in
                 job(
-                  title: branch.title, icon: branch.platform.symbolName,
+                  title: branch.title, icon: branch.symbol,
                   steps: branch.steps, branch: branch, node: .branch(branch.id), edges: edges
                 )
                 .frame(width: jobWidth)
@@ -81,7 +81,7 @@ struct WorkflowGraphView<StepContent: View>: View {
             Menu("Add Step", systemImage: "plus") {
               Button("Shared Steps…", systemImage: "square.stack") { addStep(nil) }
               ForEach(branches) { branch in
-                Button("\(branch.title)…", systemImage: branch.platform.symbolName) { addStep(branch) }
+                Button("\(branch.title)…", systemImage: branch.symbol) { addStep(branch) }
               }
             }
           }
@@ -120,11 +120,11 @@ struct WorkflowGraphView<StepContent: View>: View {
   @ViewBuilder
   private func branchActions(_ branch: Branch) -> some View {
     Button("Add Step…", systemImage: "plus") { addStep?(branch) }
-    if !branch.isPrefix, let setAlias {
-      Button(branch.alias == nil ? "Add Alias…" : "Edit Alias…", systemImage: "tag") { setAlias(branch) }
+    if !branch.isPrefix, let editDestination {
+      Button("Edit Destination…", systemImage: "pencil") { editDestination(branch) }
     }
-    if let rewrite = branch.rewrite, let editDestination {
-      Button("Edit Destination…", systemImage: "pencil") { editDestination(rewrite) }
+    if !branch.isPrefix, let editContent {
+      Button("Edit Post Content…", systemImage: "text.below.photo") { editContent(branch) }
     }
   }
 
@@ -218,6 +218,12 @@ struct WorkflowGraphView<StepContent: View>: View {
       .padding(6)
       .padding(.top, 4)
       .padding(.leading, 8)
+
+      if let editContent, let branch, let plan = WorkflowGraphBuilder.postPlan(for: branch, in: self.steps) {
+        Divider()
+        PostContentSummary(plan: plan, platform: branch.platform, selectedStepID: selectedStepID) { editContent(branch) }
+          .background(.secondary.opacity(0.05))
+      }
     }
     .overlayPreferenceValue(GraphAnchors.self) { anchors in
       GeometryReader { geometry in

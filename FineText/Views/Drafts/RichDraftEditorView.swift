@@ -18,6 +18,14 @@ import UniformTypeIdentifiers
   var linkDraftURL = ""
   var isEditorEmpty = true
 
+  /// Popovers opened from the toolbar act on the selection they started with.
+  enum Panel { case ask, reference }
+  var panel: Panel?
+  var newReference: DraftSelection?
+  var preview: DraftReference?
+  var previewRect: CGRect = .zero
+  fileprivate var holdsSelection: Bool { isEditingLink || panel != nil || newReference != nil }
+
   fileprivate weak var textView: RichDraftTextView?
   fileprivate weak var scrollView: NSScrollView?
   fileprivate var savedLinkRange: NSRange?
@@ -55,6 +63,51 @@ import UniformTypeIdentifiers
   func clearFormatting() {
     textView?.clearSelectionFormatting()
     restoreEditorFocus()
+  }
+
+  func open(_ next: Panel) {
+    guard let range = textView?.selectedRange(), range.length > 0 else { return }
+    savedLinkRange = range
+    panel = next
+  }
+
+  /// Also runs when a popover is dismissed by clicking elsewhere.
+  func closePanel() {
+    guard panel != nil else { return }
+    panel = nil
+    releaseSelection()
+  }
+
+  func releaseSelection() {
+    guard !holdsSelection else { return }
+    savedLinkRange = nil
+    refreshToolbarState()
+  }
+
+  var selection: DraftSelection? {
+    guard let storage = textView?.textStorage, let range = savedLinkRange ?? textView?.selectedRange(),
+          range.length > 0, NSMaxRange(range) <= storage.length else { return nil }
+    let markdown = DraftEditorDocument(storage.attributedSubstring(from: range)).markdown
+    let start = max(0, range.location - 80)
+    let before = (storage.string as NSString).substring(with: NSRange(location: start, length: range.location - start))
+    return DraftSelection(range: range, markdown: markdown, preceding: before.replacingOccurrences(of: "\u{FFFC}", with: ""))
+  }
+
+  func link(_ range: NSRange, to reference: DraftReference) {
+    guard let tv = textView else { return }
+    tv.applyLink(reference.linkTarget, in: range)
+    restoreEditorFocus()
+  }
+
+  func preview(_ reference: DraftReference, at index: Int) {
+    guard let tv = textView, let sv = scrollView, let storage = tv.textStorage,
+          index >= 0, index < storage.length else { return }
+    var range = NSRange()
+    guard storage.attribute(.link, at: index, effectiveRange: &range) != nil,
+          let rect = selectionRectInScrollView(tv: tv, sv: sv, range: range) else { return }
+    showToolbar = false
+    previewRect = rect.intersection(sv.bounds)
+    preview = reference
   }
 
   func beginEditingLink() {
@@ -120,7 +173,7 @@ import UniformTypeIdentifiers
 
     isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
 
-    if isEditingLink {
+    if holdsSelection {
       if let range = savedLinkRange, let rect = selectionRectInScrollView(tv: tv, sv: sv, range: range) {
         selectionRect = rect
         showToolbar = true
@@ -204,6 +257,7 @@ import UniformTypeIdentifiers
 /// and floats a formatting toolbar directly above any active text selection.
 struct RichDraftEditorView: View {
   let draft: ContentDraft
+  var actions: DraftEditorActions?
   var placeholder: String = "Write or paste your text here…"
   var onEditingChanged: (() -> Void)? = nil
 
@@ -218,6 +272,11 @@ struct RichDraftEditorView: View {
           onEditingChanged: onEditingChanged
         )
         .accessibilityLabel("Original text")
+        .popover(item: $controller.preview, attachmentAnchor: .rect(.rect(controller.previewRect))) { reference in
+          DraftReferencePopover(reference: reference, edit: actions.map { actions in
+            { actions.openReference(reference.id) }
+          })
+        }
 
         if draft.originalText.isEmpty && controller.isEditorEmpty {
           Text(placeholder)
@@ -229,7 +288,7 @@ struct RichDraftEditorView: View {
         }
 
         if controller.showToolbar {
-          InlineFormattingToolbar(controller: controller, containerSize: proxy.size)
+          InlineFormattingToolbar(controller: controller, draft: draft, actions: actions, containerSize: proxy.size)
             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
             .zIndex(10)
         }
@@ -237,11 +296,39 @@ struct RichDraftEditorView: View {
       .animation(.easeOut(duration: 0.14), value: controller.showToolbar)
       .animation(.easeOut(duration: 0.12), value: controller.isEditingLink)
     }
+    .sheet(item: $controller.newReference, onDismiss: { controller.releaseSelection() }) { selection in
+      NavigationStack {
+        DraftReferenceEditor(reference: DraftReference(), isNew: true, passage: selection.text,
+                             onCancel: { controller.newReference = nil }) { reference in
+          let saved = actions?.saveReference(reference) ?? draft.saveReference(reference)
+          controller.newReference = nil
+          controller.link(selection.range, to: saved)
+        }
+      }
+      .frame(minWidth: 460, idealWidth: 500, maxWidth: .infinity, minHeight: 460, idealHeight: 500, maxHeight: .infinity)
+    }
   }
+}
+
+struct DraftSelection: Identifiable {
+  let id = UUID()
+  let range: NSRange
+  let markdown: String
+  let preceding: String
+  @MainActor var text: String { DraftMarkdown.plainText(fromMarkdown: DraftImageReference.removingImages(from: markdown)) }
+}
+
+/// What the editor asks of the workspace around it. Without these it only formats text.
+struct DraftEditorActions {
+  let ask: @MainActor (DraftSelection, DraftEditAction, String) -> Void
+  let saveReference: @MainActor (DraftReference) -> DraftReference
+  let openReference: @MainActor (UUID) -> Void
 }
 
 private struct InlineFormattingToolbar: View {
   @Bindable var controller: RichDraftEditorController
+  let draft: ContentDraft
+  let actions: DraftEditorActions?
   let containerSize: CGSize
   @State private var measuredSize: CGSize = CGSize(width: 340, height: 36)
   @FocusState private var linkFieldFocused: Bool
@@ -374,7 +461,57 @@ private struct InlineFormattingToolbar: View {
             .font(.system(size: 11, weight: .medium))
         }
       }
+
+      if let actions {
+        toolbarToggle(active: controller.panel == .reference, help: "Link to a reference", accessibility: "Link to reference") {
+          controller.open(.reference)
+        } label: {
+          Image(systemName: "quote.opening")
+            .font(.system(size: 11, weight: .semibold))
+        }
+        .popover(isPresented: shows(.reference), arrowEdge: .bottom) {
+          DraftReferencePicker(references: draft.references, linked: controller.linkURL) { reference in
+            guard let selection = controller.selection else { return controller.closePanel() }
+            controller.closePanel()
+            controller.link(selection.range, to: reference)
+          } onAdd: {
+            controller.newReference = controller.selection
+            controller.closePanel()
+          }
+        }
+
+        Divider()
+          .frame(height: 16)
+          .padding(.horizontal, 3)
+
+        Button {
+          controller.open(.ask)
+        } label: {
+          Label("Ask", systemImage: "sparkles")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background(Color.accentColor.opacity(controller.panel == .ask ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Ask the assistant to edit this text (⌘J)")
+        .accessibilityLabel("Ask the assistant")
+        .popover(isPresented: shows(.ask), arrowEdge: .bottom) {
+          DraftAskPopover { action, instructions in
+            let selection = controller.selection
+            controller.closePanel()
+            if let selection { actions.ask(selection, action, instructions) }
+          }
+        }
+      }
     }
+  }
+
+  private func shows(_ panel: RichDraftEditorController.Panel) -> Binding<Bool> {
+    Binding(get: { controller.panel == panel }, set: { if !$0, controller.panel == panel { controller.closePanel() } })
   }
 
   private var linkEditorBar: some View {
@@ -530,6 +667,8 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     private var lastSyncedMarkdown: String = ""
     private var isApplyingInternalUpdate = false
     private var boundsObserver: NSObjectProtocol?
+    /// Reloading replaces the text an older undo step points into, so the editor owns its history.
+    private let undoManager = UndoManager()
 
     init(parent: RichDraftTextViewRepresentable) {
       self.parent = parent
@@ -553,8 +692,21 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       }
     }
 
+    func undoManager(for view: NSTextView) -> UndoManager? { undoManager }
+
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+      let target = (link as? URL)?.absoluteString ?? link as? String ?? ""
+      guard let reference = parent.draft.reference(forLink: target) else {
+        // A deleted internal reference must never be passed to another app.
+        return target.hasPrefix(DraftReferenceLinks.scheme + ":")
+      }
+      parent.controller.preview(reference, at: charIndex)
+      return true
+    }
+
     func loadMarkdown(_ markdown: String) {
       guard let tv = textView, let storage = tv.textStorage else { return }
+      undoManager.removeAllActions()
       isApplyingInternalUpdate = true
       defer { isApplyingInternalUpdate = false }
 
@@ -733,7 +885,7 @@ final class RichDraftTextView: NSTextView {
 
   override func resignFirstResponder() -> Bool {
     let result = super.resignFirstResponder()
-    if result, let controller = editorController, !controller.isEditingLink {
+    if result, let controller = editorController, !controller.holdsSelection {
       controller.showToolbar = false
     }
     return result
@@ -765,6 +917,11 @@ final class RichDraftTextView: NSTextView {
       case "k":
         if selectedRange().length > 0 {
           editorController?.beginEditingLink()
+          return true
+        }
+      case "j":
+        if selectedRange().length > 0 {
+          editorController?.open(.ask)
           return true
         }
       default:
@@ -1139,28 +1296,7 @@ final class RichDraftTextView: NSTextView {
     let prefix = nsString.substring(with: NSRange(location: lineRange.location, length: prefixLength))
     guard prefix.hasSuffix(" ") else { return false }
 
-    let detected: DraftBlockStyle? = {
-      switch prefix {
-      case "# ": return .heading1
-      case "## ": return .heading2
-      case "### ": return .heading3
-      case "- ", "* ", "+ ": return .bulletList
-      case "> ": return .blockquote
-      case "``` ": return .codeBlock
-      default:
-        // Numbered list trigger: "1. ", "2. ", etc.
-        let trimmed = prefix.dropLast() // drop space
-        if trimmed.hasSuffix(".") {
-          let digits = trimmed.dropLast()
-          if !digits.isEmpty && digits.count <= 4 && digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
-            return .numberedList
-          }
-        }
-        return nil
-      }
-    }()
-
-    guard let newBlock = detected else { return false }
+    guard let newBlock = DraftMarkdown.blockTrigger(prefix) else { return false }
 
     let triggerRange = NSRange(location: lineRange.location, length: prefixLength)
     guard shouldChangeText(in: triggerRange, replacementString: "") else { return false }
@@ -1196,88 +1332,17 @@ final class RichDraftTextView: NSTextView {
     guard prefixLength >= 3 else { return false }
 
     let prefix = nsString.substring(with: NSRange(location: lineRange.location, length: prefixLength))
-    guard let lastChar = prefix.last else { return false }
+    guard let match = DraftMarkdown.inlineTrigger(prefix), !match.text.contains("\u{FFFC}") else { return false }
 
-    struct InlineMatch {
-      let matchUTF16Length: Int
-      let replacementText: String
-      let applyStyle: (inout DraftMarkdown.InlineStyle) -> Void
-    }
-
-    var match: InlineMatch?
-
-    if lastChar == ")" {
-      // [label](url)
-      if let m = Self.matchTrailingRegex(#"\[([^\[\]\n]+)\]\(([^\s()\n]+)\)$"#, in: prefix),
-         m.count == 3 {
-        let full = m[0]
-        let label = m[1]
-        let url = m[2]
-        match = InlineMatch(matchUTF16Length: (full as NSString).length, replacementText: label) { style in
-          style.linkURL = url
-        }
-      }
-    } else if lastChar == "`" {
-      // `code`
-      if let m = Self.matchTrailingRegex(#"`([^`\n]+)`$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isInlineCode = true
-        }
-      }
-    } else if prefix.hasSuffix("***") {
-      if let m = Self.matchTrailingRegex(#"\*\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*\*$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isBold = true
-          style.isItalic = true
-        }
-      }
-    } else if prefix.hasSuffix("**") {
-      if let m = Self.matchTrailingRegex(#"(?<!\*)\*\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*\*$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isBold = true
-        }
-      }
-    } else if prefix.hasSuffix("__") {
-      if let m = Self.matchTrailingRegex(#"(?<![\p{L}\p{N}_])__([^\s_\n](?:[^_\n]*[^\s_\n])?)__$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isBold = true
-        }
-      }
-    } else if prefix.hasSuffix("~~") {
-      if let m = Self.matchTrailingRegex(#"~~([^\s~\n](?:[^~\n]*[^\s~\n])?)~~$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isStrikethrough = true
-        }
-      }
-    } else if lastChar == "*" && !prefix.hasSuffix("**") {
-      // Single *italic* — ensure opening * is not preceded by * so **bold* doesn't trigger prematurely!
-      if let m = Self.matchTrailingRegex(#"(?<!\*)\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isItalic = true
-        }
-      }
-    } else if lastChar == "_" && !prefix.hasSuffix("__") {
-      // Single _italic_ — ensure word boundary before opening _ so snake_case_ stays untouched.
-      if let m = Self.matchTrailingRegex(#"(?<![\p{L}\p{N}_])_([^\s_\n](?:[^_\n]*[^\s_\n])?)_$"#, in: prefix), m.count == 2 {
-        match = InlineMatch(matchUTF16Length: (m[0] as NSString).length, replacementText: m[1]) { style in
-          style.isItalic = true
-        }
-      }
-    }
-
-    guard let match, !match.replacementText.contains("\u{FFFC}") else { return false }
-
-    let replaceRange = NSRange(location: caret - match.matchUTF16Length, length: match.matchUTF16Length)
+    let replaceRange = NSRange(location: caret - match.length, length: match.length)
     guard replaceRange.location >= lineRange.location, NSMaxRange(replaceRange) <= storage.length else { return false }
 
-    var styledInline = DraftMarkdown.InlineStyle()
-    match.applyStyle(&styledInline)
     let replacement = NSAttributedString(
-      string: match.replacementText,
-      attributes: DraftMarkdown.attributes(for: currentBlock, style: styledInline)
+      string: match.text,
+      attributes: DraftMarkdown.attributes(for: currentBlock, style: match.style)
     )
 
-    guard shouldChangeText(in: replaceRange, replacementString: match.replacementText) else { return false }
+    guard shouldChangeText(in: replaceRange, replacementString: match.text) else { return false }
     storage.replaceCharacters(in: replaceRange, with: replacement)
     let newCaret = replaceRange.location + replacement.length
     setSelectedRange(NSRange(location: newCaret, length: 0))
@@ -1286,19 +1351,6 @@ final class RichDraftTextView: NSTextView {
     didChangeText()
     needsDisplay = true
     return true
-  }
-
-  private static func matchTrailingRegex(_ pattern: String, in text: String) -> [String]? {
-    guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
-    let ns = text as NSString
-    let range = NSRange(location: 0, length: ns.length)
-    guard let hit = regex.firstMatch(in: text, options: [], range: range) else { return nil }
-    var groups: [String] = []
-    for i in 0..<hit.numberOfRanges {
-      let r = hit.range(at: i)
-      groups.append(r.location != NSNotFound ? ns.substring(with: r) : "")
-    }
-    return groups
   }
 
   // MARK: - Custom Block Decorations (Bullets, Auto-Numbers, Quote Bar, Code Block Box)

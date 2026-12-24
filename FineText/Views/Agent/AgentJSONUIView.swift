@@ -1,4 +1,8 @@
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import SwiftUI
 
 /// Local interactive state for a single rendered `AgentUISpec` tree.
@@ -225,7 +229,9 @@ struct AgentUIDialogSheet: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+    #if os(macOS)
     .frame(minWidth: 560, idealWidth: 680, maxWidth: .infinity, minHeight: 500, idealHeight: 620, maxHeight: .infinity)
+    #endif
   }
 }
 
@@ -315,7 +321,9 @@ struct AgentJSONUIView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
           }
+          #if os(macOS)
           .frame(minWidth: 460, idealWidth: 540, maxWidth: .infinity, minHeight: 420, idealHeight: 520, maxHeight: .infinity)
+          #endif
         }
       }
       .alert(
@@ -888,8 +896,7 @@ private struct AgentUIElementView: View {
             Label("Copy Image", systemImage: "doc.on.doc")
           }
           Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            Self.copy(url)
           } label: {
             Label("Copy Image URL", systemImage: "link")
           }
@@ -899,6 +906,15 @@ private struct AgentUIElementView: View {
         }
       }
     }
+  }
+
+  private static func copy(_ url: URL) {
+    #if os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+    #else
+    UIPasteboard.general.url = url
+    #endif
   }
 
   private func galleryView(_ element: AgentUIElement) -> some View {
@@ -924,8 +940,7 @@ private struct AgentUIElementView: View {
                 Label("Copy Image", systemImage: "doc.on.doc")
               }
               Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                Self.copy(url)
               } label: {
                 Label("Copy Image URL", systemImage: "link")
               }

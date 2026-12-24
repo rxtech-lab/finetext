@@ -46,7 +46,13 @@ import SwiftData
   func duplicate(named name: String, steps: [WorkflowStepDefinition]) throws -> Workflow {
     let copy = Workflow(name: name, summary: summary)
     var copiedSteps = steps
-    for index in copiedSteps.indices { copiedSteps[index].id = UUID() }
+    var copies: [UUID: UUID] = [:]
+    for index in copiedSteps.indices {
+      let id = UUID()
+      copies[copiedSteps[index].id] = id
+      copiedSteps[index].id = id
+    }
+    copiedSteps.replacePostSources(copies)
     let edges = WorkflowGraphBuilder.deriveEdges(from: copiedSteps)
     _ = try WorkflowGraphValidator.topologicalOrder(steps: copiedSteps, edges: edges)
     copy.versions.append(WorkflowVersion(
