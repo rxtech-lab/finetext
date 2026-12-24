@@ -2563,7 +2563,10 @@ actor SendCounter {
     precondition(bypass.canChooseInput && bypass.input?.id == bypass.start?.id && bypass.consumers.map(\.id) == [finish.id])
     let skipped = WorkflowGraphBuilder.connections(for: compose, in: mixed)
     precondition(skipped.input?.id == rewrite.id && !skipped.skipsPrevious && skipped.consumers.isEmpty)
-    let ordered = try engine.createRun(for: draft, workflow: nil, baseSteps: mixed)
+    let flow = Workflow(name: "Resume")
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, steps: mixed))
+    context.insert(flow)
+    let ordered = try engine.createRun(for: draft, workflow: flow, baseSteps: mixed)
     precondition(ordered.frozenSteps.first { $0.id == independent.id }?.usesPreviousOutput == false)
     precondition(ordered.frozenSteps.first { $0.id == rewrite.id }?.usesPreviousOutput == true)
     let offset = await executor.executedStepIDs.count
@@ -2590,23 +2593,48 @@ actor SendCounter {
     await executor.setOffline(nil)
     // A stopped run can have failures alongside successful, independent steps.
     ordered.status = .stopped
-    let version = ordered.workflowVersionNumber
+    draft.originalText = "Changed"
+    let resultID = ordered.result(for: rewrite.id)!.id
     precondition(ordered.retryableFailures.map(\.stepID) == [rewrite.id])
-    precondition(ordered.savedRunAvailability(currentVersion: version, hasUnsavedChanges: false,
-      isExecuting: false, storageHealth: .persistent) == .ready)
-    precondition(ordered.savedRunAvailability(currentVersion: version + 1, hasUnsavedChanges: false,
-      isExecuting: false, storageHealth: .persistent) == .confirmVersion)
-    precondition(ordered.savedRunAvailability(currentVersion: version, hasUnsavedChanges: true,
-      isExecuting: false, storageHealth: .persistent) == .confirmVersion)
-    precondition(ordered.savedRunAvailability(currentVersion: version + 1, hasUnsavedChanges: false,
-      isExecuting: true, storageHealth: .persistent) == .unavailable)
-    precondition(ordered.savedRunAvailability(currentVersion: version, hasUnsavedChanges: true,
-      isExecuting: false, storageHealth: .temporary(reason: "Offline")) == .unavailable)
+    var latest = mixed
+    let index = latest.firstIndex { $0.id == rewrite.id }!
+    latest[index].instructions = "Use the latest settings"
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 2, steps: latest))
+    flow.currentVersionNumber = 2
+    try engine.applyLatestSettings(to: ordered, draft: draft, workflow: flow)
     let resumeStart = await executor.executedStepIDs.count
-    try await engine.execute(run: ordered, originalText: "Changed", storageHealth: .persistent, scope: .resume)
+    try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent, scope: .resume)
     let resumed = await executor.executedStepIDs.dropFirst(resumeStart)
     precondition(Array(resumed) == [rewrite.id, compose.id])
-    precondition(ordered.status == .completed && ordered.workflowVersionNumber == version)
+    precondition(ordered.status == .completed && ordered.workflowVersionNumber == 2)
+    precondition(ordered.result(for: rewrite.id)?.id == resultID)
+    precondition(ordered.result(for: rewrite.id)?.configFingerprint == latest[index].configurationFingerprint)
+    // Retry must refresh an edited prerequisite without rerunning the independent suffix.
+    await executor.setOffline(compose.id)
+    try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent, scope: .step(compose.id))
+    await executor.setOffline(nil)
+    latest[index].instructions = "Change the upstream step"
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 3, steps: latest))
+    flow.currentVersionNumber = 3
+    try engine.applyLatestSettings(to: ordered, draft: draft, workflow: flow)
+    precondition(ordered.result(for: rewrite.id)?.state == .outdated)
+    let retryStart = await executor.executedStepIDs.count
+    try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent, scope: .failedOnly)
+    let retried = await executor.executedStepIDs.dropFirst(retryStart)
+    precondition(Array(retried) == [rewrite.id, compose.id] && ordered.status == .completed)
+    precondition(ordered.result(for: rewrite.id)?.configFingerprint == latest[index].configurationFingerprint)
+    // An incompatible change must leave the job and its original settings attached.
+    ordered.status = .interrupted
+    ordered.result(for: compose.id)?.state = .interrupted
+    ordered.result(for: compose.id)?.externalJobID = "pending-job"
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 4, steps: mixed))
+    flow.currentVersionNumber = 4
+    do {
+      try engine.applyLatestSettings(to: ordered, draft: draft, workflow: flow)
+      preconditionFailure("A pending job cannot silently switch inputs")
+    } catch WorkflowEngineError.incompatibleFlow {}
+    precondition(ordered.workflowVersionNumber == 3 && ordered.result(for: compose.id)?.externalJobID == "pending-job")
+    print("PASS: Resume and Retry use latest settings, preserve independent work and protect pending jobs")
     let moved = WorkflowGraphBuilder.reorderedGroup(moving: finish.id, to: rewrite, in: mixed)!
     precondition(moved.map(\.id) == [finish.id, rewrite.id, compose.id, independent.id])
     precondition(moved.map(\.orderIndex) == [0, 1, 2, 3])

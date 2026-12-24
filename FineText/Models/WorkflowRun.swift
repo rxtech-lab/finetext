@@ -82,21 +82,33 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     stepResults.first { $0.stepID == stepID }
   }
 
-  var retryableFailures: [StepResult] {
-    stepResults.filter { $0.state == .failed && canRerunStep($0.stepID) }
+  /// Edits can insert or invalidate prerequisites between a failure and its retry.
+  /// Follow only input edges so unrelated pending branches stay paused.
+  var retryPlan: (failures: [StepResult], prerequisites: Set<UUID>) {
+    let failed = stepResults.filter { $0.state == .failed }
+    guard !failed.isEmpty else { return ([], []) }
+    let active = Set(activeSteps.map(\.id))
+    let parents = Dictionary(grouping: frozenEdges, by: \.toStepID)
+    var prerequisites = Set<UUID>()
+    let failures = failed.filter { failure in
+      guard active.contains(failure.stepID) else { return false }
+      var needed = Set<UUID>()
+      var queue = [failure.stepID]
+      while let id = queue.popLast() {
+        for edge in parents[id] ?? [] {
+          guard let input = result(for: edge.fromStepID) else { return false }
+          if input.state == .completed { continue }
+          guard active.contains(input.stepID), [.waiting, .outdated, .failed].contains(input.state) else { return false }
+          if needed.insert(input.stepID).inserted { queue.append(input.stepID) }
+        }
+      }
+      prerequisites.formUnion(needed)
+      return true
+    }
+    return (failures, prerequisites)
   }
 
-  enum SavedRunAvailability {
-    case unavailable, confirmVersion, ready
-  }
-
-  /// A newer flow can coexist with the frozen steps of an unfinished run.
-  func savedRunAvailability(
-    currentVersion: Int, hasUnsavedChanges: Bool, isExecuting: Bool, storageHealth: StorageHealth
-  ) -> SavedRunAvailability {
-    guard !isExecuting, storageHealth.isPersistent else { return .unavailable }
-    return hasUnsavedChanges || workflowVersionNumber != currentVersion ? .confirmVersion : .ready
-  }
+  var retryableFailures: [StepResult] { retryPlan.failures }
 
   /// Reruns start with saved input and never restart earlier prerequisites.
   func canRerunStep(_ id: UUID) -> Bool {

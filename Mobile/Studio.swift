@@ -311,7 +311,18 @@ typealias StudioController = MobileStudio
 
   func resumeRun(_ run: WorkflowRun, draft: ContentDraft) async {
     guard !isExecutingFlow else { return }
-    await execute(run, draft: draft, with: WorkflowExecutionEngine(context: context, executor: textProvider()))
+    let flow = activeWorkflows.first { $0.id == run.workflowID }
+    if let flow, flow.currentVersionNumber != run.workflowVersionNumber,
+       let problem = flowProblem(for: draft, flow: flow) {
+      return feedback.show(problem, error: true)
+    }
+    let engine = WorkflowExecutionEngine(context: context, executor: textProvider())
+    do {
+      try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+      await execute(run, draft: draft, with: engine)
+    } catch {
+      feedback.show(error.localizedDescription, error: true)
+    }
   }
 
   func stopFlow() { flowTask?.cancel() }

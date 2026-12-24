@@ -567,14 +567,20 @@ extension Workspace {
       showOverlay(WorkflowEngineError.temporaryStorageBlocksExternalOperation.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
       return
     }
-    if scope == .incomplete {
-      guard activeRun?.id == run.id, activeDraft?.id == draft.id, let workflow = selectedWorkflow else { return }
-      do {
+    do {
+      switch scope {
+      case .resume, .failedOnly:
+        let workflow = workflows.first { $0.id == run.workflowID }
+        try workflowEngine.applyLatestSettings(to: run, draft: draft, workflow: workflow)
+      case .incomplete:
+        guard activeRun?.id == run.id, activeDraft?.id == draft.id, let workflow = selectedWorkflow else { return }
         try workflowEngine.extendRun(run, draft: draft, workflow: workflow)
-      } catch {
-        showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
-        return
+      case .step:
+        break
       }
+    } catch {
+      showOverlay(error.localizedDescription, symbol: "xmark.octagon", isError: true)
+      return
     }
     let message: String = switch scope {
     case .resume: "Resuming \(run.workflowName)…"

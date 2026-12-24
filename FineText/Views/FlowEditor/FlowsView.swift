@@ -31,7 +31,6 @@ struct FlowsView: View {
   @State private var showInspector = true
   @State private var inspectorTab: StepInspectorTab = .setup
   @State private var pendingSavedRerun: WorkflowStepDefinition?
-  @State private var pendingContinuation: (run: WorkflowRun, scope: WorkflowExecutionScope)?
   @State private var viewingChat: AgentActivity.Key?
 
   private struct StepInsertion: Identifiable {
@@ -291,20 +290,17 @@ struct FlowsView: View {
     }.count
   }
 
-  private var savedRunAvailability: WorkflowRun.SavedRunAvailability {
-    guard let run = editorRun, let workflow = studio.selectedWorkflow else { return .unavailable }
-    return run.savedRunAvailability(
-      currentVersion: workflow.currentVersionNumber, hasUnsavedChanges: hasUnsavedChanges,
-      isExecuting: studio.isExecutingFlow, storageHealth: studio.storageHealth
-    )
+  private var canContinueRun: Bool {
+    !studio.isExecutingFlow && studio.storageHealth.isPersistent
+  }
+
+  private var usingCurrentSettings: Bool {
+    !hasUnsavedChanges && editorRun?.workflowVersionNumber == studio.selectedWorkflow?.currentVersionNumber
   }
 
   private func continueRun(_ run: WorkflowRun, scope: WorkflowExecutionScope) {
-    switch savedRunAvailability {
-    case .unavailable: return
-    case .confirmVersion: pendingContinuation = (run, scope)
-    case .ready: Task { await studio.resumeRun(run, scope: scope) }
-    }
+    guard canContinueRun, !hasUnsavedChanges || saveChanges() else { return }
+    Task { await studio.resumeRun(run, scope: scope) }
   }
 
   private var pendingExtension: WorkflowExecutionEngine.FlowExtension? {
@@ -364,11 +360,11 @@ struct FlowsView: View {
             .disabled(studio.isStoppingFlow)
             .help("Pause when running steps finish")
         } else if let run, [.paused, .stopped, .failed, .interrupted].contains(run.status) {
-          Button("Resume", systemImage: "play.fill") {
+          Button(hasUnsavedChanges ? "Save & Resume" : "Resume", systemImage: "play.fill") {
             continueRun(run, scope: .resume)
           }
-          .disabled(savedRunAvailability == .unavailable)
-          .help("Continue failed and pending steps using v\(run.workflowVersionNumber) settings")
+          .disabled(!canContinueRun)
+          .help("Use the latest flow settings and reuse completed steps with unchanged inputs")
         }
         if let wf { duplicateButton(wf) }
         Button("Versions") { showVersionsSheet = true }
@@ -390,21 +386,6 @@ struct FlowsView: View {
     .padding(.horizontal, 18)
     .padding(.vertical, 10)
     .background(.bar)
-    .alert("Use the original flow settings?", isPresented: Binding(
-      get: { pendingContinuation != nil },
-      set: { if !$0 { pendingContinuation = nil } }
-    ), presenting: pendingContinuation) { request in
-      Button(request.scope == .resume ? "Resume" : "Retry") {
-        guard editorRun?.id == request.run.id, savedRunAvailability != .unavailable else { return }
-        Task { await studio.resumeRun(request.run, scope: request.scope) }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: { request in
-      let action = request.scope == .resume
-        ? "Resume reuses completed steps with unchanged inputs."
-        : "Retry runs failed steps and the steps that follow them."
-      Text("This run uses \(request.run.workflowName) v\(request.run.workflowVersionNumber). Later flow edits won’t apply. \(action)")
-    }
   }
 
   // MARK: - Saved Flows Library
@@ -592,12 +573,12 @@ struct FlowsView: View {
           Spacer()
 
           if let run = editorRun, !run.retryableFailures.isEmpty {
-            Button(run.retryableFailures.count == 1 ? "Retry Failed Step" : "Retry Failed Steps",
+            Button(hasUnsavedChanges ? "Save & Retry" : run.retryableFailures.count == 1 ? "Retry Failed Step" : "Retry Failed Steps",
                    systemImage: "arrow.clockwise.circle") {
               continueRun(run, scope: .failedOnly)
             }
-            .disabled(savedRunAvailability == .unavailable)
-            .help("Retry failed steps and the steps that follow them using v\(run.workflowVersionNumber) settings")
+            .disabled(!canContinueRun)
+            .help("Retry failed steps and their dependencies using the latest flow settings")
           }
 
           runActions
@@ -1260,7 +1241,7 @@ struct FlowsView: View {
     let title = recovering ? "Check & Resume Job" : hasUnsavedChanges ? "Save & Rerun from Here" : "Rerun from Here"
     return Button(title, systemImage: "arrow.clockwise") {
       inspect(step)
-      if savedRunAvailability == .ready || recovering {
+      if usingCurrentSettings || recovering {
         Task { await studio.resumeRun(run, scope: .step(step.id)) }
       } else if canApplyEdits(to: run) {
         guard !hasUnsavedChanges || saveChanges() else { return }
@@ -1335,7 +1316,7 @@ struct FlowsView: View {
             Task { await studio.resumeRun(run, scope: .step(step.id)) }
           }
           .buttonStyle(.borderedProminent)
-          .disabled(savedRunAvailability != .ready)
+          .disabled(!canContinueRun || !usingCurrentSettings)
         }
       } else if result.state == .needsReview, step.kind == .sendEmail {
         let resolvedAccount = studio.accounts.emailAccount(id: step.emailAccountID)

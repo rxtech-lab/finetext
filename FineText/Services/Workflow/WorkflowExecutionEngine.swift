@@ -113,6 +113,7 @@ enum WorkflowExecutionScope: Equatable {
 
 enum WorkflowEngineError: LocalizedError, Sendable {
     case unavailableStep
+    case incompatibleFlow
     case temporaryStorageBlocksExternalOperation
     case missingFilmStudio(branch: String)
     case modelUnavailable(String)
@@ -123,6 +124,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         switch self {
         case .unavailableStep:
             return "This step cannot run on its own yet. Check its inputs and any pending reviews or external jobs."
+        case .incompatibleFlow:
+            return "This run can’t use the latest flow settings. Check the draft, removed steps, pending reviews and existing jobs before starting a new run."
         case .temporaryStorageBlocksExternalOperation:
             return "Paid generation and direct publishing are paused during a temporary session. Recover local storage or export your draft."
         case .draftUnavailable:
@@ -317,11 +320,23 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         return FlowExtension(steps: merged, edges: edges, enabled: enabled, added: added, outdated: outdated)
     }
 
+    /// Resume the original workflow even when the draft picker now points to a different flow.
+    func applyLatestSettings(to run: WorkflowRun, draft: ContentDraft, workflow: Workflow?) throws {
+        guard run.draftID == draft.id else { throw WorkflowEngineError.draftUnavailable }
+        guard let id = run.workflowID else { return } // A custom run has no saved version.
+        guard let workflow, workflow.id == id, !workflow.isDeleted,
+              let version = workflow.currentVersion, version.versionNumber == workflow.currentVersionNumber,
+              version.versionNumber >= run.workflowVersionNumber, !version.steps.isEmpty
+        else { throw WorkflowEngineError.incompatibleFlow }
+        guard version.versionNumber != run.workflowVersionNumber else { return }
+        try extendRun(run, draft: draft, workflow: workflow, allowingEdits: true)
+    }
+
     /// Extend the same run so saved media, job checkpoints, reviews and charges retain their identities.
     func extendRun(_ run: WorkflowRun, draft: ContentDraft, workflow: Workflow, allowingEdits: Bool = false) throws {
         guard let steps = workflow.currentVersion?.steps,
               let plan = Self.flowExtension(for: run, draft: draft, workflow: workflow, steps: steps, allowingEdits: allowingEdits)
-        else { throw WorkflowEngineError.unavailableStep }
+        else { throw WorkflowEngineError.incompatibleFlow }
         _ = try WorkflowGraphValidator.topologicalOrder(steps: plan.steps, edges: plan.edges)
         let old = run.frozenSteps
         let posts = try context.fetch(FetchDescriptor<PlatformComposition>()).filter { $0.runID == run.id }
@@ -339,6 +354,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             run.frozenEdges = plan.edges
             run.enabledPlatformsRaw = plan.enabled.map(\.rawValue).joined(separator: ",")
             run.workflowVersionNumber = workflow.currentVersionNumber
+            run.workflowName = workflow.name
             for result in run.stepResults where plan.outdated.contains(result.stepID) && result.state == .completed {
                 result.state = .outdated
             }
@@ -409,19 +425,22 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         }
 
         let roots: Set<UUID>
+        var retryInputs = Set<UUID>()
         switch scope {
         case .resume, .incomplete:
             roots = []
         case .failedOnly:
-            roots = Set(run.retryableFailures.map(\.stepID))
+            let plan = run.retryPlan
+            roots = Set(plan.failures.map(\.stepID))
+            retryInputs = plan.prerequisites
             guard !roots.isEmpty else { throw WorkflowEngineError.unavailableStep }
         case .step(let id):
             guard run.canRerunStep(id) else { throw WorkflowEngineError.unavailableStep }
             roots = [id]
         }
-        var targets = roots.isEmpty ? activeIDs : roots
+        var targets = roots.isEmpty ? activeIDs : roots.union(retryInputs)
         for root in roots {
-            targets.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: root, edges: schedule))
+            targets.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: root, edges: scope == .failedOnly ? activeEdges : schedule))
         }
         // Persist invalidation before starting work. A pause, failure, or review
         // must not leave later steps showing a success from the previous attempt.
