@@ -559,3 +559,16 @@
 "newPickerDetail" = "Choose which draft you’re working with without going back to Drafts.";
 "newPickerOpen" = "Click the draft name in Flows, Composer, Media Library, Published, or Insights to search your drafts.";
 "newPickerAll" = "Choose All Drafts to see media or results across all your work.";
+
+"platformIcon" = "Icon";
+"platformLimit" = "Character limit";
+"platformUnlimited" = "No limit";
+"platformInherit" = "Use platform default";
+"platformInvalidLimit" = "Enter a positive whole number or leave the field blank.";
+"platformVariants" = "Variants";
+"platformAddVariant" = "Add Variant";
+"platformEditVariant" = "Edit Variant";
+"platformDeleteVariant" = "Delete Variant";
+"platformVariantName" = "Variant name";
+"platformVariantHint" = "Variants use the same icon and instructions. Add directions or override the tone and character limit.";
+"platformVariantDuplicate" = "Choose a unique variant name.";

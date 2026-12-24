@@ -2,49 +2,10 @@ import AppKit
 import Foundation
 import SwiftData
 
-/// Primary navigation destinations in FineText's three-column main window.
-enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
-  case drafts
-  case menuBarHistory
-  case flows
-  case mediaLibrary
-  case composer
-  case published
-  case insights
-  case accounts
-
-  var id: String { rawValue }
-
-  var title: String {
-    switch self {
-    case .drafts: "Drafts"
-    case .menuBarHistory: LocalizableKey.menuBarHistory.string
-    case .flows: "Flows"
-    case .mediaLibrary: "Media Library"
-    case .composer: "Composer"
-    case .published: "Published"
-    case .insights: "Insights"
-    case .accounts: "Accounts"
-    }
-  }
-
-  var symbolName: String {
-    switch self {
-    case .drafts: "square.and.pencil"
-    case .menuBarHistory: "clock.arrow.circlepath"
-    case .flows: "arrow.triangle.branch"
-    case .mediaLibrary: "photo.on.rectangle.angled"
-    case .composer: "paperplane"
-    case .published: "checkmark.circle"
-    case .insights: "chart.line.uptrend.xyaxis"
-    case .accounts: "person.crop.circle"
-    }
-  }
-}
-
 extension Workspace {
-  func rewritePresets(for platform: PublishingPlatform?, presetID: String?) -> RewritePresets {
-    RewritePresets(platform: platform, presetID: presetID, catalog: presets.catalog,
+  func rewritePresets(for platform: PublishingPlatform?, presetID: String?, custom: CustomPlatform? = nil) -> RewritePresets {
+    if let custom { return RewritePresets(custom: custom, presetID: presetID) }
+    return RewritePresets(platform: platform, presetID: presetID, catalog: presets.catalog,
                    bundled: presets.bundledEntries, preferredTone: { preferences.tone(for: $0) })
   }
 }
@@ -58,6 +19,10 @@ extension Workspace {
   let filmStudio: FilmStudioClient
   let workflowEngine: WorkflowExecutionEngine
   private let liveExecutor: LiveWorkflowStepExecutor
+  /// Web search for the assistant's reference lookups.
+  let evidence: EvidenceClient
+  /// Passages selected in the editor, waiting in the assistant window.
+  var agentQueue: [DraftEditRequest] = []
   let publishingService: PublishingService
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
@@ -130,12 +95,14 @@ extension Workspace {
     }))
     self.filmStudio = filmStudio
 
+    let evidence = EvidenceClient.flowcy(
+      isSignedIn: { workspace.providers.flowcy.isSignedIn },
+      postSearch: { body in try await workspace.providers.flowcy.webSearch(body: body) }
+    )
+    self.evidence = evidence
     let liveExecutor = LiveWorkflowStepExecutor(
       filmStudio: filmStudio,
-      evidence: .flowcy(
-        isSignedIn: { workspace.providers.flowcy.isSignedIn },
-        postSearch: { body in try await workspace.providers.flowcy.webSearch(body: body) }
-      ),
+      evidence: evidence,
       rewritePresets: { step in
         workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
       },
@@ -336,6 +303,8 @@ extension Workspace {
 
   func deleteDraft(_ draft: ContentDraft) {
     let imageDirectory = draft.imageDirectory
+    let id = draft.id
+    draft.deleteVersions(in: context)
     context.delete(draft)
     do {
       try context.save()
@@ -344,14 +313,82 @@ extension Workspace {
       return
     }
     try? FileManager.default.removeItem(at: imageDirectory)
+    agentQueue.removeAll { $0.draftID == id }
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
+  }
+
+  // MARK: - Draft versions & references
+
+  /// Saves new content as a version and reports it. Nil means nothing changed or the save failed.
+  @discardableResult
+  func reviseDraft(_ draft: ContentDraft, title: String? = nil, text: String, source: DraftChangeSource,
+                   note: String = "", message: String) -> DraftVersion? {
+    guard let version = draft.revise(title: title, text: text, source: source, note: note, in: context) else { return nil }
+    return commitDraft(draft, message: message, symbol: source.symbolName) ? version : nil
+  }
+
+  func restoreVersion(_ version: DraftVersion, of draft: ContentDraft) {
+    reviseDraft(draft, title: version.title, text: version.text, source: .restore,
+                note: "From version \(version.number)", message: "Restored version \(version.number)")
+  }
+
+  /// Brings back the text from before an assistant change, along with the references it added.
+  func undoChange(_ change: DraftChange) {
+    guard let draft = drafts.first(where: { $0.id == change.draftID }) else { return }
+    draft.revise(text: change.before, source: .restore, note: "Undid an assistant change", in: context)
+    let added = Set(change.references.map(\.id))
+    draft.references.removeAll { added.contains($0.id) }
+    commitDraft(draft, message: "Undid the change", symbol: "arrow.uturn.backward")
+  }
+
+  @discardableResult
+  func saveReference(_ reference: DraftReference, in draft: ContentDraft) -> DraftReference {
+    let updating = draft.references.contains { $0.id == reference.id }
+    let saved = draft.saveReference(reference)
+    commitDraft(draft, message: updating ? "Updated reference" : "Added reference", symbol: "quote.opening")
+    return saved
+  }
+
+  func removeReference(_ reference: DraftReference, from draft: ContentDraft) {
+    draft.removeReference(reference.id)
+    commitDraft(draft, message: "Removed reference", symbol: "trash")
+  }
+
+  @discardableResult
+  private func commitDraft(_ draft: ContentDraft, message: String, symbol: String) -> Bool {
+    markDraftEdited(draft)
+    do {
+      try context.save()
+      showOverlay(message, symbol: symbol)
+      return true
+    } catch {
+      showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return false
+    }
+  }
+
+  /// What a run's Update Draft steps changed, for the conversation that started it.
+  func draftChanges(from run: WorkflowRun) -> [DraftChange] {
+    drafts.compactMap { draft in
+      let versions = draft.versions(in: context)
+      guard let last = versions.first(where: { $0.runID == run.id }),
+            let first = versions.last(where: { $0.runID == run.id }) else { return nil }
+      let before = versions.first { $0.number < first.number }?.text ?? ""
+      return DraftChange(draftID: draft.id, draftTitle: draft.displayTitle, note: last.note, before: before,
+                         after: last.text, version: last.number)
+    }
+  }
+
+  func queueAgentEdit(_ request: DraftEditRequest) {
+    agentQueue.append(request)
+    showOverlay("Added to the assistant", symbol: "sparkles")
   }
 
   // MARK: - Workflow CRUD & Versioning
 
   @discardableResult
-  func createWorkflow(name: String, summary: String, platforms: [PublishingPlatform], translateBeforeSplit: Bool, languageCode: String?) -> Workflow {
+  func createWorkflow(name: String, summary: String, platforms: [PublishingPlatform], customChoices: [(CustomPlatform, String)] = [], translateBeforeSplit: Bool, languageCode: String?) -> Workflow {
     let wf = Workflow(name: name.trimmed.isEmpty ? "Untitled Flow" : name.trimmed, summary: summary.trimmed)
     var steps: [WorkflowStepDefinition] = [
       WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0)
@@ -361,14 +398,25 @@ extension Workspace {
       steps.append(WorkflowStepDefinition(kind: .translate, title: "Translate → \(Language.named(code: lang).name)", orderIndex: sharedIdx, targetLanguageCode: lang))
       sharedIdx += 1
     }
-    let resolvedPlatforms = platforms.isEmpty ? [.x, .linkedin] : platforms
+    var resolvedPlatforms = platforms.filter { $0 != .custom }
+    if !customChoices.isEmpty { resolvedPlatforms.append(.custom) }
+    if resolvedPlatforms.isEmpty { resolvedPlatforms = [.x, .linkedin] }
     steps.append(WorkflowStepDefinition(kind: .splitByPlatform, title: "Split by platform", orderIndex: sharedIdx, splitPlatforms: resolvedPlatforms))
-    for platform in resolvedPlatforms {
+    for platform in resolvedPlatforms where platform != .custom {
       var order = 0
       steps.append(WorkflowStepDefinition(kind: .rewrite, title: "Rewrite", branchPlatform: platform, orderIndex: order, instructions: "Adapt for \(platform.displayName).", presetID: platform.defaultPresetID))
       order += 1
       if !translateBeforeSplit, let lang = languageCode, !lang.isEmpty {
         steps.append(WorkflowStepDefinition(kind: .translate, title: "Translate → \(Language.named(code: lang).name)", branchPlatform: platform, orderIndex: order, targetLanguageCode: lang))
+      }
+    }
+    for (index, selection) in customChoices.enumerated() {
+      var rewrite = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .custom, orderIndex: 2 * index, presetID: selection.1)
+      rewrite.customPlatform = selection.0
+      steps.append(rewrite)
+      if !translateBeforeSplit, let lang = languageCode, !lang.isEmpty {
+        steps.append(WorkflowStepDefinition(kind: .translate, title: "Translate → \(Language.named(code: lang).name)",
+                                           branchPlatform: .custom, orderIndex: 2 * index + 1, targetLanguageCode: lang))
       }
     }
     let version = WorkflowVersion(workflowID: wf.id, versionNumber: 1, changeNote: "Created flow", steps: steps)
@@ -552,7 +600,7 @@ extension Workspace {
     do {
       _ = try await workflowEngine.execute(
         run: run,
-        originalText: draft.textMarkdown,
+        originalText: run.sourceText(for: draft),
         draftTitle: draft.title,
         storageHealth: storageHealth,
         scope: scope
@@ -626,17 +674,32 @@ extension Workspace {
       }
   }
 
+  /// In the order chosen for the post, which is also the carousel order.
+  func attachedMedia(for composition: PlatformComposition) -> [MediaAsset] {
+    composition.mediaAssetIDs.compactMap { id in mediaAssets.first { $0.id == id } }
+  }
+
+  /// The steps behind a post and what they produced. Nil for posts made without a flow.
+  func postSources(for composition: PlatformComposition) -> (plan: PostPlan, outputs: RunOutputs)? {
+    guard let run = runs.first(where: { $0.id == composition.runID }) else { return nil }
+    let outputs = RunOutputs(run)
+    return WorkflowGraphBuilder.postPlan(platform: composition.platform, rewriteID: composition.rewriteStepID, in: outputs.steps)
+      .map { ($0, outputs) }
+  }
+
   func rewriteWordLimit(for composition: PlatformComposition) -> Int? {
+    if let limit = composition.manualWordLimit { return limit }
     guard let run = runs.first(where: { $0.id == composition.runID }) else { return nil }
     return WorkflowGraphBuilder.destinations(for: composition.platform, in: run.frozenSteps)
       .first { $0.rewriteID == composition.rewriteStepID }?.rewrite?.wordLimit
   }
 
-  func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone,
+  func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone?,
                           onAttempts: @escaping @MainActor (RewriteHistory) -> Void) async -> String? {
     showOverlay("Rewriting \(composition.destinationName) caption…", symbol: "wand.and.sparkles", isWorking: true)
-    let step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: composition.platform, toneRaw: tone.rawValue,
+    var step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: composition.platform, toneRaw: tone?.rawValue,
                                       presetID: presetID, wordLimit: rewriteWordLimit(for: composition))
+    step.customPlatform = composition.customPlatform
     let source = composition.caption
     let caption: String
     do {
@@ -653,13 +716,14 @@ extension Workspace {
       showOverlay("Rewrite failed. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
       return nil
     }
-    guard composition.caption == source else {
+    guard composition.modelContext != nil, composition.caption == source else {
       showOverlay("Caption changed during rewrite. Your edits were kept.", symbol: "info.circle")
       return nil
     }
     composition.prepareForEdit()
     composition.caption = caption
     composition.lastPresetID = presetID
+    composition.rewriteTone = tone?.rawValue
     try? context.save()
     reloadAll()
     showOverlay("Updated \(composition.destinationName) caption (media unchanged)", symbol: "checkmark.circle")
@@ -683,7 +747,7 @@ extension Workspace {
         failures.append("\(comp.destinationName): no connected account")
         continue
       }
-      let attached = mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+      let attached = attachedMedia(for: comp)
       do {
         let (attempt, post) = try await publishingService.publish(
           composition: comp,

@@ -106,6 +106,7 @@ enum FilmStudioError: LocalizedError, Sendable {
   }
 }
 
+#if os(macOS)
 /// Ensures two local video renders never compete for GPU/ANE resources simultaneously.
 actor LocalVideoRenderQueue {
   static let shared = LocalVideoRenderQueue()
@@ -720,3 +721,4 @@ final class FilmStudioClient: Sendable {
     )
   }
 }
+#endif

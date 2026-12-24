@@ -2,8 +2,16 @@ import SwiftUI
 
 struct NewTextView: View {
   @Environment(StudioController.self) private var studio
+  @Environment(\.openWindow) private var openWindow
   @State private var checkWriting = false
+  @State private var showHistory = false
+  @State private var references: ReferencesTarget?
   @State private var branchEditor: TemporaryBranchOverride?
+
+  private struct ReferencesTarget: Identifiable {
+    let id = UUID()
+    var opening: UUID?
+  }
 
   nonisolated static let inspectorWidth: CGFloat = 300
   let draft: ContentDraft
@@ -21,6 +29,8 @@ struct NewTextView: View {
       }
     }
     .sheet(isPresented: $checkWriting) { WritingCheckSheet(draft: draft) }
+    .sheet(isPresented: $showHistory) { DraftHistorySheet(draft: draft) }
+    .sheet(item: $references) { DraftReferencesSheet(draft: draft, opening: $0.opening) }
   }
 
   private var editor: some View {
@@ -34,10 +44,14 @@ struct NewTextView: View {
             .foregroundStyle(.secondary)
             .help("Your original text stays separate from generated versions.")
           Spacer()
+          let count = draft.references.count
+          Button(count == 0 ? "References" : "References (\(count))", systemImage: "quote.opening") { references = .init() }
+            .help("Sources for this draft")
           Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
             .disabled(draft.plainText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
           Menu {
             Text("Updated \(draft.updatedAt.formatted(date: .long, time: .shortened))")
+            Button("Version History…", systemImage: "clock.arrow.circlepath") { showHistory = true }
             Button("Export Markdown…") { studio.exportDraft(draft) }
             Divider()
             Button("Delete Draft", role: .destructive, action: onDelete)
@@ -56,7 +70,7 @@ struct NewTextView: View {
 
         Divider()
 
-        RichDraftEditorView(draft: draft) {
+        RichDraftEditorView(draft: draft, actions: editorActions) {
           studio.markDraftEdited(draft)
         }
         .id(draft.id)
@@ -90,6 +104,14 @@ struct NewTextView: View {
     .background(Color(nsColor: .textBackgroundColor))
   }
 
+  private var editorActions: DraftEditorActions {
+    DraftEditorActions(ask: { selection, action, instructions in
+      studio.queueAgentEdit(DraftEditRequest(draftID: draft.id, draftTitle: draft.displayTitle, passage: selection.markdown,
+                                             preceding: selection.preceding, action: action, instructions: instructions))
+      openWindow(id: AppNavigation.agentWindowID)
+    }, saveReference: { studio.saveReference($0, in: draft) }, openReference: { references = .init(opening: $0) })
+  }
+
   private func inspector(for draft: ContentDraft) -> some View {
     let workflow = studio.selectedWorkflow
     let version = workflow?.currentVersion
@@ -99,7 +121,7 @@ struct NewTextView: View {
       temporaryBranches: draft.temporaryBranches
     )
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
-    let available = PublishingPlatform.socialPlatforms.filter { platform in
+    let available = (PublishingPlatform.socialPlatforms + [.custom]).filter { platform in
       !steps.contains { $0.branchPlatform == platform }
     }
 
@@ -294,18 +316,18 @@ struct NewTextView: View {
 
     return Toggle(isOn: isEnabled) {
       HStack(alignment: .top, spacing: 9) {
-        Image(systemName: platform.symbolName)
+        Image(systemName: steps.first(where: \.startsPost)?.customPlatform?.icon ?? platform.symbolName)
           .foregroundStyle(.secondary)
           .frame(width: 20, height: 16)
         VStack(alignment: .leading, spacing: 4) {
           HStack {
-            Text(platform.displayName).font(.body.weight(.medium))
+            Text(platform == .custom ? "Custom platforms" : platform.displayName).font(.body.weight(.medium))
             if draft.temporaryBranches.contains(where: { $0.platform == platform }) {
               Text("Draft only").font(.caption).foregroundStyle(.secondary)
             }
           }
           if !steps.isEmpty {
-            Text(steps.map(\.displayLabel).joined(separator: " → "))
+            Text(steps.map { $0.customChoice?.name ?? $0.displayLabel }.joined(separator: " → "))
               .font(.caption)
               .foregroundStyle(.secondary)
               .fixedSize(horizontal: false, vertical: true)
@@ -349,12 +371,16 @@ private struct TemporaryBranchSheet: View {
       Divider()
 
       Form {
-        Picker("Platform", selection: $branch.platform) {
-          ForEach(platforms) { p in
-            Label(p.displayName, systemImage: p.symbolName).tag(p)
+        DestinationPlatformPicker(platform: branch.platform, custom: branch.customPlatform, platforms: platforms) { platform, custom in
+          branch.platform = platform
+          branch.customPlatform = custom
+          branch.presetID = custom?.presetID
+        }
+        if let custom = branch.customPlatform {
+          Picker("Variant", selection: $branch.presetID) {
+            ForEach(custom.choices) { choice in Text(choice.name).tag(Optional(choice.presetID)) }
           }
         }
-        .disabled(editing)
         RewriteWordLimitField(limit: $branch.wordLimit)
         Toggle("Translate this branch", isOn: Binding(get: { branch.languageCode != nil },
                                                        set: { branch.languageCode = $0 ? "ja" : nil }))
@@ -383,7 +409,7 @@ private struct TemporaryBranchSheet: View {
           onSave(branch)
           dismiss()
         }
-        .disabled((branch.wordLimit ?? 1) < 1)
+        .disabled((branch.wordLimit ?? 1) < 1 || (branch.platform == .custom && branch.customPlatform == nil))
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.defaultAction)
       }

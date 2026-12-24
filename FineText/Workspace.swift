@@ -174,9 +174,7 @@ enum WorkTab: String, CaseIterable, Identifiable {
     preferences.remember(model, for: .rewrite)
     let item = RewriteItem(presetID: "message", tone: .natural, model: model)
     item.targetLanguage = preferences.lastRewriteLanguage
-    item.customPlatformID = customPlatform.id
-    item.customPlatformName = customPlatform.name
-    item.customPlatformInstruction = customPlatform.instruction
+    item.apply(customPlatform)
     item.tone = preferences.tone(for: item)
     session.rewrites.append(item)
     AppAnalytics.log(.itemAdded, rewriteParameters(item))
@@ -351,14 +349,12 @@ enum WorkTab: String, CaseIterable, Identifiable {
     if let entry = request.preset {
       item.preset = PresetSnapshot(entry)
     } else if let custom = request.customPlatform {
-      item.customPlatformID = custom.id
-      item.customPlatformName = custom.name
-      item.customPlatformInstruction = custom.instruction
+      item.apply(custom)
     } else {
       item.customPlatformName = "general writing"
       item.customPlatformInstruction = ""
     }
-    item.tone = request.tone ?? (request.preset.map { preferences.tone(for: $0.preset) } ?? .natural)
+    item.tone = request.tone ?? (request.preset.map { preferences.tone(for: $0.preset) } ?? item.defaultTone)
     item.refinementSource = request.text
     let historySession = try HistoryStore.createRewriteSession(in: context, text: request.text, item: item)
     externalSessions[id] = historySession.id

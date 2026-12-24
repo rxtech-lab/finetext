@@ -12,7 +12,7 @@ struct AgentWindowView: View {
   @Bindable var chat: StudioAgentChat
 
   @State private var picker = false
-  @State private var confirmClear = false
+  @State private var showSessions = false
   @State private var discoverClients = false
   @State private var viewport: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -92,11 +92,8 @@ struct AgentWindowView: View {
         await chat.refreshFlowcy()
       }
     }
-    .confirmationDialog("Start a new chat?", isPresented: $confirmClear) {
-      Button("Clear Chat", role: .destructive) { chat.clear() }
-    } message: {
-      Text("Your drafts, flows, and connected accounts stay intact.")
-    }
+    .animation(.snappy, value: chat.queue)
+    .sheet(isPresented: $showSessions) { AgentSessionsSheet(chat: chat) }
     .sheet(item: $chat.sheet) { sheet in
       switch sheet {
       case .agents:
@@ -181,7 +178,12 @@ struct AgentWindowView: View {
       HStack(spacing: 2) {
         if !chat.messages.isEmpty {
           AgentHeaderIconButton("New chat", systemImage: "square.and.pencil") {
-            confirmClear = true
+            chat.startNewSession()
+          }
+        }
+        if chat.video == nil {
+          AgentHeaderIconButton("Previous chats", systemImage: "clock.arrow.circlepath") {
+            showSessions = true
           }
         }
         AgentHeaderIconButton("Manage Coding Agents", systemImage: "gearshape") {
@@ -266,6 +268,7 @@ struct AgentWindowView: View {
 
   @ViewBuilder
   private func messageRow(_ message: AgentMessage, cards: [AgentUICard]) -> some View {
+    let changes = chat.changesByMessageID[message.id] ?? []
     if message.role == .user {
       AgentMessageRow(item: .message(message))
     } else {
@@ -278,6 +281,7 @@ struct AgentWindowView: View {
             chat.presentedDialogUI = selected
           }
         }
+        ForEach(changes) { DraftChangeCard(change: $0) }
       }
     }
   }
@@ -306,6 +310,7 @@ struct AgentWindowView: View {
                     chat.presentedDialogUI = selected
                   }
                 }
+                ForEach(chat.pendingChanges) { DraftChangeCard(change: $0) }
                 if chat.pendingQuestion == nil {
                   AgentStreamingIndicator(isStreaming: true)
                 }
@@ -399,6 +404,12 @@ struct AgentWindowView: View {
         .frame(height: 24)
         .background(.tint.opacity(0.1), in: Capsule())
         .padding(.horizontal, 16)
+      }
+
+      if !chat.queue.isEmpty {
+        AgentQueueView(chat: chat)
+          .padding(.horizontal, 14)
+          .transition(.move(edge: .bottom).combined(with: .opacity))
       }
 
       composer
@@ -548,57 +559,6 @@ private struct AgentFlowcySubscriptionSheet: View {
 private let agentAccent = Color(red: 0.38, green: 0.31, blue: 0.8)
 private let agentAccentLight = Color(red: 0.52, green: 0.42, blue: 0.98)
 private let modelEffortAccent = Color(red: 0.38, green: 0.47, blue: 1)
-
-private struct AgentPromptSuggestion: Identifiable {
-  let title: String
-  let prompt: String
-  let icon: String
-  var id: String { title }
-
-  static let createFlow = AgentPromptSuggestion(
-    title: "Create a launch flow",
-    prompt: "Create a new flow called Product Launch for X, LinkedIn, and YouTube with a rewrite step for each platform.",
-    icon: "arrow.triangle.branch"
-  )
-  static let overview = AgentPromptSuggestion(
-    title: "Show workspace overview",
-    prompt: "Inspect my workspace and render a visual dashboard showing my drafts, flows, and connected accounts.",
-    icon: "rectangle.grid.2x2"
-  )
-  static let publish = AgentPromptSuggestion(
-    title: "Review & publish posts",
-    prompt: "Check my active draft compositions, summarize what's ready, and open the publish confirmation sheet.",
-    icon: "paperplane"
-  )
-  static let addAccount = AgentPromptSuggestion(
-    title: "Connect a social account",
-    prompt: "Help me connect a new publishing account.",
-    icon: "person.badge.plus"
-  )
-  static let draftPost = AgentPromptSuggestion(
-    title: "Draft an announcement",
-    prompt: "Ask me a few quick questions about my announcement, then create a draft and tailored compositions for X and LinkedIn.",
-    icon: "square.and.pencil"
-  )
-  static let updateFlow = AgentPromptSuggestion(
-    title: "Update an existing flow",
-    prompt: "List my saved flows and ask which one I want to update with a translation step.",
-    icon: "slider.horizontal.3"
-  )
-
-  static let video = [
-    AgentPromptSuggestion(title: "Make the opening stronger",
-      prompt: "Redesign the first three seconds with a bolder hook and faster movement.", icon: "bolt"),
-    AgentPromptSuggestion(title: "Improve the pacing",
-      prompt: "Tighten the slow scenes, add smoother transitions and keep every scene moving.", icon: "metronome"),
-    AgentPromptSuggestion(title: "Try a new visual style",
-      prompt: "Suggest three visual styles that suit this video and let me choose one.", icon: "paintpalette"),
-    AgentPromptSuggestion(title: "Change the music",
-      prompt: "Replace the music with something calmer that leaves more room for the voice.", icon: "music.note"),
-  ]
-  static let featured = [createFlow, overview, publish, addAccount]
-  static let all = [createFlow, overview, publish, addAccount, draftPost, updateFlow]
-}
 
 private struct AgentSuggestionRow: View {
   let suggestion: AgentPromptSuggestion

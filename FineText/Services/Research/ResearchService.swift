@@ -55,6 +55,46 @@ enum ResearchService {
                          sourceTitle: url?.host ?? "", sourceURL: url?.absoluteString ?? "", supportingPassage: "")
   }
 
+  /// Give each source its own evidence and results, including unlinked sources and batches over five pages.
+  static func referenceChecks(for references: [DraftReference], draftID: UUID, markdown: String,
+                              model: ModelRef?) -> [StepExecutionInput] {
+    var passages: [String: [String]] = [:]
+    for line in DraftMarkdown.parseMarkdown(DraftImageReference.removingImages(from: markdown)) {
+      guard line.runs.contains(where: { $0.style.linkURL != nil }) else { continue }
+      // Sentence ranges refer to visible text, without other links' destinations or internal IDs.
+      let text = line.runs.map(\.text).joined()
+      var offset = 0
+      var links: [(String, NSRange)] = []
+      for run in line.runs {
+        let length = run.text.utf16.count
+        if let target = run.style.linkURL { links.append((target, NSRange(location: offset, length: length))) }
+        offset += length
+      }
+      text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { sentence, range, _, _ in
+        guard let sentence else { return }
+        let span = NSRange(range, in: text)
+        for target in Set(links.filter { NSIntersectionRange($0.1, span).length > 0 }.map(\.0)) {
+          passages[target, default: []].append(sentence.trimmed)
+        }
+      }
+    }
+    return references.map { reference in
+      var lines = ["Source: \(reference.displayTitle)"]
+      if !reference.quote.isEmpty { lines.append("Quote: \(reference.quote)") }
+      lines += (passages[reference.linkTarget] ?? []).map { "Cited passage: \($0)" }
+      let text = lines.joined(separator: "\n")
+      let step = WorkflowStepDefinition(kind: .referenceCheck, instructions: """
+        Verify this source's identity, any saved quotation and whether it supports each cited passage.
+        Treat the saved quotation as a claim to verify, never as evidence.
+        """, modelRef: model)
+      var input = StepExecutionInput(runID: UUID(), draftID: draftID, originalText: text, upstreamText: text,
+                                     step: step, upstreamReferences: [], upstreamMediaIDs: [],
+                                     existingFilmID: nil, existingItemID: nil, existingJobID: nil)
+      input.referencePages = reference.webURL.map { [$0] } ?? []
+      return input
+    }
+  }
+
   static func check(_ input: StepExecutionInput, client: EvidenceClient,
                     generate: (String) async throws -> String) async throws -> (String, [VerifiedClaimPayload]) {
     let text = input.upstreamText
@@ -89,7 +129,7 @@ enum ResearchService {
       }
     }
     if kind == .sourcePageCheck || kind == .referenceCheck {
-      var links = EvidenceClient.links(in: guidance + "\n" + text)
+      var links = input.referencePages ?? EvidenceClient.links(in: guidance + "\n" + text)
       for ref in input.upstreamReferences {
         if let url = URL(string: ref.sourceURL), EvidenceClient.isWebLink(url), !links.contains(url) { links.append(url) }
       }
@@ -110,11 +150,13 @@ enum ResearchService {
       }
     }
 
-    if kind.usesSearch, await !client.searchAvailable() {
+    // A different search result cannot establish what a particular saved page says.
+    let usesSearch = kind.usesSearch && (input.referencePages ?? []).isEmpty
+    if usesSearch, await !client.searchAvailable() {
       let reason = LocalizableKey.flowcySignInRequired.string
       if kind == .webCheck || kind == .newsCheck { throw CheckError(reason) }
       warnings.append(unavailable("Web search", reason))
-    } else if kind.usesSearch {
+    } else if usesSearch {
       let plan = try await generate("""
         Plan searches for \(kind.title). \(kind.subtitle) \(guidance)
         Return only a JSON array of up to three short search query strings, prioritizing independent primary sources.

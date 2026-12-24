@@ -87,7 +87,9 @@ struct YouTubePublishingConnector: PublishingConnector {
     case .privatePost: "private"
     }
     let resolvedTitle = String((composition.title.trimmed.isEmpty ? composition.caption.trimmed : composition.title.trimmed).prefix(100))
-    let resolvedDescription = [composition.descriptionText.trimmed, composition.caption.trimmed, composition.hashtags.joined(separator: " ")]
+    // Older posts saved the same text in both fields.
+    let intro = composition.descriptionText.trimmed == composition.caption.trimmed ? "" : composition.descriptionText.trimmed
+    let resolvedDescription = [intro, composition.caption.trimmed, composition.hashtags.joined(separator: " ")]
       .filter { !$0.isEmpty }
       .joined(separator: "\n\n")
     let tags = composition.hashtags.map { $0.replacingOccurrences(of: "#", with: "") }.filter { !$0.isEmpty }

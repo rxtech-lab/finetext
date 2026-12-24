@@ -42,6 +42,8 @@ enum FineTextSchemaV2: VersionedSchema {
       PublishedPost.self,
       MetricSnapshot.self,
       InsightReport.self,
+      DraftVersion.self,
+      AgentChatSession.self,
     ]
   }
 }

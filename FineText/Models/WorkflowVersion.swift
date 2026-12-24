@@ -12,6 +12,10 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   case tiktok
   case gmail
   case outlook
+  /// User-defined destinations share a split group. Each named rewrite owns its rules.
+  case custom
+
+  static var connectedPlatforms: [Self] { allCases.filter { $0 != .custom } }
 
   var id: String { rawValue }
 
@@ -20,7 +24,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   }
 
   static var socialPlatforms: [PublishingPlatform] {
-    allCases.filter { !$0.isEmail }
+    connectedPlatforms.filter { !$0.isEmail }
   }
 
   static var emailPlatforms: [PublishingPlatform] {
@@ -38,6 +42,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .tiktok: "TikTok"
     case .gmail: "Gmail"
     case .outlook: "Outlook"
+    case .custom: "Custom"
     }
   }
 
@@ -52,6 +57,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .tiktok: "music.note.tv"
     case .gmail: "envelope.fill"
     case .outlook: "envelope.open.fill"
+    case .custom: "slider.horizontal.3"
     }
   }
 
@@ -65,6 +71,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .youtube: "youtubeDescription"
     case .tiktok: "tiktok"
     case .gmail, .outlook: "emailSend"
+    case .custom: "custom"
     }
   }
 
@@ -77,7 +84,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .linkedin: 3000
     case .youtube: 5000
     case .tiktok: 2200
-    case .gmail, .outlook: nil
+    case .gmail, .outlook, .custom: nil
     }
   }
 
@@ -88,14 +95,14 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   var requiresMedia: Bool {
     switch self {
     case .instagram, .youtube, .tiktok: true
-    case .x, .threads, .facebook, .linkedin, .gmail, .outlook: false
+    case .x, .threads, .facebook, .linkedin, .gmail, .outlook, .custom: false
     }
   }
 
   var supportsCarousel: Bool {
     switch self {
     case .threads, .instagram, .linkedin, .facebook, .x: true
-    case .youtube, .tiktok, .gmail, .outlook: false
+    case .youtube, .tiktok, .gmail, .outlook, .custom: false
     }
   }
 
@@ -104,7 +111,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .youtube: "16:9"
     case .tiktok: "9:16"
     case .instagram: "4:5"
-    case .x, .threads, .facebook, .linkedin, .gmail, .outlook: "16:9"
+    case .x, .threads, .facebook, .linkedin, .gmail, .outlook, .custom: "16:9"
     }
   }
 
@@ -115,14 +122,14 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   var supportsBrowserShare: Bool {
     switch self {
     case .x, .threads, .instagram, .facebook, .linkedin: true
-    case .youtube, .tiktok, .gmail, .outlook: false
+    case .youtube, .tiktok, .gmail, .outlook, .custom: false
     }
   }
 
   /// Whether this publishing destination natively renders Markdown syntax or requires plain text.
   var textFormat: PlatformTextFormat {
     switch self {
-    case .x, .threads, .instagram, .facebook, .linkedin, .youtube, .tiktok, .gmail, .outlook:
+    case .x, .threads, .instagram, .facebook, .linkedin, .youtube, .tiktok, .gmail, .outlook, .custom:
       .plainText
     }
   }
@@ -146,6 +153,24 @@ struct RewritePresets: Sendable {
   let choices: [PresetEntry]
   let selected: PresetEntry?
   let defaultTone: Tone
+  private var customChoice: CustomPlatform?
+  private var variantNames: [String: String] = [:]
+  var isCustom: Bool { customChoice != nil }
+
+  func label(for entry: PresetEntry) -> String {
+    if entry.id == "x" { return "Short Post (280 characters)" }
+    return variantNames[entry.id] ?? entry.title
+  }
+
+  init(custom: CustomPlatform, presetID: String?) {
+    let choice = custom.choice(presetID)
+    choices = custom.choices.map(\.entry)
+    selected = choice.entry
+    defaultTone = choice.tone ?? .natural
+    customChoice = choice
+    variantNames[custom.presetID] = "Default"
+    for variant in custom.variants ?? [] { variantNames["custom-" + variant.id.uuidString] = variant.name }
+  }
 
   init(platform: PublishingPlatform?, presetID: String?, catalog: PresetCatalog,
        bundled: [PresetEntry] = [], preferredTone: (Preset) -> Tone = { $0.defaultTone }) {
@@ -172,9 +197,11 @@ struct RewritePresets: Sendable {
   func prompt(for text: String, platform: PublishingPlatform?, tone: Tone,
               format: PlatformTextFormat, instructions: String = "", targetLanguageCode: String? = nil,
               wordLimit: Int? = nil) -> String {
-    let destination = platform?.displayName ?? "general publishing"
+    let destination = customChoice?.name ?? platform?.displayName ?? "general publishing"
     var lines = ["Rewrite the text for \(destination).", "Tone: \(tone.rawValue) — \(tone.guidance)."]
-    if let selected {
+    if let customChoice {
+      lines.append("Platform guidelines:\n\(customChoice.guidelines)")
+    } else if let selected {
       let preset = PresetSnapshot(selected)
       lines.append("\(preset.promptTitle) guidelines:\n\(preset.guidelines(tone: tone))")
       if platform?.isEmail == true {
@@ -296,6 +323,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case compose
   case review
   case sendEmail
+  case updateDraft
+  case loop
 
   var id: String { rawValue }
 
@@ -323,6 +352,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .compose: "Compose"
     case .review: "Review"
     case .sendEmail: "Send Email"
+    case .updateDraft: "Update Draft"
+    case .loop: "Loop"
     }
   }
 
@@ -350,6 +381,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .compose: "Combines text and selected media into a platform-specific post."
     case .review: "Presents the finished content for approval."
     case .sendEmail: "Sends the step's text via a connected Gmail or Outlook account."
+    case .updateDraft: "Saves the text to this draft, another draft or a new one, with any sources found."
+    case .loop: "Repeats the steps before it until the text meets your goal."
     }
   }
 
@@ -377,6 +410,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .compose: "square.stack.3d.up"
     case .review: "checkmark.circle"
     case .sendEmail: "envelope.fill"
+    case .updateDraft: "square.and.pencil"
+    case .loop: "repeat"
     }
   }
 
@@ -386,7 +421,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .text
     case .generateImage, .generateVideo, .translateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
-    case .originalText, .splitByPlatform, .compose, .review, .sendEmail:
+    case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop:
       return .workflow
     }
   }
@@ -395,7 +430,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     switch self {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .translateVideo: .text
     case .generateImage: .image
-    case .originalText, .splitByPlatform, .compose, .review, .sendEmail,
+    case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop,
          .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
@@ -414,7 +449,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var isPaidOrExternal: Bool {
     switch self {
-    case .originalText, .splitByPlatform, .compose, .review:
+    case .originalText, .splitByPlatform, .compose, .review, .updateDraft:
       return false
     default:
       return true
@@ -423,7 +458,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var outputType: StepDataType {
     switch self {
-    case .originalText, .grammarFix, .translate, .rewrite, .humanize, .generateNarrative, .review, .sendEmail:
+    case .originalText, .grammarFix, .translate, .rewrite, .humanize, .generateNarrative, .review, .sendEmail, .updateDraft, .loop:
       return .text
     case .findReferences, .factCheck, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck:
       return .references
@@ -444,12 +479,30 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var isWritingCheck: Bool { self == .grammarFix || outputType == .references }
 
+  /// Loops never repeat paid media or a sent message.
+  var canRepeat: Bool {
+    category == .text || [.generateNarrative, .review, .updateDraft].contains(self)
+  }
+
   var usesSearch: Bool {
     [.webCheck, .newsCheck, .referenceCheck, .findReferences].contains(self)
   }
 
   static var addableKinds: [StepKind] {
     allCases.filter { $0 != .originalText }
+  }
+}
+
+/// Where an Update Draft step saves its text.
+enum DraftUpdateTarget: String, CaseIterable, Codable, Sendable {
+  case input, existing, new
+
+  var title: String {
+    switch self {
+    case .input: "This draft"
+    case .existing: "Another draft"
+    case .new: "New draft"
+    }
   }
 }
 
@@ -500,6 +553,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var translatedParts: Set<VideoTranslationPart> { translationParts ?? Set(VideoTranslationPart.allCases) }
   var toneRaw: String?
   var presetID: String?
+  var customPlatform: CustomPlatform?
+  var customChoice: CustomPlatform? { customPlatform?.choice(presetID) }
   /// An optional ceiling for this rewrite, independent of the preset's character limit.
   var wordLimit: Int?
 
@@ -515,11 +570,22 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var outputFormatRaw: String?
   var modelRef: ModelRef?
   var preferredAccountID: UUID?
+  /// A display name only. A rewrite's destination alias also controls post routing.
+  private(set) var stepAlias: String?
   var destinationAlias: String?
   var publishURL: String?
+  /// Step outputs used by this step's post. Usually saved on the rewrite that starts it.
+  var postContent: PostContent?
+  /// A rewrite for part of its post, such as the title, instead of another post.
+  var isPostPart: Bool?
+  var startsPost: Bool { kind == .rewrite && isPostPart != true }
+
+  mutating func setStepAlias(_ name: String) {
+    stepAlias = name.trimmed.isEmpty ? nil : name.trimmed
+  }
 
   var alias: String? {
-    guard kind == .rewrite, branchPlatform != nil,
+    guard startsPost, branchPlatform != nil,
           let name = destinationAlias?.trimmed, !name.isEmpty else { return nil }
     return name
   }
@@ -609,12 +675,33 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var splitPlatforms: [PublishingPlatform]
   /// Names for destinations without a unique rewrite, including empty and media-only branches.
   var platformAliases: [String: String]?
+  /// Post content for the same destinations.
+  var platformContent: [String: PostContent]?
+
+  mutating func setPlatformContent(_ content: PostContent?, for platform: PublishingPlatform) {
+    var contents = platformContent ?? [:]
+    contents[platform.rawValue] = content
+    platformContent = contents.isEmpty ? nil : contents
+  }
 
   mutating func setPlatformAlias(_ alias: String?, for platform: PublishingPlatform) {
     var names = platformAliases ?? [:]
     names[platform.rawValue] = alias
     platformAliases = names.isEmpty ? nil : names
   }
+  // Update Draft. Nil updates the draft the flow runs on.
+  var draftTarget: DraftUpdateTarget?
+  var targetDraftID: UUID?
+  var newDraftTitle: String?
+  var updateTarget: DraftUpdateTarget { draftTarget ?? .input }
+
+  // Loop. The steps from `loopStartID` to the loop run up to `loopPasses` times in total.
+  static let loopPassRange = 2...10
+  var loopStartID: UUID?
+  var loopLimit: Int?
+  var loopGoal: String?
+  var loopPasses: Int { loopLimit ?? 3 }
+
   // Send Email step configuration (optional for backward compatibility with existing saved flows)
   var emailAccountID: UUID?
   var emailTo: String?
@@ -682,8 +769,18 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     branchPlatform == nil && kind != .splitByPlatform
   }
 
-  var displayLabel: String {
+  var displayLabel: String { stepAlias ?? defaultLabel }
+
+  var defaultLabel: String {
     if let alias { return "Rewrite · \(alias)" }
+    if kind == .updateDraft {
+      switch updateTarget {
+      case .input: return "Update Draft"
+      case .existing: return "Update Another Draft"
+      case .new: return "Create Draft"
+      }
+    }
+    if kind == .loop { return "Loop up to \(loopPasses)×" }
     if kind.isTranslation, let code = targetLanguageCode {
       let langName = Language.named(code: code).name
       return kind == .translateVideo ? "Translate Video → \(langName)" : "Translate → \(langName)"
@@ -722,6 +819,15 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
     ]
     if kind == .translateVideo {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
+    }
+    if kind == .updateDraft {
+      values += [updateTarget.rawValue, targetDraftID?.uuidString ?? "", newDraftTitle ?? ""]
+    }
+    if kind == .loop {
+      values += [loopStartID?.uuidString ?? "", String(loopPasses), loopGoal ?? ""]
+    }
+    if let choice = customChoice {
+      values += [choice.presetID, choice.name, choice.guidelines, choice.tone?.rawValue ?? ""]
     }
     if kind == .rewrite, let wordLimit { values.append("words:\(wordLimit)") }
     if !usesPreviousOutput { values.append("independent") }
@@ -814,13 +920,15 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
   var orderedStepSummary: String {
     var parts: [String] = []
     for step in sharedSteps where step.kind != .originalText {
-      if step.kind == .splitByPlatform {
+      if let name = step.stepAlias {
+        parts.append(name)
+      } else if step.kind == .splitByPlatform {
         let count = targetPlatforms.count
         parts.append("Split: \(count) platform\(count == 1 ? "" : "s")")
       } else if step.kind == .translate, let code = step.targetLanguageCode {
         parts.append("Translate \(code.uppercased())")
       } else {
-        parts.append(step.kind == .translateVideo ? step.displayLabel : step.title)
+        parts.append([.translateVideo, .updateDraft, .loop].contains(step.kind) ? step.displayLabel : step.title)
       }
     }
     if parts.isEmpty {
@@ -835,7 +943,7 @@ enum WorkflowGraphBuilder {
   static func setAlias(_ name: String, for branch: Branch, in steps: inout [WorkflowStepDefinition]) {
     guard !branch.isPrefix else { return }
     let alias = name.trimmed.isEmpty ? nil : name.trimmed
-    if let rewrite = branch.rewrite, branch.steps.filter({ $0.kind == .rewrite }).count == 1 {
+    if let rewrite = branch.rewrite, branch.steps.filter(\.startsPost).count == 1 {
       guard let index = steps.firstIndex(where: { $0.id == rewrite.id }) else { return }
       steps[index].destinationAlias = alias
     } else if let index = steps.firstIndex(where: { $0.kind == .splitByPlatform }) {
@@ -860,6 +968,7 @@ enum WorkflowGraphBuilder {
     for index in remaining.indices where remaining[index].kind == .splitByPlatform {
       remaining[index].splitPlatforms.removeAll { $0 == platform }
       remaining[index].setPlatformAlias(nil, for: platform)
+      remaining[index].setPlatformContent(nil, for: platform)
     }
     if !remaining.contains(where: { $0.branchPlatform != nil || !$0.splitPlatforms.isEmpty }) {
       remaining.removeAll { $0.kind == .splitByPlatform }
@@ -874,8 +983,8 @@ enum WorkflowGraphBuilder {
     let steps: [WorkflowStepDefinition]
     var platformAlias: String?
     var sharesPrefix = false
-    var alias: String? { rewrite?.alias ?? platformAlias }
-    var rewrite: WorkflowStepDefinition? { steps.last { $0.kind == .rewrite } }
+    var alias: String? { rewrite?.alias ?? rewrite?.customChoice?.name ?? platformAlias }
+    var rewrite: WorkflowStepDefinition? { steps.last(where: \.startsPost) }
 
     // A platform prefix can feed several posts. Its settings must not overwrite a sibling's account.
     var publishingSteps: ArraySlice<WorkflowStepDefinition> {
@@ -891,11 +1000,11 @@ enum WorkflowGraphBuilder {
 
   static func destinations(for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> [Destination] {
     let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
-    guard branch.contains(where: { $0.alias != nil }) else {
+    guard branch.contains(where: { $0.alias != nil || ($0.startsPost && $0.customPlatform != nil) }) else {
       let name = steps.first { $0.kind == .splitByPlatform }?.platformAliases?[platform.rawValue]
       return [Destination(rewriteID: nil, steps: branch, platformAlias: name)]
     }
-    let starts = branch.indices.filter { branch[$0].kind == .rewrite }
+    let starts = branch.indices.filter { branch[$0].startsPost }
     let prefix = branch.prefix(starts[0])
     return zip(starts, starts.dropFirst() + [branch.endIndex]).map { start, end in
       Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]), sharesPrefix: starts.count > 1)
@@ -914,8 +1023,10 @@ enum WorkflowGraphBuilder {
     let isPrefix: Bool
     var alias: String?
     var platform: PublishingPlatform { id.platform }
-    var rewrite: WorkflowStepDefinition? { steps.last { $0.kind == .rewrite } }
+    var rewrite: WorkflowStepDefinition? { steps.last(where: \.startsPost) }
+    var symbol: String { rewrite?.customPlatform?.icon ?? platform.symbolName }
     var title: String {
+      if platform == .custom, let alias { return alias }
       if isPrefix { return "\(platform.displayName) · Shared" }
       guard let alias else { return platform.displayName }
       return "\(platform.displayName) · \(alias)"
@@ -969,6 +1080,30 @@ enum WorkflowGraphBuilder {
     group.insert(moving, at: to)
     for index in group.indices { group[index].orderIndex = index }
     return group
+  }
+
+  /// The steps a loop can start from: the unbroken chain of repeatable steps directly before it on its card.
+  static func loopStarts(for loop: WorkflowStepDefinition, in steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition] {
+    let lane: [WorkflowStepDefinition]
+    if let platform = loop.branchPlatform {
+      lane = branches(for: [platform], in: steps).first { $0.steps.contains { $0.id == loop.id } }?.steps ?? []
+    } else {
+      lane = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
+    }
+    var starts: [WorkflowStepDefinition] = []
+    for step in lane.prefix(while: { $0.id != loop.id }).reversed() {
+      guard step.kind.canRepeat else { break }
+      starts.insert(step, at: 0)
+      // A step that skips the previous output can begin a pass but not continue one.
+      if !step.usesPreviousOutput { break }
+    }
+    return starts
+  }
+
+  /// The repeated steps in order, without the loop itself. Empty when the loop isn't set up.
+  static func loopBody(of loop: WorkflowStepDefinition, in steps: [WorkflowStepDefinition]) -> [WorkflowStepDefinition] {
+    let starts = loopStarts(for: loop, in: steps)
+    return starts.firstIndex { $0.id == loop.loopStartID }.map { Array(starts[$0...]) } ?? []
   }
 
   /// Where one step reads its input, and which steps read its output.

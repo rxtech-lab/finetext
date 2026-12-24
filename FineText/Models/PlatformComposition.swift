@@ -32,9 +32,19 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
   var destinationAlias: String?
   var publishURL: String?
 
-  var destinationName: String { destinationAlias ?? platform.displayName }
+  var manualWordLimit: Int?
+  var rewriteTone: String?
+  var customPlatformData: Data?
+  var customPlatform: CustomPlatform? {
+    get { customPlatformData.flatMap { try? JSONDecoder().decode(CustomPlatform.self, from: $0) } }
+    set { customPlatformData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+  }
+  var destinationSymbol: String { customPlatform?.icon ?? platform.symbolName }
+  var destinationName: String { destinationAlias ?? customPlatform?.choice(lastPresetID).name ?? platform.displayName }
+  var isManual: Bool { platform == .custom && publishURL == nil }
   var supportsBrowser: Bool { publishURL != nil || platform.supportsBrowserShare }
   var captionLimit: Int? {
+    if platform == .custom { return customPlatform?.choice(lastPresetID).characterLimit }
     guard publishURL == nil else { return nil }
     if platform == .x && lastPresetID == "xLongPost" { return 25_000 }
     return platform.characterLimit
@@ -42,12 +52,17 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
 
   var title = ""
   var caption = ""
+  /// A per-post snapshot. Editing a draft's sources must not silently change an approved post.
+  var referenceList: String?
   var descriptionText = ""
   var hashtagsRaw = ""
   var visibilityRaw = PostVisibility.publicPost.rawValue
   /// Ordered comma-separated `MediaAsset` UUIDs attached to this post (also defines carousel order).
   var mediaAssetIDsRaw = ""
   var thumbnailAssetID: UUID?
+  /// Step outputs picked in Composer. Nil uses the choice saved in the flow.
+  var titleStepID: UUID?
+  var captionStepID: UUID?
   var selectedForPublish = true
   var approvedContentHash: String?
   var revisionNumber = 1
@@ -111,13 +126,26 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
     }
   }
 
+  /// Keep the editable caption independent of the optional list, including during rewrites and reruns.
+  var outputCaption: String { Self.outputCaption(caption, references: referenceList) }
+
+  /// Older posts may repeat the original caption in the description.
+  var outputDescription: String {
+    referenceList != nil && descriptionText.trimmed == caption.trimmed ? "" : descriptionText
+  }
+
+  static func outputCaption(_ caption: String, references: String?) -> String {
+    guard let references, !references.isEmpty, !caption.trimmed.hasSuffix(references) else { return caption }
+    return caption.trimmed.isEmpty ? references : caption + "\n\n" + references
+  }
+
   /// Stable content fingerprint used to lock published receipts and detect post-publish edits.
   var contentHash: String {
     let payload = [
       platformRaw,
       title,
-      caption,
-      descriptionText,
+      outputCaption,
+      outputDescription,
       hashtagsRaw,
       visibilityRaw,
       mediaAssetIDsRaw,

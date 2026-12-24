@@ -19,7 +19,7 @@ struct WritingCheckSheet: View {
           studio.showOverlay("The draft changed. Run the check again.", symbol: "exclamationmark.triangle", isError: true)
           return
         }
-        draft.originalText = GrammarMarkup.plainText(edited)
+        draft.revise(text: GrammarMarkup.plainText(edited), source: .user, note: selected.title, in: studio.context)
         studio.saveDraft(draft, successMessage: "Changes applied to draft")
       }
     } else {
@@ -152,18 +152,7 @@ struct WritingReviewSheet: View {
         if !references.isEmpty {
           Text("Evidence").font(.headline)
           List(Array(references.enumerated()), id: \.offset) { _, ref in
-            VStack(alignment: .leading, spacing: 5) {
-              HStack {
-                Label(ref.status.displayName, systemImage: ref.status.symbolName)
-                  .foregroundStyle(ref.status.isWarning ? Color.orange : .green)
-                if let url = URL(string: ref.sourceURL), EvidenceClient.isWebLink(url) {
-                  Link(ref.sourceTitle.isEmpty ? url.absoluteString : ref.sourceTitle, destination: url).lineLimit(1)
-                }
-              }
-              Text(ref.claimText).fontWeight(.medium)
-              Text(ref.summary)
-              if !ref.supportingPassage.isEmpty { Text("“\(ref.supportingPassage)”").foregroundStyle(.secondary) }
-            }.padding(.vertical, 5).textSelection(.enabled)
+            WritingEvidenceRow(ref: ref)
           }.listStyle(.inset).frame(height: 205)
         }
       }.padding(18)

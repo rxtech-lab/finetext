@@ -33,6 +33,9 @@ struct TikTokPublishingConnector: PublishingConnector {
     if mediaAssets.isEmpty {
       issues.append(.init(severity: .blocker, code: "media_required", message: "TikTok requires a vertical video or photo attachment.", suggestedAction: "Attach Video"))
     }
+    if let limit = composition.captionLimit, composition.caption.trimmed.count > limit {
+      issues.append(.init(severity: .blocker, code: "length", message: "Shorten the TikTok caption to \(limit) characters, including references.", suggestedAction: "Shorten caption"))
+    }
     return issues
   }
 
@@ -81,7 +84,7 @@ struct TikTokPublishingConnector: PublishingConnector {
     let privacy = composition.visibility == .publicPost ? "PUBLIC_TO_EVERYONE" : "SELF_ONLY"
     let initBody: [String: Any] = [
       "post_info": [
-        "title": String(composition.caption.trimmed.prefix(150)),
+        "title": composition.caption.trimmed,
         "privacy_level": privacy,
       ],
       "source_info": [

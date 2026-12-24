@@ -326,7 +326,7 @@ struct RewriteSection: View {
     }
     if let lastModel, let platform = preferences.lastCustomPlatform {
       entries.append(.action(LocalizableKey.again.format(platform.name, providers.displayName(lastModel)),
-                             symbol: "slider.horizontal.3") {
+                             symbol: platform.icon) {
         workspace.addRewrite(customPlatform: platform, model: lastModel)
       })
       entries.append(.separator)
@@ -352,8 +352,16 @@ struct RewriteSection: View {
       case .folder(let name, _, let children):
         return .submenu(name, symbol: "folder", checked: node.contains(last)) { customEntries(children, models: models) }
       case .platform(let platform):
-        return .submenu(platform.name, symbol: "slider.horizontal.3", checked: platform.id == last) {
-          models.entries(kind: .text, purpose: .rewrite) { workspace.addRewrite(customPlatform: platform, model: $0) }
+        return .submenu(platform.name, symbol: platform.icon, checked: node.contains(last)) {
+          let choices = platform.choices
+          if choices.count == 1 {
+            return models.entries(kind: .text, purpose: .rewrite) { workspace.addRewrite(customPlatform: platform, model: $0) }
+          }
+          return choices.map { choice in
+            .submenu(choice.name, symbol: choice.icon, checked: choice.id == last) {
+              models.entries(kind: .text, purpose: .rewrite) { workspace.addRewrite(customPlatform: choice, model: $0) }
+            }
+          }
         }
       }
     }

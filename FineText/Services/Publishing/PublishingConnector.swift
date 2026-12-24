@@ -55,6 +55,7 @@ struct BrowserSharePlan: Sendable, Equatable {
     if let raw = composition.publishURL {
       guard let url = browserURL(raw) else { return nil }
       let text = composedText(for: composition)
+      if composition.platform == .custom, let limit = composition.captionLimit, text.count > limit { return nil }
       return BrowserSharePlan(
         platform: composition.platform, url: url, composedText: text,
         prefillsTextInURL: false, copiesTextToClipboard: !text.isEmpty,
@@ -131,7 +132,7 @@ struct BrowserSharePlan: Sendable, Equatable {
         helperNote: "Instagram doesn’t support prefilling captions via URL. Share to Instagram copies your caption and opens Instagram in your browser — click Create, add your media, and paste.",
         openedMessage: text.isEmpty ? "Opened Instagram in your browser" : "Caption copied — click Create on Instagram and paste"
       )
-    case .youtube, .tiktok, .gmail, .outlook:
+    case .youtube, .tiktok, .gmail, .outlook, .custom:
       return nil
     }
   }
@@ -223,9 +224,9 @@ struct PlatformCompositionSnapshot: Sendable {
     self.platform = model.platform
     self.publishURL = model.publishURL
     self.title = model.title
-    self.caption = model.caption
+    self.caption = model.outputCaption
     self.captionLimit = model.captionLimit
-    self.descriptionText = model.descriptionText
+    self.descriptionText = model.outputDescription
     self.hashtags = model.hashtags
     self.visibility = model.visibility
     self.contentHash = model.contentHash
@@ -348,8 +349,8 @@ struct PublishingConnectorRegistry: Sendable {
     .outlook: OutlookPublishingConnector(),
   ])
 
-  func connector(for platform: PublishingPlatform) -> any PublishingConnector {
-    connectors[platform] ?? XPublishingConnector()
+  func connector(for platform: PublishingPlatform) -> (any PublishingConnector)? {
+    connectors[platform]
   }
 }
 
@@ -375,12 +376,18 @@ struct PublishingConnectorRegistry: Sendable {
     account: PublishingAccount?,
     forBrowserShare: Bool = false
   ) -> [CompositionValidationIssue] {
-    if let raw = composition.publishURL {
-      guard forBrowserShare, account == nil, BrowserSharePlan.browserURL(raw) != nil else {
+    if composition.publishURL != nil || composition.platform == .custom {
+      if composition.platform == .custom && account != nil {
+        return [.init(severity: .blocker, code: "manual", message: "Custom platforms use manual posting.", suggestedAction: "Review in Composer")]
+      }
+      guard account == nil, composition.isManual || (forBrowserShare && BrowserSharePlan.browserURL(composition.publishURL ?? "") != nil) else {
         return [.init(severity: .blocker, code: "browser", message: "This destination uses a custom browser URL.", suggestedAction: "Review in Composer")]
       }
       var issues: [CompositionValidationIssue] = []
-      if composition.caption.trimmed.isEmpty && mediaAssets.isEmpty {
+      if let limit = composition.captionLimit, BrowserSharePlan.composedText(for: PlatformCompositionSnapshot(composition)).count > limit {
+        issues.append(.init(severity: .blocker, code: "length", message: "Shorten the post to \(limit) characters, including hashtags.", suggestedAction: "Shorten caption"))
+      }
+      if composition.outputCaption.trimmed.isEmpty && mediaAssets.isEmpty {
         issues.append(.init(severity: .blocker, code: "empty", message: "Add a caption or media.", suggestedAction: "Add content"))
       }
       if composition.unresolvedClaimCount > 0 {
@@ -395,7 +402,9 @@ struct PublishingConnectorRegistry: Sendable {
     if let account, account.platform != composition.platform {
       return [.init(severity: .blocker, code: "account", message: "The account belongs to another platform.", suggestedAction: "Choose account")]
     }
-    let connector = registry.connector(for: composition.platform)
+    guard let connector = registry.connector(for: composition.platform) else {
+      return [.init(severity: .blocker, code: "connector", message: "Direct publishing is unavailable.", suggestedAction: "Export the post")]
+    }
     return connector.validate(
       composition: PlatformCompositionSnapshot(composition),
       mediaAssets: mediaAssets.map(MediaAssetSnapshot.init),
@@ -426,6 +435,7 @@ struct PublishingConnectorRegistry: Sendable {
       throw PublishingError.validationBlocked(blockers)
     }
 
+    guard let connector = registry.connector(for: composition.platform) else { throw PublishingError.missingAccount }
     // Check existing attempts for this composition to enforce duplicate prevention & re-auth guard.
     let existingAttempts = fetchAttempts(for: composition.id)
     if let latest = existingAttempts.first(where: { $0.accountID == account.id }) {
@@ -462,7 +472,6 @@ struct PublishingConnectorRegistry: Sendable {
     context.insert(attempt)
     try? context.save()
 
-    let connector = registry.connector(for: composition.platform)
     if !account.isSimulated {
       _ = await SocialOAuthService.refreshAccountIfNeeded(account)
     }
@@ -506,7 +515,7 @@ struct PublishingConnectorRegistry: Sendable {
   ) async throws -> PublishedPost? {
     guard attempt.accountID == account.id, attempt.platform == account.platform,
           attempt.compositionID == composition.id else { throw PublishingError.missingAccount }
-    let connector = registry.connector(for: attempt.platform)
+    guard let connector = registry.connector(for: attempt.platform) else { throw PublishingError.missingAccount }
     let outcome = try await connector.checkStatus(
       attemptID: attempt.id,
       idempotencyKey: attempt.idempotencyKey,
@@ -567,13 +576,13 @@ struct PublishingConnectorRegistry: Sendable {
     try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
 
     let textContent = """
-    Platform: \(composition.platform.displayName)
+    Platform: \(composition.customPlatform?.name ?? composition.platform.displayName)
     Destination: \(composition.destinationName)
     Visibility: \(composition.visibility.displayName)
     \(composition.title.isEmpty ? "" : "Title: \(composition.title)\n")
     Caption:
-    \(composition.caption)
-    \(composition.descriptionText.isEmpty ? "" : "\nDescription:\n\(composition.descriptionText)\n")
+    \(composition.outputCaption)
+    \(composition.outputDescription.isEmpty ? "" : "\nDescription:\n\(composition.outputDescription)\n")
     \(composition.hashtags.isEmpty ? "" : "\nHashtags: \(composition.hashtags.joined(separator: " "))")
     """
     try textContent.write(to: exportDir.appending(path: "post.txt"), atomically: true, encoding: .utf8)
@@ -612,7 +621,7 @@ struct PublishingConnectorRegistry: Sendable {
       languageCode: composition.languageCode,
       mediaKindRaw: composition.mediaAssetIDs.isEmpty ? "text" : "media",
       title: composition.title.isEmpty ? String(composition.caption.prefix(48)) : composition.title,
-      caption: composition.caption,
+      caption: composition.outputCaption,
       approvedContentHash: composition.contentHash,
       publishedURL: url,
       remotePostID: remotePostID,
@@ -664,7 +673,7 @@ struct PublishingConnectorRegistry: Sendable {
         languageCode: composition.languageCode,
         mediaKindRaw: mediaKind,
         title: composition.title.isEmpty ? String(composition.caption.prefix(52)) : composition.title,
-        caption: composition.caption,
+        caption: composition.outputCaption,
         approvedContentHash: attempt.approvedContentHash,
         publishedURL: attempt.remotePostURL ?? "",
         remotePostID: remoteID,

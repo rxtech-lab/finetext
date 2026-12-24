@@ -15,9 +15,11 @@ struct FlowsView: View {
   @State private var showCreateFlowSheet = false
   @State private var duplicateSource: Workflow?
   @State private var insertion: StepInsertion?
-  @State private var aliasTarget: WorkflowGraphBuilder.Branch?
+  @State private var editingStep: WorkflowStepDefinition?
+  @State private var destinationWithoutRewrite: WorkflowGraphBuilder.Branch?
   @State private var pendingRewrite: WorkflowStepDefinition?
   @State private var destinationEditor: DestinationEditor?
+  @State private var contentEditor: WorkflowGraphBuilder.Branch?
 
   private struct DestinationEditor: Identifiable {
     let step: WorkflowStepDefinition
@@ -71,8 +73,8 @@ struct FlowsView: View {
     .onAppear { loadStepsFromSelectedWorkflow() }
     .onChange(of: studio.selectedWorkflow?.id) { loadStepsFromSelectedWorkflow() }
     .sheet(isPresented: $showCreateFlowSheet) {
-      CreateFlowSheet { name, summary, platforms, translateFirst, lang in
-        _ = studio.createWorkflow(name: name, summary: summary, platforms: platforms, translateBeforeSplit: translateFirst, languageCode: lang)
+      CreateFlowSheet { name, summary, platforms, custom, translateFirst, lang in
+        _ = studio.createWorkflow(name: name, summary: summary, platforms: platforms, customChoices: custom, translateBeforeSplit: translateFirst, languageCode: lang)
         loadStepsFromSelectedWorkflow()
         mode = .editor
       }
@@ -87,15 +89,38 @@ struct FlowsView: View {
         }
       }
     }
-    .sheet(item: $aliasTarget) { branch in
-      BranchAliasSheet(branch: branch, branches: editorBranches, name: branch.alias ?? "") { name in
+    .sheet(item: $editingStep) { step in
+      EditStepSheet(step: step, location: stepLocation(step), siblings: siblings(of: step),
+                    connections: WorkflowGraphBuilder.connections(for: step, in: draftSteps)) { updated in
+        updateStep(updated)
+        studio.selectedStepID = updated.id
+        studio.showOverlay("Updated \(updated.displayLabel)", symbol: "checkmark.circle")
+      }
+    }
+    .sheet(item: $destinationWithoutRewrite) { branch in
+      AliasSheet(title: "Edit Destination", label: "Platform", defaultName: branch.platform.displayName,
+                 alias: branch.alias, hint: "This name appears in the flow and in Composer.") { name in
         WorkflowGraphBuilder.setAlias(name, for: branch, in: &draftSteps)
         hasUnsavedChanges = true
         studio.showOverlay("Updated \(branch.platform.displayName) alias", symbol: "checkmark.circle")
       }
     }
     .sheet(item: $destinationEditor) { editor in
-      RewriteDestinationSheet(step: editor.step, steps: draftSteps, addingRewrite: editor.addingRewrite, onSave: saveDestination)
+      let card = editorBranches.first { $0.steps.contains(editor.step) }
+      RewriteDestinationSheet(step: editor.step, name: editor.step.customPlatform == nil ? card?.alias ?? "" : editor.step.alias ?? "", steps: draftSteps,
+                              addingRewrite: editor.addingRewrite) { step, name in
+        saveDestination(step, name: name, card: card)
+      }
+    }
+    .sheet(item: $contentEditor) { branch in
+      if let plan = WorkflowGraphBuilder.postPlan(for: branch, in: draftSteps) {
+        PostContentSheet(title: "\(branch.title) Post", platform: branch.platform, plan: plan, location: stepLocation) { content in
+          guard content != plan.content else { return }
+          WorkflowGraphBuilder.setPostContent(content, for: branch, in: &draftSteps)
+          hasUnsavedChanges = true
+          studio.showOverlay("Updated \(branch.title) post content", symbol: "checkmark.circle")
+        }
+      }
     }
     .sheet(item: $insertion, onDismiss: {
       if let step = pendingRewrite {
@@ -104,8 +129,13 @@ struct FlowsView: View {
       }
     }) { target in
       AddStepSheet(targetBranch: target.branch, cardTitle: target.cardTitle,
-                   previous: previousStep(at: target), allowsSplit: !hasSplit && target.after == nil) { kind, depends in
-        insertStep(kind: kind, dependsOnPrevious: depends, at: target)
+                   previous: previousStep(at: target), allowsSplit: !hasSplit && target.after == nil,
+                   postParts: postParts(at: target)) { kind, part, depends in
+        if let part {
+          insertPostPart(part, dependsOnPrevious: depends, at: target)
+        } else {
+          insertStep(kind: kind, dependsOnPrevious: depends, at: target)
+        }
       }
     }
     .alert("Your edits can’t be added to this run", isPresented: Binding(
@@ -178,7 +208,7 @@ struct FlowsView: View {
           }
           try? studio.context.save()
         }
-        studio.showOverlay("Moved \(preview.step.title) into \(selectedPlatforms.count) branch(es)", symbol: "arrow.triangle.branch")
+        studio.showOverlay("Moved \(preview.step.displayLabel) into \(selectedPlatforms.count) branch(es)", symbol: "arrow.triangle.branch")
       }
     }
     .sheet(item: $viewingChat) { key in
@@ -502,7 +532,7 @@ struct FlowsView: View {
 
         let branches = editorBranches
         WorkflowGraphView(steps: draftSteps, branches: branches, selectedStepID: studio.selectedStepID, addStep: addStep,
-                          setAlias: { aliasTarget = $0 }, editDestination: editDestination, addPlatform: addPlatform,
+                          editDestination: editDestination, editContent: { contentEditor = $0 }, addPlatform: addPlatform,
                           deleteBranch: { pendingDeleteBranch = $0 }) { step in
           stepNode(step, branches: branches)
         }
@@ -634,15 +664,16 @@ struct FlowsView: View {
         .foregroundStyle(result.map { $0.state.tint } ?? (split ? Color.accentColor : .secondary))
         .frame(width: 18)
       VStack(alignment: .leading, spacing: 2) {
-        if split {
+        if split && step.stepAlias == nil {
           ViewThatFits(in: .horizontal) {
             Text(step.displayLabel).fixedSize()
             Text("Split")
           }
           .font(.callout.weight(.semibold))
         } else {
-          Text(step.alias == nil ? step.displayLabel : step.kind.title)
+          Text(step.stepAlias ?? (step.alias == nil ? step.displayLabel : step.kind.title))
             .font(.callout.weight(.medium))
+            .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
         }
         if let result, result.state != .completed && result.state != .waiting {
@@ -682,6 +713,16 @@ struct FlowsView: View {
             .lineLimit(1)
         } else if step.kind == .generateNarrative && step.agentChoosesNarrative == true {
           Text("Agent decides").font(.caption).foregroundStyle(.secondary)
+        } else if step.kind == .loop {
+          let body = WorkflowGraphBuilder.loopBody(of: step, in: steps)
+          Label(body.first.map { "From \($0.displayLabel)" } ?? "Choose where it starts", systemImage: "arrow.turn.left.up")
+            .font(.caption)
+            .foregroundStyle(body.isEmpty ? Color.orange : Color.accentColor)
+            .lineLimit(1)
+        } else if step.kind == .updateDraft, step.updateTarget != .input {
+          Text(step.updateTarget == .new ? step.newDraftTitle ?? "Titled automatically"
+               : studio.drafts.first { $0.id == step.targetDraftID }?.displayTitle ?? "Choose a draft")
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         } else if step.kind.isAudioStep, let choice = step.audioSelection {
           Text(choice == WorkflowStepDefinition.automaticModel ? "Agent decides" : choice)
             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -790,12 +831,10 @@ struct FlowsView: View {
     let card = editorBranches.first { $0.steps.contains(step) }
     let group = WorkflowGraphBuilder.movableSteps(for: step, in: draftSteps)
     let split = step.kind == .splitByPlatform
+    Button("Edit Step…", systemImage: "pencil") { editingStep = step }
     Button("Inspect Step", systemImage: "sidebar.right") { inspect(step) }
-    if step.kind == .rewrite, step.branchPlatform != nil {
-      Button("Edit Destination…", systemImage: "tag") { editDestination(step) }
-    }
-    if let card, !card.isPrefix {
-      Button(card.alias == nil ? "Add Alias…" : "Edit Alias…", systemImage: "tag") { aliasTarget = card }
+    if step.startsPost, step.branchPlatform != nil {
+      Button("Edit Destination…", systemImage: "pencil") { editDestination(step) }
     }
     Button("Add Platform…", systemImage: "arrow.triangle.branch", action: addPlatform)
     if let run = editorRun, let result = run.result(for: step.id) {
@@ -809,7 +848,7 @@ struct FlowsView: View {
       Button("Add Shared Step…", systemImage: "plus") { insertion = StepInsertion(branch: nil) }
       Menu("Add Step to Branch", systemImage: "arrow.triangle.branch") {
         ForEach(editorBranches) { branch in
-          Button(branch.title, systemImage: branch.platform.symbolName) { addStep(branch) }
+          Button(branch.title, systemImage: branch.symbol) { addStep(branch) }
         }
       }
     } else {
@@ -898,7 +937,9 @@ struct FlowsView: View {
       if let step = draftSteps.first(where: { $0.id == studio.selectedStepID }) {
         let result = editorRun?.result(for: step.id)
         VStack(alignment: .leading, spacing: 12) {
-          StepInspectorHeader(step: step, location: stepLocation(step), state: result?.state, tab: $inspectorTab)
+          StepInspectorHeader(step: step, location: stepLocation(step), state: result?.state, tab: $inspectorTab) {
+            editingStep = step
+          }
           if step.kind.requiresFilmStudio || step.filmStudioImage == true || step.kind == .compose {
             FilmStudioInstallButton()
           }
@@ -935,31 +976,47 @@ struct FlowsView: View {
     .accessibilityLabel("Step Inspector")
   }
 
+  private func siblings(of step: WorkflowStepDefinition) -> [WorkflowStepDefinition] {
+    draftSteps.filter { $0.id != step.id && $0.branchPlatform == step.branchPlatform }
+  }
+
+  private func updateStep(_ updated: WorkflowStepDefinition) {
+    guard let index = draftSteps.firstIndex(where: { $0.id == updated.id }),
+          draftSteps[index] != updated else { return }
+    draftSteps[index] = updated
+    hasUnsavedChanges = true
+  }
+
   private func stepSetup(_ step: WorkflowStepDefinition) -> some View {
     Form {
       dependencies(of: step)
 
       StepConfiguration(step: Binding(
         get: { draftSteps.first { $0.id == step.id } ?? step },
-        set: { updated in
-          guard let index = draftSteps.firstIndex(where: { $0.id == step.id }),
-                draftSteps[index] != updated else { return }
-          draftSteps[index] = updated
-          hasUnsavedChanges = true
-        }
-      ), siblings: draftSteps.filter { $0.id != step.id && $0.branchPlatform == step.branchPlatform })
+        set: updateStep
+      ), siblings: siblings(of: step), connectEmail: { studio.selectedDestination = .accounts })
 
-      if step.kind == .rewrite, let platform = step.branchPlatform {
-        Section("Composer destination") {
-          LabeledContent("Alias", value: step.alias ?? platform.displayName)
-          if let url = step.publishURL {
-            Text(url).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-          }
-          Button("Edit Destination…", systemImage: "tag") { editDestination(step) }
+      if let card = editorBranches.first(where: { !$0.isPrefix && $0.steps.contains(step) }),
+         step.kind.writesText || step.kind.makesPostMedia,
+         let plan = WorkflowGraphBuilder.postPlan(for: card, in: draftSteps) {
+        Section("Post content") {
+          LabeledContent("Used for", value: postUse(of: step, plan: plan, platform: card.platform))
+          Button("Edit Post Content…", systemImage: "text.below.photo") { contentEditor = card }
         }
       }
 
-      if let platform = step.branchPlatform, step.kind != .sendEmail,
+      if step.startsPost, let platform = step.branchPlatform {
+        Section("Composer destination") {
+          let card = editorBranches.first { $0.steps.contains(step) }
+          LabeledContent("Alias", value: card?.alias ?? platform.displayName)
+          if let url = step.publishURL {
+            Text(url).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+          }
+          Button("Edit Destination…", systemImage: "pencil") { editDestination(step) }
+        }
+      }
+
+      if let platform = step.branchPlatform, platform != .custom, step.kind != .sendEmail,
          let destination = WorkflowGraphBuilder.destinations(for: platform, in: draftSteps).first(where: {
            $0.publishingSteps.contains(step)
          }), destination.rewrite?.publishURL == nil {
@@ -1014,6 +1071,16 @@ struct FlowsView: View {
 
         executionDetails(step: step, result: result, run: run)
           .disabled(studio.isExecutingFlow)
+
+        if let loop = result.loopProgress {
+          LoopPassesSection(loop: loop)
+        }
+        if step.kind == .updateDraft, result.state == .completed, let draft = updatedDraft(by: step, in: run) {
+          Section("Draft") {
+            LabeledContent("Saved to", value: draft.displayTitle)
+            Button("Open Draft", systemImage: "doc.text") { studio.editDraft(draft) }
+          }
+        }
 
         if step.kind == .rewrite, let limit = run.frozenSteps.first(where: { $0.id == step.id })?.wordLimit {
           Section("Rewrite") {
@@ -1077,6 +1144,18 @@ struct FlowsView: View {
         if step.kind.outputType == .references {
           Button("Open Fact Check Claims…") { showFactCheckSheet = true }
         }
+      }
+    }
+  }
+
+  private func updatedDraft(by step: WorkflowStepDefinition, in run: WorkflowRun) -> ContentDraft? {
+    // The run may have used other settings than the editor shows now.
+    guard let used = run.frozenSteps.first(where: { $0.id == step.id }) else { return nil }
+    return studio.drafts.first { draft in
+      switch used.updateTarget {
+      case .input: draft.id == run.draftID
+      case .existing: draft.id == used.targetDraftID
+      case .new: draft.sourceRunID == run.id && draft.sourceStepID == used.id
       }
     }
   }
@@ -1350,8 +1429,8 @@ struct FlowsView: View {
     // A media-only or sequential card can acquire a single rewrite later.
     if let branch, let split = updated.firstIndex(where: { $0.kind == .splitByPlatform }),
        let alias = updated[split].platformAliases?[branch.rawValue],
-       ordered.filter({ $0.kind == .rewrite }).count == 1,
-       let rewrite = ordered.firstIndex(where: { $0.kind == .rewrite }) {
+       ordered.filter(\.startsPost).count == 1,
+       let rewrite = ordered.firstIndex(where: \.startsPost) {
       updated[split].setPlatformAlias(nil, for: branch)
       if ordered[rewrite].alias == nil { updated[offset + rewrite].destinationAlias = alias }
     }
@@ -1371,17 +1450,29 @@ struct FlowsView: View {
     destinationEditor = DestinationEditor(step: step)
   }
 
+  private func editDestination(_ branch: WorkflowGraphBuilder.Branch) {
+    if let rewrite = branch.rewrite {
+      editDestination(rewrite)
+    } else {
+      destinationWithoutRewrite = branch
+    }
+  }
+
   private func addPlatform() {
     let platform = PublishingPlatform.socialPlatforms.first { !resolvedBranchPlatforms.contains($0) } ?? .x
     destinationEditor = DestinationEditor(step: WorkflowStepDefinition(kind: .rewrite, branchPlatform: platform))
   }
 
-  private func saveDestination(_ step: WorkflowStepDefinition) {
+  private func saveDestination(_ step: WorkflowStepDefinition, name: String, card: WorkflowGraphBuilder.Branch?) {
     guard let platform = step.branchPlatform else { return }
-    if let index = draftSteps.firstIndex(where: { $0.id == step.id }) {
+    if let card {
+      guard let index = draftSteps.firstIndex(where: { $0.id == step.id }) else { return }
       draftSteps[index] = step
+      WorkflowGraphBuilder.setAlias(name, for: card, in: &draftSteps)
       hasUnsavedChanges = true
     } else {
+      var step = step
+      step.destinationAlias = name.isEmpty ? nil : name
       var platforms = resolvedBranchPlatforms
       if !platforms.contains(platform) { platforms.append(platform) }
       if let index = draftSteps.firstIndex(where: { $0.kind == .splitByPlatform }) {
@@ -1394,7 +1485,7 @@ struct FlowsView: View {
       updateGroup(orderedSteps(in: platform) + [step], in: platform)
     }
     inspect(step)
-    studio.showOverlay("Updated \(step.alias ?? platform.displayName) destination", symbol: "checkmark.circle")
+    studio.showOverlay("Updated \(name.isEmpty ? platform.displayName : name) destination", symbol: "checkmark.circle")
   }
 
   private func previousStep(at target: StepInsertion) -> WorkflowStepDefinition? {
@@ -1407,8 +1498,10 @@ struct FlowsView: View {
     var group = orderedSteps(in: target.branch)
     var step = WorkflowStepDefinition(kind: kind, branchPlatform: target.branch, dependsOnPrevious: dependsOnPrevious)
     if kind == .rewrite, let platform = target.branch {
-      step.presetID = platform.defaultPresetID
-      if group.contains(where: { $0.kind == .rewrite }) {
+      step.customPlatform = group.first(where: { $0.id == target.after })?.customPlatform
+        ?? group.last(where: \.startsPost)?.customPlatform
+      step.presetID = step.customPlatform?.presetID ?? platform.defaultPresetID
+      if group.contains(where: \.startsPost) {
         // Wait for the step picker to close before configuring the new rewrite.
         pendingRewrite = step
         return
@@ -1416,17 +1509,64 @@ struct FlowsView: View {
     }
     if kind.isTranslation {
       step.targetLanguageCode = "ja"
-      step.title = step.displayLabel
+      step.title = step.defaultLabel
     }
     if kind == .splitByPlatform {
       step.splitPlatforms = resolvedBranchPlatforms.isEmpty ? [.x, .linkedin, .youtube] : resolvedBranchPlatforms
     }
     let after = group.firstIndex { $0.id == target.after }.map { $0 + 1 }
+    if kind == .loop { step.loopStartID = previousStep(at: target)?.id }
     let index = after ?? group.firstIndex { $0.kind == .splitByPlatform } ?? group.count
     group.insert(step, at: index)
     updateGroup(group, in: target.branch)
     inspect(step)
     studio.showOverlay("Added \(step.displayLabel)", symbol: "plus.circle")
+  }
+
+  private func card(at target: StepInsertion) -> WorkflowGraphBuilder.Branch? {
+    let cards = editorBranches.filter { $0.platform == target.branch }
+    return cards.first { card in card.steps.contains { $0.id == target.after } } ?? cards.last
+  }
+
+  private func postParts(at target: StepInsertion) -> [PostPart] {
+    guard let card = card(at: target), !card.isPrefix else { return [] }
+    // Without a rewrite on the card, a regular one already belongs to this post.
+    return (card.platform.usesTitle ? [.title] : []) + (card.rewrite == nil ? [] : [.alternate])
+  }
+
+  /// A named card treats each rewrite as another post. Post parts stay with the post they're added to.
+  private func insertPostPart(_ part: PostPart, dependsOnPrevious: Bool, at target: StepInsertion) {
+    guard let platform = target.branch else { return }
+    var step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: platform,
+                                      presetID: part == .title ? "youtubeTitle" : platform.defaultPresetID,
+                                      dependsOnPrevious: dependsOnPrevious)
+    step.isPostPart = true
+    step.setStepAlias(part.title)
+    var group = orderedSteps(in: platform)
+    group.insert(step, at: group.firstIndex { $0.id == target.after }.map { $0 + 1 } ?? group.count)
+    updateGroup(group, in: platform)
+    if part == .title, let card = editorBranches.first(where: { card in card.steps.contains { $0.id == step.id } }),
+       let plan = WorkflowGraphBuilder.postPlan(for: card, in: draftSteps), plan.title == nil {
+      var content = plan.content
+      content.title = step.id
+      WorkflowGraphBuilder.setPostContent(content, for: card, in: &draftSteps)
+    }
+    inspect(step)
+    studio.showOverlay("Added \(step.displayLabel)", symbol: "plus.circle")
+  }
+
+  private func postUse(of step: WorkflowStepDefinition, plan: PostPlan, platform: PublishingPlatform) -> String {
+    var uses: [String] = []
+    if platform.usesTitle, plan.title?.id == step.id { uses.append("Title") }
+    if plan.text?.id == step.id { uses.append(platform.textLabel) }
+    if step.kind.makesPostMedia {
+      if let media = plan.chosenMedia {
+        if media.contains(where: { $0.id == step.id }) { uses.append("Media") }
+      } else {
+        uses.append("Media (automatic)")
+      }
+    }
+    return uses.isEmpty ? "Not used" : uses.joined(separator: ", ")
   }
 
   @discardableResult
@@ -1482,7 +1622,7 @@ struct RewritePresetPickers: View {
   @Binding var toneRaw: String?
 
   var body: some View {
-    Picker("Preset", selection: Binding(
+    Picker(presets.isCustom ? "Variant" : "Preset", selection: Binding(
       get: { presets.selected?.id },
       set: { selectPreset($0) }
     )) {
@@ -1490,7 +1630,7 @@ struct RewritePresetPickers: View {
         Text("General").tag(nil as String?)
       }
       ForEach(presets.choices) { entry in
-        Text(entry.id == "x" ? "Short Post (280 characters)" : entry.title).tag(Optional(entry.id))
+        Text(presets.label(for: entry)).tag(Optional(entry.id))
       }
     }
     .disabled(!shared && presets.choices.count <= 1)
@@ -1584,9 +1724,16 @@ struct RewriteHistoryButton: View {
                 }
               }.labelsHidden()
               Spacer()
-              Text("\(count) / \(history.limit) words")
-                .monospacedDigit()
-                .foregroundStyle(count > history.limit ? .orange : .secondary)
+              if let limit = history.limit {
+                Text("\(count) / \(limit) words")
+                  .monospacedDigit()
+                  .foregroundStyle(count > limit ? .orange : .secondary)
+              }
+              if let limit = history.characterLimit {
+                Text("\(text.count) / \(limit) characters")
+                  .monospacedDigit()
+                  .foregroundStyle(text.count > limit ? .orange : .secondary)
+              }
             }
           }
         }
@@ -1710,6 +1857,7 @@ private struct StepConfiguration: View {
   @Environment(StudioController.self) private var studio
   @Binding var step: WorkflowStepDefinition
   let siblings: [WorkflowStepDefinition]
+  var connectEmail: (() -> Void)?
 
   private var emailAccounts: [PublishingAccount] {
     studio.accounts.filter { $0.platform.isEmail }
@@ -1746,10 +1894,8 @@ private struct StepConfiguration: View {
         .disabled(emailAccounts.isEmpty)
         .accessibilityLabel("Email account")
 
-        if emailAccounts.isEmpty {
-          Button("Connect Gmail or Outlook…") {
-            studio.selectedDestination = .accounts
-          }
+        if emailAccounts.isEmpty, let connectEmail {
+          Button("Connect Gmail or Outlook…", action: connectEmail)
         }
       } header: {
         Text("Email Account")
@@ -1830,7 +1976,7 @@ private struct StepConfiguration: View {
             set: {
               var updated = step
               updated.targetLanguageCode = $0
-              updated.title = updated.displayLabel
+              updated.title = updated.defaultLabel
               step = updated
             }
           )) {
@@ -1839,7 +1985,7 @@ private struct StepConfiguration: View {
             }
           }
         } else if step.kind == .rewrite {
-          let presets = studio.workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID)
+          let presets = studio.workspace.rewritePresets(for: step.branchPlatform, presetID: step.presetID, custom: step.customPlatform)
           RewritePresetPickers(presets: presets, shared: step.branchPlatform == nil,
                                selectPreset: { step.selectRewritePreset($0) },
                                toneRaw: $step.toneRaw)
@@ -1958,7 +2104,13 @@ private struct StepConfiguration: View {
       }
     }
 
-    if step.kind != .originalText && step.kind != .splitByPlatform && step.kind != .sendEmail {
+    if step.kind == .updateDraft {
+      DraftUpdateConfiguration(step: $step)
+    } else if step.kind == .loop {
+      LoopConfiguration(step: $step, siblings: siblings)
+    }
+
+    if ![.originalText, .splitByPlatform, .sendEmail, .updateDraft, .loop].contains(step.kind) {
       Section {
         TextEditor(text: $step.instructions)
           .font(.body)
@@ -2354,34 +2506,111 @@ private struct DuplicateFlowSheet: View {
   }
 }
 
-private struct BranchAliasSheet: View {
+private struct EditStepSheet: View {
   @Environment(\.dismiss) private var dismiss
-  let branch: WorkflowGraphBuilder.Branch
-  let branches: [WorkflowGraphBuilder.Branch]
-  @State var name: String
-  let onSave: (String) -> Void
+  let original: WorkflowStepDefinition
+  let location: String
+  let siblings: [WorkflowStepDefinition]
+  let previous: WorkflowStepDefinition?
+  let onSave: (WorkflowStepDefinition) -> Void
+  @State private var step: WorkflowStepDefinition
+  @State private var alias: String
 
-  private var duplicate: Bool {
-    let proposed = name.trimmed.isEmpty ? branch.platform.displayName : name.trimmed
-    return branches.contains {
-      !$0.isPrefix && $0.platform == branch.platform && $0.id != branch.id &&
-        ($0.alias ?? $0.platform.displayName).lowercased() == proposed.lowercased()
+  init(step: WorkflowStepDefinition, location: String, siblings: [WorkflowStepDefinition],
+       connections: WorkflowGraphBuilder.Connections, onSave: @escaping (WorkflowStepDefinition) -> Void) {
+    original = step
+    self.location = location
+    self.siblings = siblings
+    previous = connections.canChooseInput && step.kind != .translateVideo ? connections.previous : nil
+    self.onSave = onSave
+    _step = State(initialValue: step)
+    _alias = State(initialValue: step.stepAlias ?? "")
+  }
+
+  private var editedStep: WorkflowStepDefinition {
+    var updated = step
+    updated.setStepAlias(alias)
+    return updated
+  }
+
+  private var height: CGFloat {
+    switch step.kind {
+    case .originalText, .splitByPlatform: previous == nil ? 230 : 345
+    case .updateDraft: 440
+    default: 620
     }
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          LabeledContent("Step", value: step.defaultLabel)
+          TextField("Alias", text: $alias, prompt: Text(step.defaultLabel))
+        } footer: {
+          Text("Leave blank to use the default step name.")
+        }
+        if let previous {
+          Section {
+            StepInputPicker(previous: previous, branch: step.branchPlatform, depends: Binding(
+              get: { step.usesPreviousOutput },
+              set: { step.dependsOnPrevious = $0 }
+            ))
+          }
+        }
+        StepConfiguration(step: $step, siblings: siblings)
+      }
+      .formStyle(.grouped)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .navigationTitle("Edit Step")
+      .navigationSubtitle(location)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            onSave(editedStep)
+            dismiss()
+          }
+          .keyboardShortcut(.defaultAction)
+          .disabled(editedStep == original || (step.wordLimit ?? 1) < 1)
+        }
+      }
+    }
+    .frame(width: 520, height: height)
+  }
+}
+
+private struct AliasSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  let label: String
+  let defaultName: String
+  let alias: String?
+  let hint: String
+  let onSave: (String) -> Void
+  @State private var name: String
+
+  init(title: String, label: String, defaultName: String, alias: String?, hint: String,
+       onSave: @escaping (String) -> Void) {
+    self.title = title
+    self.label = label
+    self.defaultName = defaultName
+    self.alias = alias
+    self.hint = hint
+    self.onSave = onSave
+    _name = State(initialValue: alias ?? "")
   }
 
   var body: some View {
     VStack(spacing: 0) {
       Form {
         Section {
-          LabeledContent("Platform", value: branch.platform.displayName)
-          TextField("Alias", text: $name, prompt: Text(branch.platform.displayName))
+          LabeledContent(label, value: defaultName)
+          TextField("Alias", text: $name, prompt: Text(defaultName))
         } footer: {
-          if duplicate {
-            Label("Choose a unique alias for this platform.", systemImage: "exclamationmark.triangle")
-              .foregroundStyle(.orange)
-          } else {
-            Text("This name appears in the flow and in Composer.")
-          }
+          Text(hint)
         }
       }
       .formStyle(.grouped)
@@ -2395,30 +2624,43 @@ private struct BranchAliasSheet: View {
           dismiss()
         }
         .keyboardShortcut(.defaultAction)
-        .disabled(duplicate || name.trimmed == (branch.alias ?? ""))
+        .disabled(name.trimmed == (alias ?? ""))
       }
       .padding()
     }
     .frame(width: 400, height: 230)
-    .navigationTitle(branch.alias == nil ? "Add Alias" : "Edit Alias")
+    .navigationTitle(title)
   }
 }
 
-private struct RewriteDestinationSheet: View {
+struct RewriteDestinationSheet: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(StudioController.self) private var studio
   @State var step: WorkflowStepDefinition
+  @State var name: String
   let steps: [WorkflowStepDefinition]
   let addingRewrite: Bool
-  let onSave: (WorkflowStepDefinition) -> Void
+  var composerNames: [String]?
+  let onSave: (WorkflowStepDefinition, String) -> Void
 
   private var editing: Bool { steps.contains { $0.id == step.id } }
   private var platform: PublishingPlatform { step.branchPlatform ?? .x }
-  private var action: String { editing ? "Save" : addingRewrite ? "Add Rewrite" : "Add Platform" }
+  private var action: String {
+    if composerNames != nil { return "Add Variant" }
+    if editing { return "Save" }
+    return addingRewrite ? "Add Rewrite" : "Add Platform"
+  }
   private var validation: String? {
-    let siblings = steps.filter { $0.id != step.id && $0.branchPlatform == platform && $0.kind == .rewrite }
-    if addingRewrite && step.alias == nil { return "Enter a name for this post." }
-    if siblings.contains(where: { ($0.alias ?? platform.displayName).lowercased() == (step.alias ?? platform.displayName).lowercased() }) {
+    if platform == .custom && step.customPlatform == nil { return "Choose a custom platform." }
+    if addingRewrite && name.trimmed.isEmpty && platform != .custom { return "Enter a name for this post." }
+    let proposed = name.trimmed.isEmpty ? step.customChoice?.name ?? platform.displayName : name.trimmed
+    if composerNames?.contains(where: { $0.localizedCaseInsensitiveCompare(proposed) == .orderedSame }) == true {
+      return "Enter a different alias for this variant."
+    }
+    let siblings = WorkflowGraphBuilder.destinations(for: platform, in: steps).filter { post in
+      post.rewrite != nil && !post.steps.contains { $0.id == step.id }
+    }
+    if siblings.contains(where: { ($0.alias ?? platform.displayName).lowercased() == proposed.lowercased() }) {
       return "Choose a unique alias for this \(platform.displayName) rewrite."
     }
     if let raw = step.publishURL?.trimmed, !raw.isEmpty, BrowserSharePlan.browserURL(raw) == nil {
@@ -2431,28 +2673,31 @@ private struct RewriteDestinationSheet: View {
     VStack(spacing: 0) {
       Form {
         Section {
-          Picker("Platform", selection: Binding(get: { platform }, set: {
-            step.branchPlatform = $0
-            step.presetID = $0.defaultPresetID
-          })) {
-            ForEach(PublishingPlatform.socialPlatforms) { item in
-              Label(item.displayName, systemImage: item.symbolName).tag(item)
-            }
+          DestinationPlatformPicker(platform: platform, custom: step.customPlatform,
+                                    platforms: editing || addingRewrite ? [platform] : PublishingPlatform.socialPlatforms + [.custom]) { selected, custom in
+            if platform != selected || step.customPlatform?.id != custom?.id { step.publishURL = nil }
+            step.branchPlatform = selected
+            step.customPlatform = custom
+            step.presetID = custom?.presetID ?? selected.defaultPresetID
+            step.toneRaw = nil
           }
-          .disabled(editing || addingRewrite)
-          TextField("Alias", text: Binding(get: { step.destinationAlias ?? "" }, set: { step.destinationAlias = $0 }),
-                    prompt: Text("Long Post or Short Post"))
-          let presets = studio.workspace.rewritePresets(for: platform, presetID: step.presetID)
+          TextField("Alias", text: $name, prompt: Text(step.customChoice?.name ?? "Long Post or Short Post"))
+          let presets = studio.workspace.rewritePresets(for: platform, presetID: step.presetID, custom: step.customPlatform)
           RewritePresetPickers(presets: presets, shared: false, selectPreset: { step.selectRewritePreset($0) },
                                toneRaw: $step.toneRaw)
           RewriteWordLimitField(limit: $step.wordLimit)
-          DestinationLanguagePicker(code: $step.targetLanguageCode)
+          if composerNames == nil { DestinationLanguagePicker(code: $step.targetLanguageCode) }
+          if let limit = step.customChoice?.characterLimit { LabeledContent("Character limit", value: "\(limit)") }
         } footer: {
-          Text("The alias names the post in Composer. Rewrite tries up to \(RewriteWordLimit.maxAttempts) times to meet the word limit. A later translation can change the language and length.")
+          if composerNames != nil {
+            Text("Start with a copy of the caption and media. Use Run in Composer to rewrite the copy with these settings.")
+          } else {
+            Text("The alias names the post in Composer. Rewrite tries up to \(RewriteWordLimit.maxAttempts) times to meet the limits. A later translation can change the language and length.")
+          }
         }
         Section {
           TextField("Publish URL", text: Binding(get: { step.publishURL ?? "" }, set: { step.publishURL = $0 }),
-                    prompt: Text("Platform default"))
+                    prompt: Text(platform == .custom ? "Copy and export only" : "Platform default"))
         } footer: {
           Text("Optional. A custom HTTPS page opens in your browser with the caption copied for pasting.")
         }
@@ -2465,11 +2710,10 @@ private struct RewriteDestinationSheet: View {
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         Button(action) {
-          step.destinationAlias = step.alias
           step.publishURL = step.publishURL?.trimmed
           if step.publishURL == "" { step.publishURL = nil }
           if !editing && step.presetID == nil { step.presetID = platform.defaultPresetID }
-          onSave(step)
+          onSave(step, name.trimmed)
           dismiss()
         }
         .disabled(validation != nil || (step.wordLimit ?? 1) < 1)
@@ -2482,13 +2726,26 @@ private struct RewriteDestinationSheet: View {
   }
 }
 
+/// Text that belongs to an existing post instead of starting another one.
+enum PostPart: CaseIterable, Identifiable {
+  case title, alternate
+  var id: Self { self }
+
+  var title: String { self == .title ? "Write Title" : "Alternate Text" }
+  var subtitle: String {
+    self == .title ? "Writes a title for this post." : "Rewrites the text as another option for this post. Choose which one to use."
+  }
+  var symbolName: String { self == .title ? "textformat" : "text.badge.plus" }
+}
+
 struct AddStepSheet: View {
   @Environment(\.dismiss) private var dismiss
   let targetBranch: PublishingPlatform?
   let cardTitle: String?
   let previous: WorkflowStepDefinition?
   let allowsSplit: Bool
-  let onSelect: (StepKind, Bool) -> Void
+  let postParts: [PostPart]
+  let onSelect: (StepKind, PostPart?, Bool) -> Void
   @State private var depends = true
   @State private var searchText = ""
 
@@ -2519,34 +2776,27 @@ struct AddStepSheet: View {
       }
 
       List {
+        let parts = postParts.filter { searchText.trimmed.isEmpty || $0.title.localizedCaseInsensitiveContains(searchText)
+          || $0.subtitle.localizedCaseInsensitiveContains(searchText) }
+        if !parts.isEmpty {
+          Section("THIS POST") {
+            ForEach(parts) { part in
+              choice(part.title, subtitle: part.subtitle, symbol: part.symbolName) { onSelect(.rewrite, part, depends) }
+            }
+          }
+        }
         ForEach(StepCategory.allCases) { category in
           let kinds = StepKind.addableKinds.filter { kind in
             kind.category == category
               && (kind != .translateVideo || (previous?.isEditableVideo == true && depends))
               && (targetBranch == nil && allowsSplit || kind != .splitByPlatform)
+              && (kind != .loop || (previous?.kind.canRepeat == true && depends))
               && (searchText.trimmed.isEmpty || kind.title.localizedCaseInsensitiveContains(searchText) || kind.subtitle.localizedCaseInsensitiveContains(searchText))
           }
           if !kinds.isEmpty {
             Section(category.displayName) {
               ForEach(kinds) { kind in
-                Button {
-                  onSelect(kind, depends)
-                  dismiss()
-                } label: {
-                  HStack(spacing: 12) {
-                    Image(systemName: kind.symbolName)
-                      .foregroundStyle(Color.accentColor)
-                      .frame(width: 22)
-                    VStack(alignment: .leading, spacing: 2) {
-                      Text(kind.title).font(.callout.weight(.medium))
-                      Text(kind.subtitle).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                  }
-                  .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.vertical, 3)
+                choice(kind.title, subtitle: kind.subtitle, symbol: kind.symbolName) { onSelect(kind, nil, depends) }
               }
             }
           }
@@ -2564,9 +2814,38 @@ struct AddStepSheet: View {
     }
     .frame(minWidth: 460, minHeight: 500)
   }
+
+  private func choice(_ title: String, subtitle: String, symbol: String, select: @escaping () -> Void) -> some View {
+    Button {
+      select()
+      dismiss()
+    } label: {
+      HStack(spacing: 12) {
+        Image(systemName: symbol)
+          .foregroundStyle(Color.accentColor)
+          .frame(width: 22)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.callout.weight(.medium))
+          Text(subtitle).font(.caption).foregroundStyle(.secondary)
+        }
+        Spacer()
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.vertical, 3)
+  }
 }
 
 struct CreateFlowSheet: View {
+  @Environment(Preferences.self) private var preferences
+  @State private var selectedChoices: Set<String> = []
+
+  private var customChoices: [(CustomPlatform, String)] {
+    preferences.customPlatforms.flatMap { platform in
+      platform.choices.filter { selectedChoices.contains($0.presetID) }.map { (platform, $0.presetID) }
+    }
+  }
   @Environment(\.dismiss) private var dismiss
   @State private var name = ""
   @State private var summary = ""
@@ -2574,7 +2853,7 @@ struct CreateFlowSheet: View {
   @State private var includeTranslation = false
   @State private var translateBeforeSplit = true
   @State private var languageCode = "ja"
-  let onCreate: (String, String, [PublishingPlatform], Bool, String?) -> Void
+  let onCreate: (String, String, [PublishingPlatform], [(CustomPlatform, String)], Bool, String?) -> Void
 
   var body: some View {
     VStack(spacing: 0) {
@@ -2600,6 +2879,17 @@ struct CreateFlowSheet: View {
             ))
           }
         }
+        Section(LocalizableKey.customPlatforms.string) {
+          ForEach(preferences.customPlatforms.flatMap(\.choices)) { choice in
+            Toggle(isOn: Binding(
+              get: { selectedChoices.contains(choice.presetID) },
+              set: { if $0 { selectedChoices.insert(choice.presetID) } else { selectedChoices.remove(choice.presetID) } }
+            )) {
+              Label(choice.name, systemImage: choice.icon)
+            }
+          }
+          ManagePlatformsButton()
+        }
         Section("Translation Timing") {
           Toggle("Include translation step", isOn: $includeTranslation)
           if includeTranslation {
@@ -2624,13 +2914,14 @@ struct CreateFlowSheet: View {
             name,
             summary,
             PublishingPlatform.socialPlatforms.filter { selectedPlatforms.contains($0) },
+            customChoices,
             translateBeforeSplit,
             includeTranslation ? languageCode : nil
           )
           dismiss()
         }
         .buttonStyle(.borderedProminent)
-        .disabled(name.trimmed.isEmpty || selectedPlatforms.isEmpty)
+        .disabled(name.trimmed.isEmpty || (selectedPlatforms.isEmpty && customChoices.isEmpty))
         .keyboardShortcut(.defaultAction)
       }
       .padding(16)

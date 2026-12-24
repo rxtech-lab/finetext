@@ -251,7 +251,8 @@ import SwiftUI
         NSApp.appearance = appearance
 
         // 1. Empty state
-        agentChat.clear()
+        agentChat.startNewSession()
+        studio.agentQueue = []
         await captureAgentWindow(
           chat: agentChat,
           studio: studio,

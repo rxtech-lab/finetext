@@ -173,6 +173,15 @@ struct PresetEntry: Hashable, Sendable, Identifiable {
   var title: String { path.map(\.localized).joined(separator: " · ") }
 }
 
+extension CustomPlatform {
+  var entry: PresetEntry {
+    let title = LocalizedText(["en": name])
+    return PresetEntry(preset: Preset(id: presetID, title: title, promptTitle: name, symbol: icon,
+                                      tone: tone?.rawValue, characterLimit: characterLimit, template: guidelines),
+                       path: [title])
+  }
+}
+
 /// What a rewrite keeps about its preset, so history and regeneration survive catalog changes.
 struct PresetSnapshot: Codable, Hashable, Sendable {
   var id: String

@@ -6,10 +6,14 @@ import SwiftUI
 struct ComposerView: View {
   @Environment(StudioController.self) private var studio
   @State private var selectedCompositionID: UUID?
+  @State private var addingVariant: WorkflowStepDefinition?
+  @State private var deletingVariant: PlatformComposition?
   @State private var showPublishConfirmSheet = false
   @State private var previewVideo: MediaAsset?
   @State private var showComposeVideoSheet = false
   @State private var showAttachLiveURLSheet = false
+  @State private var showMediaSheet = false
+  @State private var choosingText: PostTextField?
   // A saved account or batch checkbox must never opt a draft into metered X publishing.
   @State private var directXAccounts: [UUID: UUID] = [:]
   // Tracks compositions explicitly switched to Web browser mode when a connected account also exists.
@@ -27,7 +31,7 @@ struct ComposerView: View {
   }
 
   private var directCompositions: [PlatformComposition] {
-    activeCompositions.filter { !usesBrowser($0) }
+    activeCompositions.filter { $0.platform != .custom && !usesBrowser($0) }
   }
 
   private func usesBrowser(_ comp: PlatformComposition) -> Bool {
@@ -58,6 +62,28 @@ struct ComposerView: View {
     .onChange(of: activeCompositions.map(\.id), initial: true) { _, ids in
       if let selectedCompositionID, ids.contains(selectedCompositionID) { return }
       selectedCompositionID = ids.first
+    }
+    .sheet(item: $addingVariant) { step in
+      RewriteDestinationSheet(step: step, name: "", steps: [], addingRewrite: false,
+                              composerNames: activeCompositions.map(\.destinationName)) { step, name in
+        addVariant(step, alias: name)
+      }
+    }
+    .confirmationDialog("Delete this variant?", isPresented: Binding(
+      get: { deletingVariant != nil }, set: { if !$0 { deletingVariant = nil } }
+    ), presenting: deletingVariant) { post in
+      Button("Delete Variant", role: .destructive) {
+        studio.context.delete(post)
+        do {
+          try studio.context.save()
+          studio.reloadAll()
+          studio.showOverlay("Deleted variant", symbol: "trash")
+        } catch {
+          studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+        }
+      }
+    } message: { post in
+      Text("Delete “\(post.destinationName)” from Composer? The draft and other posts will stay unchanged.")
     }
     .sheet(isPresented: $showPublishConfirmSheet) {
       PublishConfirmationSheet(
@@ -90,6 +116,12 @@ struct ComposerView: View {
         studio.showOverlay("Rendered video attached to \(selectedComposition?.destinationName ?? "post")", symbol: "film.stack")
       }
     }
+    .sheet(isPresented: $showMediaSheet) {
+      if let comp = selectedComposition { PostMediaSheet(composition: comp) }
+    }
+    .sheet(item: $choosingText) { field in
+      if let comp = selectedComposition { PostTextSheet(field: field, composition: comp) }
+    }
     .sheet(isPresented: $showAttachLiveURLSheet) {
       if let comp = selectedComposition {
         AttachLivePostSheet(destination: comp.destinationName) { url, remoteID in
@@ -109,6 +141,33 @@ struct ComposerView: View {
     }
   }
 
+  private func addVariant(_ step: WorkflowStepDefinition, alias: String) {
+    guard let draft = studio.activeDraft, let platform = step.branchPlatform else { return }
+    let post = PlatformComposition(draftID: draft.id, runID: studio.activeRun?.id, platform: platform,
+                                   caption: selectedComposition?.caption ?? draft.plainText)
+    // Give manual variants an independent key so rerunning a flow never overwrites them.
+    post.rewriteStepID = step.id
+    post.destinationAlias = alias.isEmpty ? (platform == .custom ? nil : platform.displayName) : alias
+    post.customPlatform = step.customPlatform
+    post.lastPresetID = step.presetID
+    post.manualWordLimit = step.wordLimit
+    post.rewriteTone = step.toneRaw
+    post.publishURL = step.publishURL
+    post.referenceList = selectedComposition?.referenceList
+    post.mediaAssetIDs = selectedComposition?.mediaAssetIDs ?? []
+    post.selectedForPublish = false
+    studio.context.insert(post)
+    do {
+      try studio.context.save()
+      studio.reloadAll()
+      selectedCompositionID = post.id
+      studio.showOverlay("Added \(post.destinationName). Run Rewrite to adapt the caption.", symbol: "plus.circle")
+    } catch {
+      studio.context.delete(post)
+      studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
   private var headerBar: some View {
     let summary = batchStatusSummary
     return HStack(spacing: 12) {
@@ -120,6 +179,16 @@ struct ComposerView: View {
           .foregroundStyle(.secondary)
       }
       Spacer()
+      ManagePlatformsButton()
+      Button("Add Variant", systemImage: "plus") {
+        let source = selectedComposition
+        var step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: source?.platform ?? .x,
+                                          presetID: source?.lastPresetID)
+        step.customPlatform = source?.customPlatform
+        step.publishURL = source?.publishURL
+        addingVariant = step
+      }
+      .disabled(studio.activeDraft == nil)
       Text("\(summary.ready) ready · \(summary.needAction) need action")
         .font(.caption.monospacedDigit())
         .foregroundStyle(.secondary)
@@ -141,7 +210,7 @@ struct ComposerView: View {
       } else if let run = studio.activeRun {
         Text("This run of \(run.workflowName) has no posts yet.")
       } else {
-        Text("Run a flow from the editor or create sample posts for this draft.")
+        Text("Add a variant above or run a flow from the editor.")
       }
     } actions: {
       if studio.activeDraft == nil {
@@ -175,7 +244,9 @@ struct ComposerView: View {
         let isBlocked = issues.contains { $0.severity == .blocker }
 
         HStack(alignment: .top, spacing: 8) {
-          if usesBrowser(comp) {
+          if comp.isManual {
+            Image(systemName: "doc.on.doc").help("Copy or export")
+          } else if usesBrowser(comp) {
             Image(systemName: "safari")
               .help("Share separately in your browser")
           } else {
@@ -193,7 +264,7 @@ struct ComposerView: View {
 
           VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
-              Image(systemName: comp.platform.symbolName)
+              Image(systemName: comp.destinationSymbol)
                 .font(.caption)
               Text(comp.destinationName)
                 .font(.callout.weight(.semibold))
@@ -214,7 +285,7 @@ struct ComposerView: View {
                 .font(.caption2)
                 .foregroundStyle(.orange)
             } else {
-              Text(usesBrowser(comp) ? "Share in browser" : "Direct · Ready")
+              Text(comp.isManual ? "Copy or export" : usesBrowser(comp) ? "Share in browser" : "Direct · Ready")
                 .font(.caption2)
                 .foregroundStyle(.green)
             }
@@ -222,6 +293,11 @@ struct ComposerView: View {
         }
         .padding(.vertical, 4)
         .tag(comp.id)
+        .contextMenu {
+          if let id = comp.rewriteStepID, studio.activeRun?.frozenSteps.contains(where: { $0.id == id }) != true {
+            Button("Delete Variant…", systemImage: "trash", role: .destructive) { deletingVariant = comp }
+          }
+        }
       }
       .listStyle(.inset)
     }
@@ -236,16 +312,17 @@ struct ComposerView: View {
       let issues = issuesFor(comp)
       let latestAttempt = studio.publishingService.fetchAttempts(for: comp.id).first { $0.accountID == account?.id }
       let platformAccounts = studio.accounts.filter { $0.platform == comp.platform }
+      let sources = studio.postSources(for: comp)
 
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
           // Account, Audience, and Independent Permission Badges
           HStack(spacing: 12) {
-            Label(comp.destinationName, systemImage: comp.platform.symbolName)
+            Label(comp.destinationName, systemImage: comp.destinationSymbol)
               .font(.title3.weight(.semibold))
 
             Spacer()
-            if !usesBrowser(comp) {
+            if !comp.isManual && !usesBrowser(comp) {
               Picker("Audience", selection: Binding(
                 get: { comp.visibility },
                 set: { val in
@@ -261,42 +338,47 @@ struct ComposerView: View {
             }
           }
 
-          HStack {
-            Picker("Account", selection: Binding(
-              get: { account?.id },
-              set: { newID in
-                if comp.platform == .x {
-                  directXAccounts[comp.id] = newID
-                  guard newID != nil else { return }
-                } else if comp.supportsBrowser {
-                  if newID == nil {
-                    browserModeCompositions.insert(comp.id)
-                    if comp.accountID != nil {
-                      comp.prepareForEdit()
-                      comp.accountID = nil
-                      try? studio.context.save()
+          if comp.isManual {
+            Label("Copy the caption or export the post with its media.", systemImage: "square.and.arrow.up")
+              .font(.callout).foregroundStyle(.secondary)
+          } else {
+            HStack {
+              Picker("Account", selection: Binding(
+                get: { account?.id },
+                set: { newID in
+                  if comp.platform == .x {
+                    directXAccounts[comp.id] = newID
+                    guard newID != nil else { return }
+                  } else if comp.supportsBrowser {
+                    if newID == nil {
+                      browserModeCompositions.insert(comp.id)
+                      if comp.accountID != nil {
+                        comp.prepareForEdit()
+                        comp.accountID = nil
+                        try? studio.context.save()
+                      }
+                      return
+                    } else {
+                      browserModeCompositions.remove(comp.id)
                     }
-                    return
-                  } else {
-                    browserModeCompositions.remove(comp.id)
                   }
+                  if let newID { selectAccount(newID, for: comp) }
                 }
-                if let newID { selectAccount(newID, for: comp) }
+              )) {
+                if comp.supportsBrowser {
+                  Text("Web browser").tag(nil as UUID?)
+                } else if account == nil {
+                  Text(platformAccounts.isEmpty ? "No connected account" : "Choose account…").tag(nil as UUID?)
+                }
+                ForEach(platformAccounts) { acct in
+                  Text(comp.platform == .x ? "\(acct.accountLabel) · Metered API" : acct.accountLabel).tag(Optional(acct.id))
+                }
               }
-            )) {
-              if comp.supportsBrowser {
-                Text("Web browser").tag(nil as UUID?)
-              } else if account == nil {
-                Text(platformAccounts.isEmpty ? "No connected account" : "Choose account…").tag(nil as UUID?)
+              .disabled(platformAccounts.isEmpty || comp.publishURL != nil)
+              .help(account?.accountLabel ?? (comp.supportsBrowser ? "Share in your browser without connecting an API account" : "Choose a publishing account"))
+              if platformAccounts.isEmpty && comp.publishURL == nil {
+                Button("Connect…") { studio.selectedDestination = .accounts }
               }
-              ForEach(platformAccounts) { acct in
-                Text(comp.platform == .x ? "\(acct.accountLabel) · Metered API" : acct.accountLabel).tag(Optional(acct.id))
-              }
-            }
-            .disabled(platformAccounts.isEmpty || comp.publishURL != nil)
-            .help(account?.accountLabel ?? (comp.supportsBrowser ? "Share in your browser without connecting an API account" : "Choose a publishing account"))
-            if platformAccounts.isEmpty && comp.publishURL == nil {
-              Button("Connect…") { studio.selectedDestination = .accounts }
             }
           }
 
@@ -358,9 +440,16 @@ struct ComposerView: View {
             .id(comp.id)
 
           // Title field for video platforms
-          if comp.platform == .youtube {
-            VStack(alignment: .leading, spacing: 4) {
-              Text("Video Title").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+          if comp.platform.usesTitle {
+            VStack(alignment: .leading, spacing: 6) {
+              HStack {
+                Text("Title").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(comp.title.count) / 100")
+                  .font(.caption2.monospacedDigit())
+                  .foregroundStyle(comp.title.count > 100 ? .red : .secondary)
+                if let sources { sourceButton(.title, for: comp, sources: sources) }
+              }
               TextField("YouTube video title", text: Binding(
                 get: { comp.title },
                 set: { comp.prepareForEdit(); comp.title = $0; try? studio.context.save() }
@@ -372,7 +461,7 @@ struct ComposerView: View {
           // Caption editor
           VStack(alignment: .leading, spacing: 6) {
             HStack {
-              Text(comp.platform == .youtube ? "Description" : "Caption")
+              Text(comp.platform.textLabel)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
               Spacer()
@@ -396,10 +485,12 @@ struct ComposerView: View {
                   .help("Word limit for Rewrite")
               }
               if let limit = comp.captionLimit {
-                Text("\(comp.caption.count) / \(limit)")
+                let count = comp.platform == .custom ? composedPreviewText(for: comp).count : comp.outputCaption.count
+                Text("\(count) / \(limit)")
                   .font(.caption2.monospacedDigit())
-                  .foregroundStyle(comp.caption.count > limit ? .red : .secondary)
+                  .foregroundStyle(count > limit ? .red : .secondary)
               }
+              if let sources { sourceButton(.text, for: comp, sources: sources) }
             }
 
             TextEditor(text: Binding(
@@ -411,52 +502,44 @@ struct ComposerView: View {
             .padding(8)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+
+            referenceOptions(for: comp)
           }
 
-          // Media from this run & library
+          // Attached media, in publishing order
           VStack(alignment: .leading, spacing: 8) {
+            let attached = studio.attachedMedia(for: comp)
             HStack {
-              Text("MEDIA FROM THIS RUN")
+              Text("Media")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
               Spacer()
               Button("Compose Video") { showComposeVideoSheet = true }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-              Button {
-                studio.importMediaFile()
-              } label: {
-                Label("Import Media", systemImage: "plus")
-              }
-              .buttonStyle(.bordered)
-              .controlSize(.small)
+              Button("Choose Media…", systemImage: "photo.on.rectangle") { showMediaSheet = true }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
-            if studio.mediaAssets.isEmpty {
-              Text("No generated or imported media yet. Import media or generate assets via a flow.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+            if attached.isEmpty {
+              Button { showMediaSheet = true } label: {
+                Text("Choose media from this run or your library")
+                  .font(.callout)
+                  .foregroundStyle(.secondary)
+                  .frame(maxWidth: .infinity, minHeight: 72)
+                  .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
             } else {
-              FlowWrapMediaTray(
-                assets: studio.mediaAssets,
-                attachedIDs: comp.mediaAssetIDs,
-                allCompositions: activeCompositions,
-                mediaActions: mediaActions
-              ) { asset in
+              AttachedMediaStrip(assets: attached, source: { mediaSource($0, sources: sources) },
+                                 preview: { previewVideo = $0 }, reorder: { ids in
                 comp.prepareForEdit()
-                var ids = comp.mediaAssetIDs
-                if ids.contains(asset.id) {
-                  ids.removeAll { $0 == asset.id }
-                } else {
-                  ids.append(asset.id)
-                }
                 comp.mediaAssetIDs = ids
                 try? studio.context.save()
                 studio.reloadAll()
-              }
+              }, actions: mediaActions)
             }
           }
         }
@@ -465,6 +548,22 @@ struct ComposerView: View {
     } else {
       ContentUnavailableView("Select a Destination", systemImage: "square.and.pencil")
     }
+  }
+
+  private func sourceButton(_ field: PostTextField, for comp: PlatformComposition,
+                            sources: (plan: PostPlan, outputs: RunOutputs)) -> some View {
+    let step = studio.postSource(of: field, in: comp, plan: sources.plan)
+      .flatMap { sources.outputs.text(of: $0.id) == nil ? nil : $0 }
+    let current = field == .title ? comp.title : comp.caption
+    let edited = step.map { studio.postText(from: $0, for: field, of: comp, sources: sources) != current } ?? false
+    return PostSourceButton(step: step, edited: edited) { choosingText = field }
+  }
+
+  /// Generated files share generic names, so name the step that made them.
+  private func mediaSource(_ asset: MediaAsset, sources: (plan: PostPlan, outputs: RunOutputs)?) -> String {
+    guard let outputs = sources?.outputs, asset.runID == outputs.run.id else { return asset.title }
+    return outputs.steps.first { outputs.media(madeBy: $0.id, kinds: [asset.id: asset.kind]).contains(asset.id) }?
+      .displayLabel ?? asset.title
   }
 
   private func attemptStatusCard(attempt: PublicationAttempt, composition: PlatformComposition, account: PublishingAccount?) -> some View {
@@ -487,7 +586,7 @@ struct ComposerView: View {
           Button("Check \(attempt.platform.displayName) Status") {
             guard let account else { return }
             Task {
-              let attached = studio.mediaAssets.filter { composition.mediaAssetIDs.contains($0.id) }
+              let attached = studio.attachedMedia(for: composition)
               _ = try? await studio.publishingService.verifyAttempt(
                 attempt,
                 composition: composition,
@@ -513,7 +612,7 @@ struct ComposerView: View {
           Button("Retry \(attempt.platform.displayName)") {
             guard let account else { return }
             Task {
-              let attached = studio.mediaAssets.filter { composition.mediaAssetIDs.contains($0.id) }
+              let attached = studio.attachedMedia(for: composition)
               _ = try? await studio.publishingService.retryRejectedAttempt(
                 attempt,
                 composition: composition,
@@ -547,7 +646,7 @@ struct ComposerView: View {
 
         if let comp = selectedComposition {
           let account = accountFor(comp)
-          let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+          let attached = studio.attachedMedia(for: comp)
           destinationPreviewCard(composition: comp, account: account, media: attached)
         }
 
@@ -590,11 +689,11 @@ struct ComposerView: View {
         Circle()
           .fill(Color.accentColor.opacity(0.2))
           .frame(width: 28, height: 28)
-          .overlay(Image(systemName: composition.platform.symbolName).font(.caption).foregroundStyle(Color.accentColor))
+          .overlay(Image(systemName: composition.destinationSymbol).font(.caption).foregroundStyle(Color.accentColor))
         VStack(alignment: .leading, spacing: 1) {
-          Text(usesBrowser(composition) ? composition.destinationName : account?.displayName ?? "Choose account")
+          Text(composition.isManual || usesBrowser(composition) ? composition.destinationName : account?.displayName ?? "Choose account")
             .font(.caption.weight(.semibold))
-          Text(usesBrowser(composition) ? "Browser account" : "\(account?.handle ?? composition.platform.displayName) · \(composition.visibility.displayName)")
+          Text(composition.isManual ? "Manual post" : usesBrowser(composition) ? "Browser account" : "\(account?.handle ?? composition.platform.displayName) · \(composition.visibility.displayName)")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
@@ -626,7 +725,7 @@ struct ComposerView: View {
             .foregroundStyle(.secondary)
         }
         if usesBrowser(composition) {
-          Label("Right-click media to copy & paste on \(composition.platform.displayName)", systemImage: "doc.on.doc")
+          Label("Right-click media to copy & paste on \(composition.destinationName)", systemImage: "doc.on.doc")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
@@ -723,7 +822,7 @@ struct ComposerView: View {
       Spacer()
 
       if let comp = selectedComposition, usesBrowser(comp) {
-        let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+        let attached = studio.attachedMedia(for: comp)
         let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(comp), hasMedia: !attached.isEmpty)
         Button {
           guard let plan else { return }
@@ -749,7 +848,7 @@ struct ComposerView: View {
         .disabled(plan == nil)
       }
 
-      if !selected.isEmpty || selectedComposition.map(usesBrowser) != true {
+      if !selected.isEmpty || (selectedComposition?.isManual != true && selectedComposition.map(usesBrowser) != true) {
         Button {
           showPublishConfirmSheet = true
         } label: {
@@ -765,6 +864,36 @@ struct ComposerView: View {
     .background(.bar)
   }
 
+  @ViewBuilder
+  private func referenceOptions(for comp: PlatformComposition) -> some View {
+    let list = studio.drafts.first { $0.id == comp.draftID }?.referenceListForPost
+    if list != nil || comp.referenceList != nil {
+      HStack {
+        Toggle("Include References", isOn: Binding(
+          get: { comp.referenceList != nil },
+          set: { setReferences($0 ? list : nil, for: comp) }
+        ))
+        .toggleStyle(.checkbox)
+        .help("Append source titles and web addresses to this post. Quotes and notes stay private.")
+        if let list, let saved = comp.referenceList, saved != list {
+          Button("Update from Draft") { setReferences(list, for: comp) }
+            .controlSize(.small)
+        }
+      }
+    }
+  }
+
+  private func setReferences(_ list: String?, for comp: PlatformComposition) {
+    comp.prepareForEdit()
+    comp.referenceList = list
+    do {
+      try studio.context.save()
+      studio.showOverlay(list == nil ? "References excluded" : "References included", symbol: "quote.opening")
+    } catch {
+      studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+    }
+  }
+
   private func exportComposition(_ comp: PlatformComposition) {
     let panel = NSOpenPanel()
     panel.canChooseFiles = false
@@ -773,7 +902,7 @@ struct ComposerView: View {
     panel.prompt = "Export Here"
     NSApp.activate()
     guard panel.runModal() == .OK, let folder = panel.url else { return }
-    let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+    let attached = studio.attachedMedia(for: comp)
     do {
       let exported = try studio.publishingService.exportForManualPublication(
         composition: comp,
@@ -781,7 +910,7 @@ struct ComposerView: View {
         destinationFolder: folder
       )
       NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(comp.caption, forType: .string)
+      NSPasteboard.general.setString(comp.outputCaption, forType: .string)
       studio.showOverlay("Exported to \(exported.lastPathComponent) & copied caption (not marked published)", symbol: "square.and.arrow.up")
     } catch {
       studio.showOverlay("Export failed: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
@@ -789,7 +918,7 @@ struct ComposerView: View {
   }
 
   private func accountFor(_ comp: PlatformComposition) -> PublishingAccount? {
-    if comp.publishURL != nil { return nil }
+    if comp.platform == .custom || comp.publishURL != nil { return nil }
     if comp.platform == .x {
       guard let id = directXAccounts[comp.id] else { return nil }
       return studio.accounts.first { $0.platform == .x && $0.id == id }
@@ -809,21 +938,24 @@ struct ComposerView: View {
 
   private func composedPreviewText(for comp: PlatformComposition) -> String {
     let snap = PlatformCompositionSnapshot(comp)
-    if comp.publishURL != nil { return BrowserSharePlan.composedText(for: snap) }
+    if comp.platform == .custom || comp.publishURL != nil { return BrowserSharePlan.composedText(for: snap) }
     switch comp.platform {
     case .x: return XPublishingConnector.composedText(for: snap)
     case .threads: return ThreadsPublishingConnector.composedText(for: snap)
     case .linkedin: return LinkedInPublishingConnector.composedText(for: snap)
     case .facebook: return FacebookPublishingConnector.composedText(for: snap)
     case .instagram: return InstagramPublishingConnector.composedText(for: snap)
-    default: return comp.caption
+    default: return snap.caption
     }
   }
 
   private func browserShareHelperNote(for comp: PlatformComposition) -> String {
-    let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+    let attached = studio.attachedMedia(for: comp)
     if let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(comp), hasMedia: !attached.isEmpty) {
       return plan.helperNote
+    }
+    if comp.platform == .custom, let limit = comp.captionLimit, composedPreviewText(for: comp).count > limit {
+      return "Browser sharing is available once the caption fits."
     }
     if comp.publishURL != nil { return "Invalid publishing URL. Edit this destination in Flows." }
     switch comp.platform {
@@ -843,7 +975,7 @@ struct ComposerView: View {
   }
 
   private func issuesFor(_ comp: PlatformComposition) -> [CompositionValidationIssue] {
-    let attached = studio.mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+    let attached = studio.attachedMedia(for: comp)
     return studio.publishingService.validate(
       composition: comp,
       mediaAssets: attached,
@@ -895,54 +1027,6 @@ struct ComposerView: View {
     try? studio.context.save()
     studio.reloadAll()
     studio.showOverlay("Created sample posts for this draft", symbol: "paperplane")
-  }
-}
-
-struct FlowWrapMediaTray<Actions: View>: View {
-  let assets: [MediaAsset]
-  let attachedIDs: [UUID]
-  let allCompositions: [PlatformComposition]
-  let mediaActions: (MediaAsset) -> Actions
-  let onToggle: (MediaAsset) -> Void
-
-  var body: some View {
-    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], spacing: 8) {
-      ForEach(assets) { asset in
-        let attached = attachedIDs.contains(asset.id)
-        let usage = allCompositions.filter { $0.mediaAssetIDs.contains(asset.id) }.count
-        Button {
-          onToggle(asset)
-        } label: {
-          HStack(spacing: 6) {
-            Image(systemName: attached ? "checkmark.circle.fill" : asset.kind.symbolName)
-              .foregroundStyle(attached ? Color.accentColor : .secondary)
-            Text(asset.title)
-              .font(.caption)
-              .lineLimit(1)
-            Spacer(minLength: 2)
-            if usage > 0 {
-              Text("\(usage)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-          }
-          .padding(.horizontal, 10)
-          .padding(.vertical, 7)
-          .background(attached ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-          .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(attached ? Color.accentColor : Color.secondary.opacity(0.25)))
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-          mediaActions(asset)
-          Divider()
-          Button {
-            onToggle(asset)
-          } label: {
-            Label(attached ? "Remove from Post" : "Attach to Post", systemImage: attached ? "minus.circle" : "plus.circle")
-          }
-        }
-      }
-    }
   }
 }
 
@@ -1019,7 +1103,7 @@ struct PublishConfirmationSheet: View {
                 Text(account.accountLabel).tag(Optional(account.id))
               }
             } label: {
-              Label(comp.destinationName, systemImage: comp.platform.symbolName)
+              Label(comp.destinationName, systemImage: comp.destinationSymbol)
                 .fontWeight(.semibold)
             }
             .disabled(options.isEmpty)
@@ -1109,14 +1193,18 @@ private struct CaptionRewriteToolbar: View {
 
   var body: some View {
     let presets = studio.workspace.rewritePresets(for: composition.platform,
-                                                  presetID: presetID ?? composition.lastPresetID)
+                                                  presetID: presetID ?? composition.lastPresetID, custom: composition.customPlatform)
     HStack(spacing: 8) {
       Text("Rewrite")
         .font(.caption.weight(.semibold))
         .foregroundStyle(.secondary)
       RewritePresetPickers(presets: presets, shared: false, selectPreset: { selection in
-        // X uses the selected format for manual captions even before a rewrite runs.
-        if composition.platform == .x && composition.publishURL == nil {
+        // Keep the counter in sync with the chosen format, even for manual edits.
+        if composition.platform == .custom {
+          toneRaw = nil
+          composition.rewriteTone = nil
+        }
+        if composition.platform == .custom || (composition.platform == .x && composition.publishURL == nil) {
           composition.lastPresetID = selection
           try? studio.context.save()
         } else {
@@ -1125,9 +1213,10 @@ private struct CaptionRewriteToolbar: View {
       }, toneRaw: $toneRaw)
         .labelsHidden()
         .frame(maxWidth: 190)
+        .disabled(rewriting)
       Button("Run") {
         guard let selected = presets.selected else { return }
-        let tone = toneRaw.flatMap(Tone.init(rawValue:)) ?? presets.defaultTone
+        let tone = toneRaw.flatMap(Tone.init(rawValue:))
         rewriting = true
         history = nil
         finalText = nil
@@ -1136,6 +1225,7 @@ private struct CaptionRewriteToolbar: View {
           rewriting = false
         }
       }
+      .onAppear { toneRaw = composition.rewriteTone }
       .disabled(presets.selected == nil || rewriting)
       .buttonStyle(.bordered)
       if let history {

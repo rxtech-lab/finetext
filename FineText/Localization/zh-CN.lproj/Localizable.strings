@@ -559,3 +559,16 @@
 "newPickerDetail" = "无需返回草稿页面，就能选择要处理的草稿。";
 "newPickerOpen" = "在流程、编辑器、媒体库、已发布或数据分析中点按草稿名称，即可搜索草稿。";
 "newPickerAll" = "选择 All Drafts，查看所有草稿的媒体或数据。";
+
+"platformIcon" = "图标";
+"platformLimit" = "字符上限";
+"platformUnlimited" = "不限";
+"platformInherit" = "使用平台默认值";
+"platformInvalidLimit" = "请输入正整数或留空。";
+"platformVariants" = "变体";
+"platformAddVariant" = "添加变体";
+"platformEditVariant" = "编辑变体";
+"platformDeleteVariant" = "删除变体";
+"platformVariantName" = "变体名称";
+"platformVariantHint" = "变体沿用平台图标和指令。可补充指令或更改语气与字符上限。";
+"platformVariantDuplicate" = "请使用不同的变体名称。";
