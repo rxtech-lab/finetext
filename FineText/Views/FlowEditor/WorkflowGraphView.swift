@@ -1,6 +1,13 @@
 import SwiftUI
 
-/// Groups consecutive steps into jobs, leaving the fan-out visible even on a narrow canvas.
+/// Display metadata shared by the saved graph and editor.
+struct GraphStep {
+  let definition: WorkflowStepDefinition
+  let number: Int?
+  let skippedInput: StepKind?
+}
+
+/// Group consecutive steps into jobs, with parallel outputs arranged in rows.
 struct WorkflowGraphView<StepContent: View>: View {
   let steps: [WorkflowStepDefinition]
   typealias Branch = WorkflowGraphBuilder.Branch
@@ -12,7 +19,7 @@ struct WorkflowGraphView<StepContent: View>: View {
   var editContent: ((Branch) -> Void)? = nil
   var addPlatform: (() -> Void)? = nil
   var deleteBranch: ((Branch) -> Void)? = nil
-  @ViewBuilder let stepContent: (WorkflowStepDefinition) -> StepContent
+  @ViewBuilder let stepContent: (GraphStep) -> StepContent
 
   var body: some View {
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
@@ -22,8 +29,13 @@ struct WorkflowGraphView<StepContent: View>: View {
     // on the split in parallel with platform jobs, not upstream of them.
     let tail = splitIndex.map { Array(shared.dropFirst($0 + 1)) } ?? []
 
-    let edges = WorkflowGraphBuilder.deriveEdges(from: steps)
+    let links = GraphLinks(steps: steps)
     let nodes = cards(prefix: prefix, split: splitIndex.map { shared[$0] }, tail: tail)
+    // A nil output represents the legacy "After split" card.
+    let outputs: [Branch?] = (tail.isEmpty ? [] : [nil]) + branches
+    let parallel = outputs.count > 1
+    // Give long jobs room for subtitles. Short jobs can fit three abreast beside the inspector.
+    let cardMinimum: CGFloat = branches.contains { $0.steps.count > 4 } ? 240 : 192
 
     GeometryReader { viewport in
       let compact = viewport.size.width < 750
@@ -31,46 +43,54 @@ struct WorkflowGraphView<StepContent: View>: View {
       let splitWidth: CGFloat = compact ? 142 : 178
       let inputGap: CGFloat = compact ? 26 : 34
       let outputGap: CGFloat = compact ? 44 : 60
-      let available = viewport.size.width - 2 * inset - outputGap
+      let available = viewport.size.width - 2 * inset
       let minimumWidth: CGFloat = addStep == nil ? 168 : 198
-      let jobWidth = min(308, max(minimumWidth, (available - (splitIndex == nil ? 0 : splitWidth + inputGap)) / 2))
-      ScrollView([.horizontal, .vertical]) {
-        HStack(spacing: 0) {
-          job(title: "Shared steps", icon: "square.stack", steps: prefix, branch: nil, node: .shared, edges: edges)
-            .frame(width: jobWidth)
-            .graphAnchor(.shared)
+      let inlineWidth = (available - outputGap - (splitIndex == nil ? 0 : splitWidth + inputGap)) / 2
+      let gap: CGFloat = 24
+      let gutter: CGFloat = CGFloat(outputs.count) * (cardMinimum + gap) > available + gap && outputs.count > 2 ? 16 : 0
+      let rowWidth = available - 2 * gutter
+      let capacity = Int((rowWidth + gap) / (cardMinimum + gap))
+      let columns = parallel ? min(outputs.count, max(2, capacity)) : 1
+      let columnWidth = (rowWidth + gap) / CGFloat(columns) - gap
+      let jobWidth = min(308, parallel ? max(cardMinimum, columnWidth) : max(minimumWidth, inlineWidth))
+      let layout = parallel ? AnyLayout(VStackLayout(spacing: 44)) : AnyLayout(HStackLayout(spacing: outputGap))
 
-          if let splitIndex {
-            stepContent(shared[splitIndex])
-              .frame(width: splitWidth)
-              .graphAnchor(.split)
-              .padding(.leading, inputGap)
+      ScrollView([.horizontal, .vertical]) {
+        layout {
+          HStack(spacing: inputGap) {
+            job(title: "Shared steps", icon: "square.stack", steps: prefix, branch: nil, node: .shared, links: links)
+              .frame(width: parallel ? 308 : jobWidth)
+              .graphAnchor(.shared)
+
+            if let splitIndex {
+              stepContent(links.row(shared[splitIndex], number: nil))
+                .frame(width: splitWidth)
+                .graphAnchor(.split)
+            }
           }
 
-          if !branches.isEmpty || !tail.isEmpty {
-            VStack(spacing: 20) {
-              if !tail.isEmpty {
-                job(title: "After split", icon: "arrow.right", steps: tail, branch: nil,
-                    node: .continuation, edges: edges, canAdd: false)
-                  .frame(width: jobWidth)
-                  .graphAnchor(.continuation)
-              }
-              ForEach(branches) { branch in
-                job(
-                  title: branch.title, icon: branch.symbol,
-                  steps: branch.steps, branch: branch, node: .branch(branch.id), edges: edges
-                )
-                .frame(width: jobWidth)
-                .graphAnchor(.branch(branch.id))
+          if !outputs.isEmpty {
+            VStack(alignment: .leading, spacing: 44) {
+              ForEach(Array(stride(from: 0, to: outputs.count, by: columns)), id: \.self) { start in
+                HStack(alignment: .top, spacing: gap) {
+                  ForEach(start..<min(start + columns, outputs.count), id: \.self) { index in
+                    let branch = outputs[index]
+                    let node = branch.map { GraphNode.branch($0.id) } ?? .continuation
+                    job(title: branch?.title ?? "After split", icon: branch?.symbol ?? "arrow.right",
+                        steps: branch?.steps ?? tail, branch: branch, node: node, links: links, canAdd: branch != nil)
+                      .frame(width: jobWidth)
+                      .graphAnchor(node)
+                  }
+                }
               }
             }
-            .padding(.leading, outputGap)
           }
         }
+        .padding(.horizontal, gutter)
         .backgroundPreferenceValue(GraphAnchors.self) { anchors in
           GeometryReader { geometry in
-            GraphConnections(nodes: nodes, edges: edges, selectedID: selectedStepID,
-                             frames: anchors.mapValues { geometry[$0] })
+            GraphConnections(nodes: nodes, inputs: links.inputs, parallel: parallel, selectedID: selectedStepID,
+                             frames: anchors.mapValues { geometry[$0] }).equatable()
           }
         }
         .padding(inset)
@@ -130,7 +150,7 @@ struct WorkflowGraphView<StepContent: View>: View {
 
   private func job(
     title: String, icon: String, steps: [WorkflowStepDefinition],
-    branch: Branch?, node: GraphNode, edges: [WorkflowEdge], canAdd: Bool = true
+    branch: Branch?, node: GraphNode, links: GraphLinks, canAdd: Bool = true
   ) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 8) {
@@ -199,8 +219,8 @@ struct WorkflowGraphView<StepContent: View>: View {
       Divider()
       // Leave room between numbers for arrows, and beside them for the side track.
       VStack(spacing: 8) {
-        ForEach(steps) { step in
-          stepContent(step)
+        ForEach(steps.enumerated(), id: \.element.id) { index, step in
+          stepContent(links.row(step, number: index + 1))
         }
         if steps.isEmpty {
           if canAdd, let addStep {
@@ -227,14 +247,40 @@ struct WorkflowGraphView<StepContent: View>: View {
     }
     .overlayPreferenceValue(GraphAnchors.self) { anchors in
       GeometryReader { geometry in
-        StepConnections(steps: steps, node: node, edges: edges, selectedID: selectedStepID,
-                        frames: anchors.mapValues { geometry[$0] })
+        StepConnections(ids: steps.map(\.id), node: node, inputs: links.inputs, selectedID: selectedStepID,
+                        frames: anchors.mapValues { geometry[$0] }).equatable()
       }
     }
     .background(Color(nsColor: .controlBackgroundColor))
     .clipShape(RoundedRectangle(cornerRadius: 12))
     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.32)))
     .shadow(color: .black.opacity(0.06), radius: 3, y: 2)
+  }
+}
+
+/// Resolve dependency and display order once, including steps that start from the split or draft.
+private struct GraphLinks {
+  let inputs: [UUID: UUID]
+  let skippedInputs: [UUID: StepKind]
+
+  init(steps: [WorkflowStepDefinition]) {
+    let inputs = Dictionary(WorkflowGraphBuilder.deriveEdges(from: steps).map { ($0.toStepID, $0.fromStepID) },
+                            uniquingKeysWith: { first, _ in first })
+    self.inputs = inputs
+    var skipped: [UUID: StepKind] = [:]
+    if steps.contains(where: { !$0.usesPreviousOutput }) {
+      let kinds = Dictionary(steps.map { ($0.id, $0.kind) }, uniquingKeysWith: { first, _ in first })
+      for edge in WorkflowGraphBuilder.deriveEdges(from: steps, orderOnly: true) {
+        if let input = inputs[edge.toStepID], input != edge.fromStepID {
+          skipped[edge.toStepID] = kinds[input]
+        }
+      }
+    }
+    skippedInputs = skipped
+  }
+
+  func row(_ step: WorkflowStepDefinition, number: Int?) -> GraphStep {
+    GraphStep(definition: step, number: number, skippedInput: step.usesPreviousOutput ? nil : skippedInputs[step.id])
   }
 }
 
@@ -310,10 +356,10 @@ private struct GraphLines {
 }
 
 /// Links steps inside a card. A step that skips the previous one is fed by the side track.
-private struct StepConnections: View {
-  let steps: [WorkflowStepDefinition]
+private struct StepConnections: View, Equatable {
+  let ids: [UUID]
   let node: GraphNode
-  let edges: [WorkflowEdge]
+  let inputs: [UUID: UUID]
   let selectedID: UUID?
   let frames: [GraphNode: CGRect]
 
@@ -322,14 +368,14 @@ private struct StepConnections: View {
       var drawing = GraphLines()
       let track: CGFloat = 8
       let top = (frames[.header(node)]?.maxY ?? 0) + 1
-      for (index, step) in steps.enumerated() {
-        guard let frame = frames[.step(step.id)],
-              let source = edges.first(where: { $0.toStepID == step.id })?.fromStepID else { continue }
-        let highlighted = selectedID == step.id || selectedID == source
-        let input = steps.contains { $0.id == source } ? frames[.step(source)] : nil
+      for (index, id) in ids.enumerated() {
+        guard let frame = frames[.step(id)],
+              let source = inputs[id] else { continue }
+        let highlighted = selectedID == id || selectedID == source
+        let input = frames[.step(source)]
         if index == 0 {
           drawing.add([CGPoint(x: frame.midX, y: top), CGPoint(x: frame.midX, y: frame.minY - 1)], highlighted: highlighted)
-        } else if let input, steps[index - 1].id == source {
+        } else if let input, ids[index - 1] == source {
           drawing.add([CGPoint(x: frame.midX, y: input.maxY + 1), CGPoint(x: frame.midX, y: frame.minY - 1)],
                       highlighted: highlighted)
         } else {
@@ -347,10 +393,11 @@ private struct StepConnections: View {
 }
 
 /// Links cards. Measured after layout so connectors follow edits and wrapped titles.
-private struct GraphConnections: View {
+private struct GraphConnections: View, Equatable {
   /// The card that holds each step.
   let nodes: [UUID: GraphNode]
-  let edges: [WorkflowEdge]
+  let inputs: [UUID: UUID]
+  let parallel: Bool
   let selectedID: UUID?
   let frames: [GraphNode: CGRect]
 
@@ -358,13 +405,13 @@ private struct GraphConnections: View {
     Canvas { context, _ in
       var drawing = GraphLines()
       var reached = Set<GraphNode>()
-      for edge in edges {
-        guard let from = nodes[edge.fromStepID], let to = nodes[edge.toStepID], from != to,
+      for (destination, input) in inputs {
+        guard let from = nodes[input], let to = nodes[destination], from != to,
               let source = frames[from], let target = frames[to] else { continue }
+        let highlighted = selectedID == input || selectedID == destination
         reached.insert(to)
-        // Leave from the step that supplies the input, not the middle of its card.
-        connect(source, exitY: frames[.step(edge.fromStepID)]?.midY ?? source.midY, to: target, node: to,
-                highlighted: selectedID == edge.fromStepID || selectedID == edge.toStepID, in: &drawing)
+        connect(source, exitY: frames[.step(input)]?.midY ?? source.midY, to: target, node: to,
+                highlighted: highlighted, in: &drawing)
       }
       // Empty cards have no step to link yet, but still belong to the flow.
       if let shared = frames[.shared] {
@@ -386,12 +433,39 @@ private struct GraphConnections: View {
 
   private func connect(_ source: CGRect, exitY: CGFloat, to target: CGRect, node: GraphNode,
                        highlighted: Bool, in drawing: inout GraphLines) {
+    if parallel, node != .split, let shared = frames[.shared] {
+      // Run the split through the space above each row, using the left gutter to reach later rows.
+      let rail = target.minY - 22
+      let end = CGPoint(x: target.midX, y: target.minY - 1)
+      let firstRail = shared.maxY + 22
+      var path: [CGPoint]
+      let entryY: CGFloat
+      if source.minY > shared.maxY {
+        // A platform-specific preparation card feeds sibling posts from its right edge.
+        let side = source.maxX + 12
+        let y = source.minY - 12
+        path = [CGPoint(x: source.maxX, y: exitY), CGPoint(x: side, y: exitY), CGPoint(x: side, y: y)]
+        if target.minY > source.maxY {
+          path += [CGPoint(x: 8, y: y), CGPoint(x: 8, y: rail)]
+          entryY = rail
+        } else {
+          entryY = y
+        }
+      } else {
+        entryY = rail
+        path = [CGPoint(x: source.midX, y: source.maxY), CGPoint(x: source.midX, y: firstRail)]
+        if rail > firstRail + 1 {
+          path += [CGPoint(x: 8, y: firstRail), CGPoint(x: 8, y: rail)]
+        }
+      }
+      path += [CGPoint(x: end.x, y: entryY), end]
+      drawing.add(path, highlighted: highlighted, port: true)
+      return
+    }
     let end = CGPoint(x: target.minX - 1, y: frames[.header(node)]?.midY ?? target.midY)
-    // Sibling posts sit in the same column as the platform card that feeds them.
-    let sibling = source.maxX > target.minX
-    let start = CGPoint(x: sibling ? source.minX : source.maxX, y: exitY)
-    let turn = sibling ? start.x - 14 : (start.x + end.x) / 2
-    drawing.add(abs(start.y - end.y) < 1 && !sibling ? [start, end] :
+    let start = CGPoint(x: source.maxX, y: exitY)
+    let turn = (start.x + end.x) / 2
+    drawing.add(abs(start.y - end.y) < 1 ? [start, end] :
                   [start, CGPoint(x: turn, y: start.y), CGPoint(x: turn, y: end.y), end],
                 highlighted: highlighted, port: true)
   }

@@ -15,6 +15,7 @@ extension Workspace {
 @MainActor @Observable final class StudioController {
   let context: ModelContext
   let workspace: Workspace
+  var preferences: Preferences { workspace.preferences }
   let autosave: DraftAutosave
   private(set) var storageHealth: StorageHealth
   let filmStudio: FilmStudioClient
@@ -668,7 +669,7 @@ extension Workspace {
   func pauseActiveRun() {
     guard isExecutingFlow, !isStoppingFlow else { return }
     workflowEngine.isPaused = true
-    showOverlay("Pausing after the current step…", symbol: "pause.circle")
+    showOverlay("Pausing when running steps finish…", symbol: "pause.circle")
   }
 
   func stopFlow() {

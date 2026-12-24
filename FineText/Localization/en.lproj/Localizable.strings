@@ -67,6 +67,9 @@
 "humanizer" = "Humanizer";
 "defaultTonePerPlatform" = "Default tone per platform";
 "images" = "Images";
+"flows" = "Flows";
+"maxParallelSteps" = "Maximum parallel steps";
+"parallelStepsHint" = "Independent steps in a flow can run at the same time. Set to 1 to run one step at a time.";
 "quickSaveFolder" = "Quick save folder";
 "updates" = "Updates";
 "automaticallyCheckForUpdates" = "Automatically check for updates";

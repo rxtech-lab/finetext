@@ -30,8 +30,6 @@ struct FlowsView: View {
   @State private var pendingDeleteBranch: WorkflowGraphBuilder.Branch?
   @State private var showInspector = true
   @State private var inspectorTab: StepInspectorTab = .setup
-  @State private var hoveredStepID: UUID?
-  @State private var dropTargetID: UUID?
   @State private var pendingSavedRerun: WorkflowStepDefinition?
   @State private var viewingChat: AgentActivity.Key?
 
@@ -72,6 +70,9 @@ struct FlowsView: View {
     }
     .onAppear { loadStepsFromSelectedWorkflow() }
     .onChange(of: studio.selectedWorkflow?.id) { loadStepsFromSelectedWorkflow() }
+    .onChange(of: studio.selectedWorkflow?.currentVersionNumber) {
+      if !hasUnsavedChanges { loadStepsFromSelectedWorkflow() }
+    }
     .sheet(isPresented: $showCreateFlowSheet) {
       CreateFlowSheet { name, summary, platforms, custom, translateFirst, lang in
         _ = studio.createWorkflow(name: name, summary: summary, platforms: platforms, customChoices: custom, translateBeforeSplit: translateFirst, languageCode: lang)
@@ -349,7 +350,7 @@ struct FlowsView: View {
         if let run, studio.executingRun?.id == run.id {
           Button("Pause", systemImage: "pause.fill") { studio.pauseActiveRun() }
             .disabled(studio.isStoppingFlow)
-            .help("Pause after the current step")
+            .help("Pause when running steps finish")
         } else if let run, pendingExtension == nil, [.paused, .stopped, .failed, .interrupted].contains(run.status) {
           Button("Resume", systemImage: "play.fill") {
             Task { await studio.resumeRun(run) }
@@ -431,10 +432,11 @@ struct FlowsView: View {
         VStack(spacing: 0) {
           savedFlowHeader(wf)
           Divider()
-          WorkflowGraphView(steps: steps, branches: branches, addStep: nil) { step in
+          WorkflowGraphView(steps: steps, branches: branches, addStep: nil) { row in
+            let step = row.definition
             HStack(spacing: 4) {
-              if let number = stepNumber(step, branches: branches, in: steps) { StepNumber(step: step, number: number) }
-              stepLabel(step, branches: branches, in: steps)
+              if let number = row.number { StepNumber(step: step, number: number) }
+              stepLabel(row, branches: branches, in: steps)
             }
               .padding(.horizontal, 8)
               .background {
@@ -533,8 +535,8 @@ struct FlowsView: View {
         let branches = editorBranches
         WorkflowGraphView(steps: draftSteps, branches: branches, selectedStepID: studio.selectedStepID, addStep: addStep,
                           editDestination: editDestination, editContent: { contentEditor = $0 }, addPlatform: addPlatform,
-                          deleteBranch: { pendingDeleteBranch = $0 }) { step in
-          stepNode(step, branches: branches)
+                          deleteBranch: { pendingDeleteBranch = $0 }) { row in
+          stepNode(row, branches: branches)
         }
 
         Divider()
@@ -655,8 +657,9 @@ struct FlowsView: View {
     return stepNumber(step, branches: branches, in: draftSteps).map { "\(card) · Step \($0)" } ?? card
   }
 
-  private func stepLabel(_ step: WorkflowStepDefinition, branches: [WorkflowGraphBuilder.Branch],
+  private func stepLabel(_ row: GraphStep, branches: [WorkflowGraphBuilder.Branch],
                          in steps: [WorkflowStepDefinition], result: StepResult? = nil) -> some View {
+    let step = row.definition
     let split = step.kind == .splitByPlatform
     return HStack(spacing: 8) {
       Image(systemName: result?.state.symbolName ?? step.kind.symbolName)
@@ -733,15 +736,11 @@ struct FlowsView: View {
             .lineLimit(1)
             .truncationMode(.middle)
         }
-        if !step.usesPreviousOutput {
-          let connections = WorkflowGraphBuilder.connections(for: step, in: steps)
-          if connections.skipsPrevious {
-            Label("From \(connections.input?.kind == .splitByPlatform ? "split" : "draft")",
-                  systemImage: "arrow.turn.down.right")
-              .font(.caption)
-              .foregroundStyle(Color.accentColor)
-              .lineLimit(1)
-          }
+        if let input = row.skippedInput {
+          Label("From \(input == .splitByPlatform ? "split" : "draft")", systemImage: "arrow.turn.down.right")
+            .font(.caption)
+            .foregroundStyle(Color.accentColor)
+            .lineLimit(1)
         }
       }
       Spacer(minLength: 0)
@@ -751,76 +750,62 @@ struct FlowsView: View {
     .contentShape(Rectangle())
   }
 
-  private func stepNode(_ step: WorkflowStepDefinition, branches: [WorkflowGraphBuilder.Branch]) -> some View {
+  private func stepNode(_ row: GraphStep, branches: [WorkflowGraphBuilder.Branch]) -> some View {
+    let step = row.definition
     let selected = studio.selectedStepID == step.id
-    let hovered = hoveredStepID == step.id
     let split = step.kind == .splitByPlatform
     let result = editorRun?.result(for: step.id)
     let shape = RoundedRectangle(cornerRadius: split ? 12 : 7)
     let movable = WorkflowGraphBuilder.movableSteps(for: step, in: draftSteps)
     let canMove = movable.count > 1 && movable.contains(step) && !studio.isExecutingFlow
-    return HStack(spacing: 4) {
-      if let position = stepNumber(step, branches: branches, in: draftSteps) {
-        let number = StepNumber(step: step, number: position)
-        if canMove {
-          number
-            .overlay {
-              if hovered {
-                Image(systemName: "line.3.horizontal")
-                  .font(.caption)
-                  .frame(width: 20, height: 22)
-                  .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+    return InteractiveStep(canMove: canMove, move: { moveStep($0, to: step) }) { hovered in
+      HStack(spacing: 4) {
+        if let position = row.number {
+          let number = StepNumber(step: step, number: position)
+          if canMove {
+            number
+              .overlay {
+                if hovered {
+                  Image(systemName: "line.3.horizontal")
+                    .font(.caption)
+                    .frame(width: 20, height: 22)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                }
               }
-            }
-            .draggable(step.id.uuidString) { Label(step.displayLabel, systemImage: step.kind.symbolName).padding(8) }
-            .help("Drag to reorder step \(position)")
-        } else {
-          number
+              .draggable(step.id.uuidString) { Label(step.displayLabel, systemImage: step.kind.symbolName).padding(8) }
+              .help("Drag to reorder step \(position)")
+          } else {
+            number
+          }
         }
-      }
-      Button {
-        inspect(step)
-      } label: {
-        stepLabel(step, branches: branches, in: draftSteps, result: result)
-      }
-      .buttonStyle(.plain)
-      .accessibilityValue(result?.state.displayName ?? "")
+        Button {
+          inspect(step)
+        } label: {
+          stepLabel(row, branches: branches, in: draftSteps, result: result)
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(result?.state.displayName ?? "")
 
-      Menu {
-        stepActions(step)
-      } label: {
-        Image(systemName: "ellipsis")
-          .frame(width: 18, height: 20)
+        Menu {
+          stepActions(step)
+        } label: {
+          Image(systemName: "ellipsis")
+            .frame(width: 18, height: 20)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .opacity(hovered || selected || split ? 1 : 0.45)
+        .help("Actions for \(step.displayLabel)")
+        .accessibilityLabel("Actions for \(step.displayLabel)")
       }
-      .menuStyle(.borderlessButton)
-      .menuIndicator(.hidden)
-      .fixedSize()
-      .opacity(hovered || selected || split ? 1 : 0.45)
-      .help("Actions for \(step.displayLabel)")
-      .accessibilityLabel("Actions for \(step.displayLabel)")
-    }
-    .padding(.horizontal, 8)
-    .background {
-      if split { shape.fill(Color(nsColor: .controlBackgroundColor)) }
-      shape.fill(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(hovered ? 0.1 : 0))
-    }
-    .overlay(shape.strokeBorder(selected ? Color.accentColor : .secondary.opacity(split ? 0.38 : 0), lineWidth: selected ? 1.5 : 1))
-    .contentShape(shape)
-    .overlay {
-      if dropTargetID == step.id && canMove {
-        shape.strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+      .padding(.horizontal, 8)
+      .background {
+        if split { shape.fill(Color(nsColor: .controlBackgroundColor)) }
+        shape.fill(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(hovered ? 0.1 : 0))
       }
-    }
-    .dropDestination(for: String.self) { items, _ in
-      guard canMove, let item = items.first, let id = UUID(uuidString: item) else { return false }
-      return moveStep(id, to: step)
-    } isTargeted: { targeted in
-      if targeted { dropTargetID = step.id }
-      else if dropTargetID == step.id { dropTargetID = nil }
-    }
-    .onHover { inside in
-      if inside { hoveredStepID = step.id }
-      else if hoveredStepID == step.id { hoveredStepID = nil }
+      .overlay(shape.strokeBorder(selected ? Color.accentColor : .secondary.opacity(split ? 0.38 : 0), lineWidth: selected ? 1.5 : 1))
+      .contentShape(shape)
     }
     .contextMenu { stepActions(step) }
     .help(result.map { "\(step.displayLabel) · \($0.state.displayName)" } ?? step.displayLabel)
@@ -1612,6 +1597,30 @@ struct FlowsView: View {
       studio.selectedStepID = group.first?.id ?? orderedSteps(in: nil).first?.id
     }
     _ = saveChanges()
+  }
+}
+
+/// Scrolling moves rows under the pointer. Keep that feedback local to the affected rows.
+private struct InteractiveStep<Content: View>: View {
+  let canMove: Bool
+  let move: (UUID) -> Bool
+  @ViewBuilder let content: (Bool) -> Content
+  @State private var hovered = false
+  @State private var targeted = false
+
+  var body: some View {
+    content(hovered)
+      .overlay {
+        if targeted && canMove {
+          RoundedRectangle(cornerRadius: 7)
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+        }
+      }
+      .dropDestination(for: String.self) { items, _ in
+        guard canMove, let item = items.first, let id = UUID(uuidString: item) else { return false }
+        return move(id)
+      } isTargeted: { targeted = $0 }
+      .onHover { hovered = $0 }
   }
 }
 

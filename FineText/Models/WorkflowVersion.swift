@@ -885,7 +885,11 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
   }
 
   var steps: [WorkflowStepDefinition] {
-    get { (try? JSONDecoder().decode([WorkflowStepDefinition].self, from: stepsData)) ?? [] }
+    get {
+      var decoded = (try? JSONDecoder().decode([WorkflowStepDefinition].self, from: stepsData)) ?? []
+      WorkflowGraphBuilder.resolvePostParts(in: &decoded)
+      return decoded
+    }
     set {
       stepsData = (try? JSONEncoder().encode(newValue)) ?? Data()
       edgesData = (try? JSONEncoder().encode(WorkflowGraphBuilder.deriveEdges(from: newValue))) ?? Data()
@@ -893,7 +897,13 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
   }
 
   var edges: [WorkflowEdge] {
-    get { (try? JSONDecoder().decode([WorkflowEdge].self, from: edgesData)) ?? [] }
+    get {
+      var decoded = (try? JSONDecoder().decode([WorkflowStepDefinition].self, from: stepsData)) ?? []
+      if WorkflowGraphBuilder.resolvePostParts(in: &decoded) {
+        return WorkflowGraphBuilder.deriveEdges(from: decoded)
+      }
+      return (try? JSONDecoder().decode([WorkflowEdge].self, from: edgesData)) ?? []
+    }
     set { edgesData = (try? JSONEncoder().encode(newValue)) ?? Data() }
   }
 
@@ -976,8 +986,32 @@ enum WorkflowGraphBuilder {
     return remaining
   }
 
-  /// Unnamed legacy pipelines stay sequential. Once a rewrite is named, each rewrite
-  /// starts a separate post. Steps before the first rewrite feed all of them.
+  /// Older agents wrote localized title + description + compose sequences without
+  /// marking their rewrites as parts of the post. Resolve these on a copy so opening
+  /// a saved version never writes to the store. Explicitly separate posts win.
+  @discardableResult
+  static func resolvePostParts(in steps: inout [WorkflowStepDefinition]) -> Bool {
+    guard steps.contains(where: { $0.branchPlatform == .youtube && $0.alias != nil }) else { return false }
+    let lane = steps.indices.filter { steps[$0].branchPlatform == .youtube }
+      .sorted { steps[$0].orderIndex < steps[$1].orderIndex }
+    var changed = false
+    for offset in lane.indices.dropFirst(2) where steps[lane[offset]].kind == .compose {
+      let title = lane[offset - 2], description = lane[offset - 1]
+      guard steps[title].kind == .rewrite, steps[title].presetID == "youtubeTitle",
+            steps[description].kind == .rewrite, steps[description].presetID == "youtubeDescription",
+            steps[title].targetLanguageCode == steps[description].targetLanguageCode,
+            steps[title].alias == nil, steps[description].alias == nil,
+            steps[title].isPostPart != false, steps[description].isPostPart != false else { continue }
+      for index in [title, description] where steps[index].isPostPart == nil {
+        steps[index].isPostPart = true
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /// Unnamed legacy pipelines stay sequential. Only a post's primary rewrite
+  /// starts a new destination. Preparation before the first post can be shared.
   struct Destination {
     let rewriteID: UUID?
     let steps: [WorkflowStepDefinition]
@@ -1005,10 +1039,21 @@ enum WorkflowGraphBuilder {
       return [Destination(rewriteID: nil, steps: branch, platformAlias: name)]
     }
     let starts = branch.indices.filter { branch[$0].startsPost }
-    let prefix = branch.prefix(starts[0])
-    return zip(starts, starts.dropFirst() + [branch.endIndex]).map { start, end in
-      Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]), sharesPrefix: starts.count > 1)
+    var prefix = branch.prefix(starts[0])
+    var posts: [Destination] = []
+    // A finished, unnamed YouTube post before the named posts owns its video.
+    // Sharing it would feed the original video into every short.
+    if platform == .youtube, prefix.contains(where: { $0.kind == .compose }),
+       prefix.contains(where: { $0.isPostPart == true && $0.presetID == "youtubeDescription" }) {
+      let name = steps.first { $0.kind == .splitByPlatform }?.platformAliases?[platform.rawValue]
+      posts.append(Destination(rewriteID: nil, steps: Array(prefix), platformAlias: name))
+      prefix = []
     }
+    for (start, end) in zip(starts, starts.dropFirst() + [branch.endIndex]) {
+      posts.append(Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]),
+                               sharesPrefix: starts.count > 1))
+    }
+    return posts
   }
 
   /// A graph card owns each editable step exactly once, even when several
@@ -1037,7 +1082,7 @@ enum WorkflowGraphBuilder {
     platforms.flatMap { platform -> [Branch] in
       let posts = destinations(for: platform, in: steps)
       var cards: [Branch] = []
-      if let first = posts.first, posts.count > 1 {
+      if let first = posts.first, first.rewriteID != nil, posts.count > 1 {
         let prefix = first.steps.prefix { $0.id != first.rewriteID }
         if !prefix.isEmpty {
           cards.append(Branch(id: .init(platform: platform, rewriteID: nil), steps: Array(prefix), isPrefix: true))

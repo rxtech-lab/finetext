@@ -111,9 +111,27 @@ extension WorkflowGraphBuilder {
   static func postPlan(for destination: Destination, platform: PublishingPlatform,
                        in steps: [WorkflowStepDefinition]) -> PostPlan {
     let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
-    let content = destination.publishingSteps.last { $0.postContent != nil }?.postContent
-      ?? shared.first { $0.kind == .splitByPlatform }?.platformContent?[platform.rawValue]
-    return PostPlan(destination: destination, content: content ?? PostContent(), steps: shared + destination.steps)
+    let local = destination.publishingSteps.last { $0.postContent != nil }?.postContent
+    var content = local ?? shared.first { $0.kind == .splitByPlatform }?.platformContent?[platform.rawValue] ?? PostContent()
+    let path = shared + destination.steps
+    if platform == .youtube, local == nil {
+      // A split may select the original video's localized fields. Resolve the
+      // corresponding language on this post, never another video's outputs.
+      func field(_ id: UUID?, preset: String) -> UUID? {
+        if let id, path.contains(where: { $0.id == id }) { return id }
+        let source = steps.first { $0.id == id }
+        guard id == nil || source?.presetID == preset else { return id }
+        return destination.publishingSteps.last {
+          $0.isPostPart == true && $0.presetID == preset &&
+            (source == nil || $0.targetLanguageCode == source?.targetLanguageCode)
+        }?.id ?? id
+      }
+      if destination.publishingSteps.contains(where: { $0.isPostPart == true && $0.presetID == "youtubeDescription" }) {
+        content.title = field(content.title, preset: "youtubeTitle")
+        content.text = field(content.text, preset: "youtubeDescription")
+      }
+    }
+    return PostPlan(destination: destination, content: content, steps: path)
   }
 
   static func postPlan(platform: PublishingPlatform, rewriteID: UUID?, in steps: [WorkflowStepDefinition]) -> PostPlan? {

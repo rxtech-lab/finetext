@@ -15,6 +15,7 @@ typealias StudioController = MobileStudio
   let context: ModelContext
   let storageHealth: StorageHealth
   let feedback: Feedback
+  let preferences = Preferences()
   let providers = ProviderStore()
   let evidence: EvidenceClient
   let publishingService: PublishingService

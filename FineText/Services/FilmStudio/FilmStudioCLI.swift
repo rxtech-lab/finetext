@@ -23,6 +23,16 @@ struct FilmStudioCLI: Sendable {
   var executable: URL { bundle.appending(path: "Contents/MacOS/filmstudio-core") }
   var installed: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }
 
+  /// The first release that saves a composition as several files.
+  static let filesVersion = "1.16.0"
+  static let outdated = FilmStudioError.cliUnavailable("Update it to \(filesVersion) or later in Settings › Film Studio to create animations.")
+  /// Read from the bundle, so it takes no launch. Each session still verifies the signature.
+  var writesFiles: Bool {
+    let info = NSDictionary(contentsOf: bundle.appending(path: "Contents/Info.plist"))
+    guard let version = info?["CFBundleShortVersionString"] as? String else { return false }
+    return version.compare(Self.filesVersion, options: .numeric) != .orderedAscending
+  }
+
   struct Version: Decodable {
     let coreVersion: String
     let distribution: String

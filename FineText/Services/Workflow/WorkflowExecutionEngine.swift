@@ -377,7 +377,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         draftTitle: String = "",
         storageHealth: StorageHealth,
         scope: WorkflowExecutionScope = .resume,
-        onFilmStudioFailure: (WorkflowStepDefinition, FilmStudioError) -> Void = { _, _ in }
+        onFilmStudioFailure: @escaping @MainActor (WorkflowStepDefinition, FilmStudioError) -> Void = { _, _ in }
     ) async throws -> [PlatformComposition] {
         #if os(macOS)
         let draftID = run.draftID
@@ -449,23 +449,10 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         }
 
         // Loops put their steps back at the front of the queue. Other branches never run twice.
-        var queue = orderedIDs
-        while !queue.isEmpty {
-            let stepID = queue.removeFirst()
-            guard targets.contains(stepID) else { continue }
-            if Task.isCancelled { break }
-            guard let step = stepByID[stepID], let result = run.result(for: stepID) else { continue }
-
-            if isPaused {
-                run.status = .paused
-                if run.stepResults.contains(where: { $0.externalJobID != nil && $0.state == .running }) {
-                    activeExternalJobNotice = "Paused new steps. Existing cloud Film Studio jobs will continue running."
-                }
-                try? context.save()
-                break
-            }
-
-            if blocked.contains(stepID) { continue }
+        var queue = orderedIDs.filter(targets.contains)
+        @MainActor func executeStep(_ stepID: UUID) async throws {
+            guard !Task.isCancelled, !isPaused, !blocked.contains(stepID),
+                  let step = stepByID[stepID], let result = run.result(for: stepID) else { return }
 
             // Compute upstream inputs
             let parentIDs = activeEdges.filter { $0.toStepID == stepID }.map(\.fromStepID)
@@ -492,7 +479,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             // Never repeat a sent message or discard a job handle during a cascade.
             if !explicit && !roots.isEmpty && [.interrupted, .needsVerification].contains(result.state) {
                 blockDependents(of: stepID)
-                continue
+                return
             }
             if (explicit && !recoveringJob) || result.state == .outdated || result.state == .failed {
                 replacedMedia.formUnion(Set(result.outputMediaAssetIDs).subtracting(upstreamMediaIDs))
@@ -501,23 +488,23 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.resetForRerun()
                 result.loopProgress = progress
             } else if resend {
-                continue
+                return
             }
 
             // Resume guard: never repeat an already completed step whose inputs and settings haven't changed.
             if result.state == .completed && result.inputVersionHash == inputHash && result.configFingerprint == step.configurationFingerprint {
-                continue
+                return
             }
             if result.state == .needsReview && result.inputVersionHash == inputHash {
                 blockDependents(of: stepID)
-                continue
+                return
             }
             if result.state == .needsVerification && step.kind == .sendEmail {
                 blockDependents(of: stepID)
-                continue
+                return
             }
             if result.state == .skipped {
-                continue
+                return
             }
 
             executed.insert(stepID)
@@ -530,7 +517,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.errorMessage = WorkflowEngineError.temporaryStorageBlocksExternalOperation.localizedDescription
                 blockDependents(of: stepID)
                 try? context.save()
-                continue
+                return
             }
 
             // Pause BEFORE sending an email when "Pause before sending" is enabled.
@@ -544,7 +531,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.errorMessage = nil
                 blockDependents(of: stepID)
                 try? context.save()
-                continue
+                return
             }
 
             // Built-in structural steps execute synchronously without external calls.
@@ -557,7 +544,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.state = .completed
                 result.completedAt = .now
                 try? context.save()
-                continue
+                return
             }
             if step.kind == .splitByPlatform {
                 result.outputText = upstreamText
@@ -567,7 +554,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.state = .completed
                 result.completedAt = .now
                 try? context.save()
-                continue
+                return
             }
 
             func finish(_ text: String) {
@@ -605,7 +592,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     result.errorMessage = WorkflowValidationError.invalidLoop.localizedDescription
                     blockDependents(of: stepID)
                     try? context.save()
-                    continue
+                    return
                 }
                 let source = parentText(of: start.id)
                 var progress = result.loopProgress ?? LoopProgress(source: source, input: source)
@@ -617,16 +604,17 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                         : "Stopped after the maximum of \(count) passes."
                     result.loopProgress = progress
                     finish(upstreamText)
-                    continue
+                    return
                 }
                 if step.loopGoal?.trimmed.isEmpty != false {
                     startNextPass(progress)
-                    continue
+                    return
                 }
                 loop = progress
             }
 
             let previous = fetchReferences(for: run.id)
+            let oldStepRefs = previous.filter { $0.stepID == stepID }
             let existingRefs = previous.filter { ref in
                 guard let source = stepByID[ref.stepID], source.kind.isWritingCheck,
                       run.result(for: ref.stepID)?.state == .completed else { return false }
@@ -644,7 +632,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     blockDependents(of: stepID)
                     try? context.save()
                 }
-                continue
+                return
             }
             // A later step may have replaced a missing project. SwiftData does not
             // guarantee relationship order, so prefer the most recent successful film.
@@ -720,7 +708,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 if step.kind == .rewrite && !output.text.isEmpty {
                     allNewRefs.append(contentsOf: ResearchService.detectNewClaimsInRewrite(originalText: originalText, rewrittenText: output.text))
                 }
-                for old in previous where old.stepID == step.id {
+                for old in oldStepRefs {
                     context.delete(old)
                 }
                 for ref in allNewRefs {
@@ -791,7 +779,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     progress.passes[progress.passes.count - 1].feedback = output.loopFeedback
                     if output.loopFinished != true {
                         startNextPass(progress)
-                        continue
+                        return
                     }
                     let count = progress.passes.count
                     progress.outcome = "Met the goal after \(count) pass\(count == 1 ? "" : "es")."
@@ -857,12 +845,36 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     } else {
                         result.state = result.externalJobID == nil ? .waiting : .interrupted
                     }
-                    break
+                    return
                 }
                 result.state = step.usesVideoModel && result.externalJobID != nil ? .needsVerification : .failed
                 result.errorMessage = error.localizedDescription
                 blockDependents(of: stepID)
                 try? context.save()
+            }
+        }
+
+        // Keep SwiftData and loop state on the main actor. Independent branches can
+        // overlap while their executors await providers. Refill each slot as it frees up.
+        let limit = DefaultsKey.flowStepLimit
+        let prerequisites = Dictionary(grouping: schedule, by: \.toStepID).mapValues { $0.map(\.fromStepID) }
+        try await withThrowingTaskGroup(of: UUID.self) { group in
+            var running = Set<UUID>()
+            while !queue.isEmpty || !running.isEmpty {
+                let unfinished = running.union(queue)
+                while running.count < limit, !isPaused, !Task.isCancelled,
+                      let index = queue.firstIndex(where: { id in
+                          !running.contains(id) && unfinished.isDisjoint(with: prerequisites[id] ?? [])
+                      }) {
+                    let id = queue.remove(at: index)
+                    running.insert(id)
+                    group.addTask { [executeStep] in
+                        try await executeStep(id)
+                        return id
+                    }
+                }
+                guard let finished = try await group.next() else { break }
+                running.remove(finished)
             }
         }
 
@@ -875,6 +887,9 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             return []
         } else if isPaused {
             run.status = .paused
+            if run.stepResults.contains(where: { $0.externalJobID != nil && $0.state == .running }) {
+                activeExternalJobNotice = "Paused new steps. Existing cloud Film Studio jobs will continue running."
+            }
         } else if states.contains(.interrupted) || states.contains(.needsVerification) {
             run.status = .interrupted
         } else if states.contains(.needsReview) {
@@ -2001,6 +2016,8 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     private func generateComposition(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
         let step = input.step
         var composition = try FilmStudioComposition(step: step, text: input.upstreamText)
+        // Find out before paying for narration and music.
+        if step.usesMotionAgent { try filmStudio.transport.checkCompositionFiles() }
         var cost: Double?
         var modelID: String?
         func agent(_ prompt: String) async throws -> String {
@@ -2012,13 +2029,16 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         /// Return the agent's mistakes to it. Connection and account errors stop immediately.
         /// With a `draftKey` the agent patches its previous file, and a later retry continues from that file.
         func corrected<T>(_ tool: AgentActivity.Tool, _ prompt: String, draftKey: String? = nil, summary: String = "",
+                          hasCode: (String) -> Bool = { (try? MotionSource.extract($0)) != nil },
                           _ use: (String) async throws -> T) async throws -> T
         {
             var request = prompt
             var saved: String?
             if let draftKey { saved = await soundtracks.takeAnimation(draftKey) }
-            // Trying a saved file again is free, so it doesn't use up one of the agent's three replies.
-            let limit = saved == nil ? 3 : 4
+            // The renderer reports one mistake at a time, and fixing a file only takes small edits.
+            let replies = draftKey == nil ? 3 : 5
+            // Trying a saved file again is free, so it doesn't use up one of the agent's replies.
+            let limit = saved == nil ? replies : replies + 1
             var previous: String?
             var asked = false
             for attempt in 1... {
@@ -2041,7 +2061,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                         if draftKey != nil {
                             if let base = previous { reply = try MotionSource.revise(base, with: answer) }
                             // Keep the last usable file as the base when a reply contains no code.
-                            if (try? MotionSource.extract(reply)) != nil { previous = reply }
+                            if hasCode(reply) { previous = reply }
                         }
                         let result = try await use(reply)
                         await AgentActivity.shared.finishTool(call, state: .completed, plan: result as? FilmProductionPlan)
@@ -2194,9 +2214,12 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                 var design = partial?.sections
                     ?? MotionSections(film: composition, visuals: visuals, audio: audio, concept: concept)
                 while !design.complete {
-                    let summary = "Clip \(design.bodies.count + 1) of \(composition.sectionCount)"
+                    let number = design.bodies.count + 1
+                    let summary = "Clip \(number) of \(composition.sectionCount)"
                     let frames = design.frames
-                    let checked = try await corrected(.motionDesign, design.prompt, summary: summary) { reply in
+                    let checked = try await corrected(.motionDesign, design.prompt, draftKey: "\(draftKey)|clip \(number)", summary: summary,
+                                                      hasCode: { $0.contains("return") })
+                    { reply in
                         var next = design
                         try next.append(reply)
                         var candidate = composition

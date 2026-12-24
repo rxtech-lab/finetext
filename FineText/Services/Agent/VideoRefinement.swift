@@ -21,6 +21,16 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
   private var stagedAudio: [FilmStudioClip]?
   private var stagedPayloads: [MediaAssetKind: [FilmStudioMediaResponse]] = [:]
   @ObservationIgnored private(set) var renderTurn = VideoRenderTurn()
+  /// An edit that doesn't render yet, kept for the agent to repair during this turn. Film Studio still has the last working version.
+  private struct RejectedEdit {
+    /// The working source it started from.
+    let base: String
+    let source: String
+    let seconds: Int
+    let problem: String
+    var renderRefused = false
+  }
+  @ObservationIgnored private var rejected: RejectedEdit?
   private(set) var rendering = false
   /// The saved composition with the audio chosen here, including changes that aren't rendered yet.
   private(set) var preview: FilmPreview?
@@ -96,8 +106,10 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     The video is a Remotion composition stored in Film Studio.
 
     How to work
-    - Call get_video first. It returns the current source, timing and audio.
-    - Make the change with edit_video for small edits or write_video for a redesign. Both compile the file and return errors to fix. \
+    - Call get_video first. It returns the current source files, timing and audio.
+    - Make the change with edit_video for small edits, or write_video for new files and redesigns. Both compile the film once and return errors to fix. \
+    Each takes several files or edits in one call. Put a new scene in its own file, such as src/scenes/City.tsx, and import it in src/Composition.tsx. \
+    A change with an error stays in the files, so fix it with small edits and never send a file again. \
     Wait for each edit to finish. Call render_video once as the last tool of the turn.
     - Attached frames show the video as it was last rendered. Look at them before judging layout or colour.
     - Do what was asked and keep everything else the same. If a request is ambiguous in a way that changes the result, call ask_user with 2-4 options.
@@ -153,31 +165,27 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
 
   func tools(host: any StudioAgentInteractionHost) -> [AnyAgentTool] {
     renderTurn = VideoRenderTurn()
+    rejected = nil
     let seconds: JSONValue = .object(["type": .string("integer"), "description": .string("New film length in positive whole seconds. Omit to keep it.")])
     let remove: JSONValue = .object(["type": .string("boolean"), "description": .string("Remove this track instead.")])
     return [
-      tool("get_video", "Read the composition source, size, duration, frame rate, narration script and music.", [:], [], .readOnly) { refinement, _ in try await refinement.read() },
-      tool("edit_video", "Replace one exact, unique passage of the source and compile it.", [
-        "old_string": .object(["type": .string("string")]),
-        "new_string": .object(["type": .string("string")]),
+      tool("get_video", "Read the composition's source files, size, duration, frame rate, narration script and music.", [:], [], .readOnly) { refinement, _ in try await refinement.read() },
+      tool("edit_video", "Make one or more edits in one or more files, then compile the film once.", [
+        "edits": MotionEdit.schema,
         "duration_seconds": seconds,
-      ], ["old_string", "new_string"]) { refinement, args in
-        guard let old = args["old_string"]?.stringValue, !old.isEmpty, let new = args["new_string"]?.stringValue else {
-          throw ToolError("Pass old_string and new_string.")
-        }
-        return try await refinement.edit(seconds: args["duration_seconds"]?.numberValue) { source in
-          guard source.components(separatedBy: old).count == 2 else {
-            throw ToolError("old_string must match exactly once. Read the source with get_video.")
-          }
-          return source.replacingOccurrences(of: old, with: new)
+      ], ["edits"]) { refinement, args in
+        try await refinement.edit(seconds: args["duration_seconds"]?.numberValue) { source in
+          try source.editing(MotionEdit.list { args[$0] })
         }
       },
-      tool("write_video", "Replace the complete source file and compile it.", [
-        "source": .object(["type": .string("string")]),
+      tool("write_video", "Create or replace one or more source files together, then compile the film once.", [
+        "files": MotionFile.schema,
+        "delete_files": MotionFile.deleteSchema,
         "duration_seconds": seconds,
-      ], ["source"]) { refinement, args in
-        guard let source = args["source"]?.stringValue else { throw ToolError("Pass the complete source.") }
-        return try await refinement.edit(seconds: args["duration_seconds"]?.numberValue) { _ in source }
+      ], ["files"]) { refinement, args in
+        try await refinement.edit(seconds: args["duration_seconds"]?.numberValue) { source in
+          try source.writing(MotionFile.list { args[$0] }, deleting: MotionFile.deleted { args[$0] })
+        }
       },
       tool("set_narration", "Speak a new script, or remove the voice. Uses Film Studio credits.", [
         "script": .object(["type": .string("string"), "description": .string("Exact words to speak.")]),
@@ -242,24 +250,38 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
       }
       return value
     }
+    let pending = pendingEdit(of: film)
     var details: [String: Any] = [
-      "source": MotionSource.body(film.source), "width": film.width, "height": film.height, "fps": film.fps,
-      "duration_seconds": film.seconds, "narration": describe(.narration), "music": describe(.music),
+      "files": MotionFiles(pending?.source ?? MotionSource.body(film.source)).sources, "width": film.width, "height": film.height, "fps": film.fps,
+      "duration_seconds": pending?.seconds ?? film.seconds, "narration": describe(.narration), "music": describe(.music),
       "original_brief": step?.instructions ?? ""
     ]
+    if let pending { details["problem_to_fix"] = pending.problem }
     if let step, step.kind == .generateVideo, step.videoLength == .custom { details["target_duration_seconds"] = step.videoSeconds }
     return details
   }
 
-  private func edit(seconds: Double?, _ change: (String) throws -> String) async throws -> [String: Any] {
+  /// Nil after the composition changed elsewhere, such as in Film Studio.
+  private func pendingEdit(of film: FilmStudioClient.EditableComposition) -> RejectedEdit? {
+    rejected.flatMap { $0.base == film.source ? $0 : nil }
+  }
+
+  private func edit(seconds: Double?, _ change: (MotionFiles) throws -> MotionFiles) async throws -> [String: Any] {
     let current = try clips()
     let film = try await studio.filmStudio.composition(current.video)
+    let pending = pendingEdit(of: film)
     let length = try seconds.map { value in
       guard let whole = Int(exactly: value) else { throw ToolError("Use whole seconds.") }
       return whole
-    } ?? film.seconds
-    let source = MotionSource.body(try change(MotionSource.body(film.source)))
-    try await studio.filmStudio.save(source, seconds: length, allows3D: allows3D(film.source), in: film, visuals: current.visuals)
+    } ?? pending?.seconds ?? film.seconds
+    let source = MotionSource.body(try change(MotionFiles(pending?.source ?? MotionSource.body(film.source))).text)
+    do {
+      try await studio.filmStudio.save(source, seconds: length, allows3D: allows3D(film.source), in: film, visuals: current.visuals)
+    } catch FilmStudioError.invalidComposition(let problem) {
+      rejected = RejectedEdit(base: film.source, source: source, seconds: length, problem: problem)
+      throw ToolError(problem + "\n" + MotionSource.repairHint)
+    }
+    rejected = nil
     hasUnrenderedChanges = true
     try show(source, seconds: length, film: film, clips: current)
     return ["compiled": true, "duration_seconds": length, "next": "Call render_video when all edits are done."]
@@ -327,6 +349,11 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     let original = result.outputMediaAssetIDs
     let current = try clips()
     let film = try await studio.filmStudio.composition(current.video)
+    if let pending = pendingEdit(of: film), !pending.renderRefused {
+      rejected?.renderRefused = true
+      throw ToolError("The latest edit doesn’t render yet: \(pending.problem)\nFix it with edit_video first. "
+        + "If you can’t, call render_video again to export the last working version, and tell the user which change is missing.")
+    }
     let video = FilmStudioClip(kind: .video, filmID: current.video.filmID, sourceID: current.video.sourceID, duration: Double(film.seconds))
     if let voice = current.audio.first(where: { $0.kind == .narration })?.duration, voice > Double(film.seconds) + 0.5 {
       throw ToolError("The narration lasts \(voice)s but the film is \(film.seconds)s. Extend duration_seconds and retime the scenes.")

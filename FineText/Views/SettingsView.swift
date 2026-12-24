@@ -26,6 +26,8 @@ struct SettingsView: View {
 
 struct GeneralSettingsView: View {
   @Environment(AppUpdater.self) private var updater
+  @AppStorage(DefaultsKey.maxParallelSteps, store: DefaultsKey.store)
+  private var maxParallelSteps = DefaultsKey.defaultMaxParallelSteps
   @AppStorage(DefaultsKey.analyticsEnabled) private var analyticsEnabled = true
 
   var body: some View {
@@ -39,6 +41,12 @@ struct GeneralSettingsView: View {
           }
           .buttonStyle(.link)
         }
+      }
+      Section(LocalizableKey.flows.string) {
+        Stepper(value: $maxParallelSteps, in: 1...Int.max) {
+          LabeledContent(LocalizableKey.maxParallelSteps.string, value: maxParallelSteps.formatted())
+        }
+        Text(LocalizableKey.parallelStepsHint.string).font(.caption).foregroundStyle(.secondary)
       }
       Section("Film Studio") {
         LabeledContent("Command-line tools") {

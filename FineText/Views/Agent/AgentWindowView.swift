@@ -391,15 +391,17 @@ struct AgentWindowView: View {
 
   private var composer: some View {
     AgentComposer(
-      text: chat.busy ? .constant("") : $chat.draft,
-      attachments: chat.busy ? [] : chat.attachments,
+      text: $chat.draft,
+      attachments: chat.attachments,
       isStreaming: chat.busy,
       placeholder: chat.video == nil ? "Ask to create a flow, edit drafts, publish, or add an account…" : "Describe a change to this video…",
+      queuedTurns: chat.queuedTurns,
       history: chat.messages.filter { $0.role == .user }.map(\.plainText),
       onSend: { chat.send() },
       onStop: { chat.stop() },
       onAddAttachments: { chat.attach($0) },
-      onRemoveAttachment: { chat.detach($0) }
+      onRemoveAttachment: { chat.detach($0) },
+      onRemoveQueuedTurn: { chat.removeQueuedTurn($0) }
     ) {
       HStack(spacing: 6) {
         Menu {

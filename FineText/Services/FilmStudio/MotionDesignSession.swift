@@ -6,7 +6,8 @@ typealias MotionDesigner = @Sendable (
 ) async throws -> MotionDesignSession.Reply?
 
 /// An animation the agent builds in steps: a skeleton first, then one scene per edit.
-/// Each step is checked in Film Studio, and a broken edit never replaces a working file.
+/// Each step is checked in Film Studio. A change that fails stays in the agent's file to be repaired,
+/// while Film Studio keeps the last version that works.
 actor MotionDesignSession {
   struct Turn: Sendable {
     let prompt: String
@@ -53,6 +54,8 @@ actor MotionDesignSession {
   private var cuts: [MotionCutRequest] = []
   /// Why the current file can't be used. Nil once it passes.
   private var problem: String?
+  /// The last file that passed. `composition` and `cuts` always belong to this version.
+  private var working: String?
   private var open = false
   /// Tool calls in the current turn.
   private(set) var steps = 0
@@ -90,6 +93,7 @@ actor MotionDesignSession {
     self.code = code
     self.clip = clip
     self.problem = problem
+    working = problem == nil ? code : nil
     self.filmStudio = filmStudio
     self.audio = audio
     self.visuals = visuals
@@ -104,9 +108,9 @@ actor MotionDesignSession {
     maxRounds = 24
     frameCount = 18
     brief = """
-      You are localizing a finished Remotion film into \(language.name) (\(language.code)). This file is a copy of the original project, \
+      You are localizing a finished Remotion film into \(language.name) (\(language.code)). These files are a copy of the original project, \
       and its on-screen text has already been translated. The original is not affected by your edits.
-      - Work only with edit_video, in small edits. Never put code in a reply. Every call checks the file in the renderer.
+      - Work only with edit_video, in small edits. Never put code in a reply. Every call checks the film in the renderer.
       - Change text, and only the styles it needs to fit, such as fontSize, width, letterSpacing or a line break. \
       Use style properties that already appear in the file.
       - Keep the layout, animation, timing, imports and exports exactly as they are.
@@ -131,6 +135,8 @@ actor MotionDesignSession {
   func end() async {
     await acquire()
     open = false
+    // A late change that was never repaired must not cost a film that was already finished.
+    if problem != nil, let working, missing(in: working) == nil { (code, problem) = (working, nil) }
     release()
   }
 
@@ -142,11 +148,16 @@ actor MotionDesignSession {
     return Turn(prompt: brief + """
 
 
-      The film is already started, so do not begin again. Continue from the current file with edit_video.
+      The film is already started, so do not begin again. Continue from the current files with edit_video.
       \(problem.map { "Problem to solve first: \($0.prefix(4000))" } ?? "")
-      Current file:
-      \(code)
+      \(Self.current(code))
       """)
+  }
+
+  private static func current(_ code: String) -> String {
+    let files = MotionFiles(code)
+    return files.isSingle ? "Current \(MotionFiles.entry):\n\(code)"
+      : "Current files. A \(MotionFiles.header)line names the file below it and isn't part of the file.\n\(files.listing)"
   }
 
   /// Show the agent what it made. Tool results are text only, so frames need their own turn.
@@ -160,15 +171,17 @@ actor MotionDesignSession {
       \(checks)
       Fix real problems with small edit_video calls and keep everything that works. \
       If it already looks right, or you can't see the image, reply “Done” without calling a tool.
-      Current file:
-      \(code)
+      \(Self.current(code))
       """, frames: sheet)
   }
 
   /// What still has to happen before the film can be rendered.
   var unfinished: String? {
     guard let code else { return "Call write_video with the skeleton." }
-    if let problem { return problem }
+    return problem ?? missing(in: code)
+  }
+
+  private func missing(in code: String) -> String? {
     let left = Self.placeholders(in: code)
     if !left.isEmpty { return "These scenes are still placeholders. Draw them:\n" + left.joined(separator: "\n") }
     if composition.allows3D && !code.contains("<ThreeCanvas") { return "Include a 3D scene with ThreeCanvas." }
@@ -203,29 +216,39 @@ actor MotionDesignSession {
 
   // MARK: - Tools
 
-  func read() throws -> String {
-    guard let code else { throw StepError("There is no file yet. Call write_video.") }
-    return code
+  func read(_ path: String? = nil) throws -> String {
+    guard let code else { throw StepError("There are no files yet. Call write_video.") }
+    let files = MotionFiles(code)
+    guard let path else { return files.listing }
+    guard let source = files.sources[path] ?? files.sources["src/" + path] else {
+      throw StepError("There is no file \(path). The files are: \(files.paths.joined(separator: ", ")).")
+    }
+    return source
   }
 
-  func write(_ source: String, summary: String = "") async throws -> String {
-    try await apply(.motionDesign, summary: summary, text: source) { _, cuts in (MotionSource.body(source), cuts) }
+  /// Create or replace files. The others stay as they are.
+  func write(_ files: [MotionFile], deleting deleted: [String] = [], summary: String = "") async throws -> String {
+    try await apply(.motionDesign, summary: summary, text: MotionFiles(project: files).listing) { code, cuts in
+      (MotionSource.body(try MotionFiles(code ?? "").writing(files, deleting: deleted).text), cuts)
+    }
   }
 
   func edit(_ old: String, with new: String, summary: String = "") async throws -> String {
-    try await apply(.motionEdit, summary: summary, text: MotionSource.changes(from: old, to: new)) { code, cuts in
-      guard let code else { throw StepError("There is no file yet. Call write_video.") }
-      guard !old.isEmpty, code.components(separatedBy: old).count == 2 else {
-        throw StepError("old_string must match exactly one place, including indentation. Call read_video to see the current file.")
-      }
-      return (MotionSource.body(code.replacingOccurrences(of: old, with: new)), cuts)
+    try await edit([MotionEdit(old: old, new: new)], summary: summary)
+  }
+
+  /// Apply several edits as one step, so they are checked together.
+  func edit(_ edits: [MotionEdit], summary: String = "") async throws -> String {
+    try await apply(.motionEdit, summary: summary, text: MotionSource.changes(edits)) { code, cuts in
+      guard let code else { throw StepError("There are no files yet. Call write_video.") }
+      return (MotionSource.body(try MotionFiles(code).editing(edits).text), cuts)
     }
   }
 
   func placeCutaways(_ cuts: [MotionCutRequest]) async throws -> String {
     let list = cuts.map { "\($0.index): \($0.start)–\($0.end)s" }.joined(separator: "\n")
     return try await apply(.cutaways, summary: "", text: list) { code, _ in
-      guard let code else { throw StepError("There is no file yet. Call write_video.") }
+      guard let code else { throw StepError("There are no files yet. Call write_video.") }
       return (code, cuts)
     }
   }
@@ -262,32 +285,38 @@ actor MotionDesignSession {
   }
 
   private func save(_ change: @Sendable (String?, [MotionCutRequest]) throws -> (String, [MotionCutRequest])) async throws -> String {
-    let previous = (composition: composition, code: code, cuts: cuts, problem: problem)
     let (newCode, newCuts) = try change(code, cuts)
+    var staging = false
     do {
       var candidate = composition
       try candidate.applyDraft(newCode, cuts: newCuts, visuals: visuals)
+      staging = true
       let staged = try await filmStudio.stage(candidate, filmID: filmID, audio: audio, replacing: clip)
       clip = staged
       try await filmStudio.checkComposition(staged)
-      (composition, code, cuts, problem) = (candidate, newCode, newCuts, nil)
+      (composition, code, cuts, problem, working) = (candidate, newCode, newCuts, nil, newCode)
       await AgentActivity.show(FilmPreview(candidate, animation: try candidate.source(), audio: audio, visuals: visuals))
       let left = Self.placeholders(in: newCode)
       return "Saved and checked. " + (left.isEmpty ? "Every scene is drawn." : "\(left.count) still to draw:\n" + left.joined(separator: "\n"))
     } catch FilmStudioError.invalidComposition(let reason) {
-      if previous.code != nil && previous.problem == nil {
+      if staging, working != nil, let clip {
         // Put the last working version back, so a render never picks up the broken one.
-        if let clip { _ = try await filmStudio.stage(previous.composition, filmID: filmID, audio: audio, replacing: clip) }
-        throw StepError(reason + "\nThis change was not saved. The last working version was kept.")
+        _ = try await filmStudio.stage(composition, filmID: filmID, audio: audio, replacing: clip)
       }
-      // Nothing works yet. Keep the file so the agent can repair it instead of writing it all again.
+      // Only the cutaways changed, and those are quick to place again.
+      if newCode == code && problem == nil { throw StepError(reason + "\nThis change was not saved.") }
+      // Keep the file so the agent can repair it instead of writing it all again.
       (code, problem) = (newCode, reason)
-      throw StepError(reason + "\nFix this in the file with edit_video.")
+      throw StepError(reason + "\n" + MotionSource.repairHint)
     }
   }
 
   private static func placeholders(in code: String) -> [String] {
-    code.components(separatedBy: "\n").filter { $0.contains(placeholder) }.map(\.trimmed)
+    let files = MotionFiles(code)
+    return files.paths.flatMap { path in
+      files.sources[path]!.components(separatedBy: "\n").filter { $0.contains(placeholder) }
+        .map { (files.isSingle ? "" : path + ": ") + $0.trimmed }
+    }
   }
 
   private func acquire() async {

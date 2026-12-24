@@ -245,10 +245,10 @@ struct AgentMessageCards: View {
   @ViewBuilder private func details(_ call: AgentToolCall, name: String) -> some View {
     let value = { (key: String) in call.input[key]?.stringValue ?? "" }
     switch name {
-    case "edit_video" where !value("new_string").isEmpty || !value("old_string").isEmpty:
-      AgentCodeDisclosure(title: "Changes", text: MotionSource.changes(from: value("old_string"), to: value("new_string")))
-    case "write_video" where !value("source").isEmpty:
-      AgentCodeDisclosure(title: "Animation code", text: value("source"))
+    case "edit_video" where !MotionEdit.list { call.input[$0] }.isEmpty:
+      AgentCodeDisclosure(title: "Changes", text: MotionSource.changes(MotionEdit.list { call.input[$0] }))
+    case "write_video" where !MotionFile.list { call.input[$0] }.isEmpty:
+      AgentCodeDisclosure(title: "Animation code", text: MotionFiles(project: MotionFile.list { call.input[$0] }).listing)
     case "set_narration" where !value("script").isEmpty:
       AgentCodeDisclosure(title: "Script", text: value("script"))
     case "set_music" where !value("prompt").isEmpty:

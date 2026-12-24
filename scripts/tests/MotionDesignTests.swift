@@ -1,8 +1,16 @@
 import AppKit
 import AVFoundation
 import Foundation
+import MotionPortable
 import SwiftData
 import Synchronization
+
+extension MotionDesignSession {
+  /// A film in one file.
+  func write(_ source: String, summary: String = "") async throws -> String {
+    try await write([MotionFile(path: MotionFiles.entry, source: source)], summary: summary)
+  }
+}
 
 /// The agent builds an animation in steps: a skeleton, one scene per edit, a look at the frames, then the render.
 enum MotionDesignTests {
@@ -70,16 +78,23 @@ enum MotionDesignTests {
         let saved = try await session.write(skeleton, summary: "Skeleton")
         precondition(saved.contains("2 still to draw"))
         check(await isRejected { try await session.edit("AbsoluteFill", with: "div") }?.contains("exactly one place") == true)
-        // An edit that doesn't compile leaves the working file in the session and in Film Studio.
-        await transport.setRejectSource(true)
-        let broken = await isRejected { try await session.edit(first, with: "<div>") }
-        await transport.setRejectSource(false)
-        precondition(broken?.contains("unexpected token") == true)
+        // A scene that doesn't render stays in the agent's file, while Film Studio keeps the working one.
+        let broken = await isRejected { try await session.edit(first, with: "<path pathLength={1} /><path pathLength={1} />") }
+        precondition(broken?.contains("unsupported-svg-attribute") == true && broken?.contains("do not send it again") == true)
         check(await source() == skeleton)
-        check(try await session.read() == skeleton)
-        check(await isRejected { try await session.edit(first, with: "{fetch('/')}") } != nil)
+        check(try await session.read().contains("pathLength"))
+        check(await session.unfinished?.contains("pathLength") == true)
+        // If one edit doesn't match, none are applied.
+        check(await isRejected { try await session.edit([.init(old: "<path pathLength={1} /><path", new: "<path"), .init(old: "missing", new: "")]) }?
+          .contains("Edit 2 of 2") == true)
+        check(await isRejected { try await session.edit([]) } != nil)
+        // Several small edits repair it in one step.
+        _ = try await session.edit([.init(old: "<path pathLength={1} /><path", new: "<path /><path"), .init(old: " pathLength={1}", new: "")])
+        check(await source()?.contains("<path /><path />") == true)
+        check(await isRejected { try await session.edit("<path /><path />", with: "{fetch('/')}") } != nil)
+        check(await source()?.contains("<path /><path />") == true)
         // Parallel calls are applied one after the other, so neither edit is lost.
-        async let one = session.edit(first, with: "<div>City</div>", summary: "Scene 1")
+        async let one = session.edit("{fetch('/')}", with: "<div>City</div>", summary: "Scene 1")
         async let two = session.edit("<One /><Two />", with: "<One />\n<Two />")
         _ = try await (one, two)
         // The agent stops too early.
@@ -91,6 +106,8 @@ enum MotionDesignTests {
         precondition(turn.frames.flatMap(NSImage.init(data:)) != nil, "The review shows rendered frames")
         precondition(turn.prompt.contains("never jumps, disappears or appears twice"))
         _ = try await session.edit("Sun<", with: "Sunrise<")
+        // The film is finished, so an edit left broken is dropped at the end of the turn.
+        check(await isRejected { try await session.edit("Sunrise<", with: "<path pathLength={1} /><") } != nil)
       case 4:
         precondition(turn.prompt.contains("completely off the canvas in some frames"), "An export error goes back to the agent")
         _ = try await session.edit("Sunrise<", with: "Morning<")
@@ -106,19 +123,202 @@ enum MotionDesignTests {
     let key = AgentActivity.Key(runID: run.id, stepID: motion.id)
     let entries = AgentActivity.shared.entries(for: key)
     precondition(entries.contains { $0.kind == .tool(.motionDesign, attempt: 1, state: .completed) && $0.summary == "Skeleton" })
-    precondition(entries.filter { $0.kind == .tool(.motionEdit, attempt: 1, state: .completed) }.count == 5)
+    precondition(entries.filter { $0.kind == .tool(.motionEdit, attempt: 1, state: .completed) }.count == 6)
     precondition(entries.contains { $0.kind == .tool(.motionEdit, attempt: 1, state: .completed) && $0.text.contains("+ <div>City</div>") })
     precondition(AgentActivity.shared.previews[key]?.animation?.contains("Morning") == true)
 
+    try verifyFileText()
+    try await verifyFiles()
     try await verifyRetry(tempDir: tempDir, text: text)
     try await verifyFallback(tempDir: tempDir, text: text)
     try await verifyCutaways()
     try await verifyRenderTurn()
     try await verifySections(text)
     if let path = ProcessInfo.processInfo.environment["FINETEXT_RENDER_CLI"] {
+      try await verifyLocalFiles(bundle: URL(fileURLWithPath: path), directory: tempDir)
       try await verifyLocalRender(bundle: URL(fileURLWithPath: path), directory: tempDir)
     }
     print("PASS: stepwise animation, rollback, placeholders, frame review, export fixes, retry and complete-file fallback")
+  }
+
+  // MARK: - Several files
+
+  static let project = [
+    MotionFile(path: "src/theme.ts", source: "export const accent = '#65e5c2';"),
+    MotionFile(path: "scenes/City.tsx", source: scene("City", "../theme")),
+    MotionFile(path: "./src/scenes/Sun.tsx", source: scene("Sun", "../theme")),
+    MotionFile(path: MotionFiles.entry, source: """
+      import React from 'react';
+      import {AbsoluteFill} from 'remotion';
+      import {City} from './scenes/City';
+      import {Sun} from './scenes/Sun';
+      export const MyComposition = () => <AbsoluteFill><City /><Sun /></AbsoluteFill>;
+      """),
+  ]
+
+  private static func scene(_ name: String, _ theme: String) -> String {
+    """
+    import React from 'react';
+    import {AbsoluteFill} from 'remotion';
+    import {accent} from '\(theme)';
+    export const \(name) = () => <AbsoluteFill style={{backgroundColor: accent}}>{/* \(todo): \(name) */}</AbsoluteFill>;
+    """
+  }
+
+  private static func rejects(_ action: () throws -> MotionFiles) -> String {
+    do { _ = try action(); preconditionFailure("Expected an error") } catch { return error.localizedDescription }
+  }
+
+  private static func verifyFileText() throws {
+    // A film in one file is just its source, as in earlier versions.
+    precondition(MotionFiles(skeleton).text == skeleton && MotionFiles(skeleton).listing == skeleton && MotionFiles(skeleton).isSingle)
+    let files = try MotionFiles("").writing(project)
+    let city = "src/scenes/City.tsx"
+    precondition(files.paths == [MotionFiles.entry, city, "src/scenes/Sun.tsx", "src/theme.ts"])
+    precondition(files.text.hasPrefix("import React") && MotionFiles(files.text) == files && MotionFiles(files.listing) == files)
+    try MotionSource.check(files.text, allows3D: false)
+
+    // The size, cut list and saved replies go through the same text.
+    let cut = MotionCut(source: "video:take", start: 1, end: 2)
+    let saved = try MotionSource.assemble(files.text, width: 640, height: 360, fps: 30, seconds: 4, cuts: [cut])
+    let entry = MotionFiles(saved).sources[MotionFiles.entry]!
+    precondition(entry.contains(MotionCut.marker) && entry.contains("COMPOSITION_WIDTH = 640") && MotionFiles(saved).paths == files.paths)
+    precondition(MotionSource.body(saved) == files.text)
+    precondition(try! MotionSource.extract(MotionDesignSession.reply(code: files.text, cuts: [])) == files.text)
+
+    // Translation covers every file and leaves the paths alone.
+    let words = try files.editing([.init(path: city, old: "{/* \(todo): City */}", new: "<div>Paper city</div>"),
+                                   .init(path: "scenes/Sun.tsx", old: "{/* \(todo): Sun */}", new: "<div>Sunrise</div>")])
+    let motion = MotionText(words.text)
+    precondition(motion.entries.map(\.text) == ["Paper city", "Sunrise"])
+    let translated = MotionFiles(motion.replacing(["Paper city": "Ciudad", "Sunrise": "Amanecer"]))
+    precondition(translated.paths == files.paths && translated.sources["src/scenes/Sun.tsx"]!.contains("Amanecer"))
+
+    // The live preview compiles the same files.
+    let film = FilmPreview(width: 640, height: 360, fps: 30, seconds: 4, animation: saved, cuts: [], audio: [], visuals: [])
+    let graph = try PortableCompiler().compile(files: film.project!, entry: "src/index.tsx")
+    precondition(files.paths.allSatisfy { graph.modules[$0] != nil })
+    precondition(try! JSONDecoder().decode(FilmPreview.self, from: JSONEncoder().encode(film)) == film)
+
+    // An edit finds its file by path, or by text that is in only one place.
+    precondition(try! files.editing([.init(old: "#65e5c2", new: "#ffffff")]).sources["src/theme.ts"]!.contains("#ffffff"))
+    precondition(rejects { try files.editing([.init(old: "backgroundColor", new: "color")]) }.contains("src/scenes/City.tsx, src/scenes/Sun.tsx"))
+    precondition(rejects { try files.editing([.init(path: "src/None.tsx", old: "a", new: "b")]) }.contains("src/theme.ts"))
+    precondition(try! files.editing([.init(path: city, old: "backgroundColor", new: "color")]).sources["src/scenes/Sun.tsx"]!.contains("backgroundColor"))
+
+    // Path lines copied from a listing never split a file.
+    let copied = try files.writing([.init(path: city, source: "// @file \(city)\n" + scene("City", "../theme"))])
+    precondition(copied == files)
+    for path in ["src/../a.ts", "../a.ts", "src/a.css", "src/.a.ts", "src/a b.ts", "src/index.ts", "Root.tsx", "src/scenes/city.tsx", ""] {
+      precondition(rejects { try files.writing([.init(path: path, source: "export {}")]) }.contains("No files were changed"), path)
+    }
+    precondition(rejects { try files.writing([], deleting: [MotionFiles.entry]) }.contains("can’t be deleted"))
+    precondition(rejects { try files.writing([]) }.contains("Pass files"))
+
+    func problem(_ files: MotionFiles) -> String {
+      do { try MotionSource.check(files.text, allows3D: false); return "" } catch { return error.localizedDescription }
+    }
+    precondition(problem(try! files.writing([], deleting: ["src/theme.ts"])).contains("src/scenes/City.tsx: There is no file for the import ../theme"))
+    precondition(problem(try! files.writing([.init(path: city, source: "fetch('/')")])).contains("src/scenes/City.tsx: Remove"))
+    precondition(problem(try! MotionFiles("").writing([project[0]])).contains("Export MyComposition from src/Composition.tsx"))
+
+    let trace = MotionSource.problem("""
+      tsgo: ../../../Users/me/Movies/FineText 1A2B.rxfilmstudio/Renders/.export-1/inputs/src/scenes/City.tsx(3,28): error TS17008: No closing tag.
+      /private/var/folders/x/motionswift-compiler-1/typescript/lib/lib.es5.d.ts
+      ../../../Users/me/Movies/FineText 1A2B.rxfilmstudio/Renders/.export-1/inputs/src/scenes/City.tsx
+      """)
+    precondition(trace == "tsgo: src/scenes/City.tsx(3,28): error TS17008: No closing tag.", trace ?? "")
+  }
+
+  @MainActor private static func verifyFiles() async throws {
+    let transport = AgentFilmTransport(film: FilmFixture.film)
+    var step = WorkflowStepDefinition(kind: .generateVideo, durationSeconds: 20, aspectRatio: "16:9")
+    step.agentMotion = true
+    func session() throws -> MotionDesignSession {
+      MotionDesignSession(try FilmStudioComposition(step: step, text: "Draft"), filmStudio: FilmStudioClient(transport: transport),
+                          filmID: "film", audio: [], visuals: [], concept: nil, model: "director")
+    }
+    func film() async -> MotionFiles { MotionFiles(MotionSource.body(await transport.compositions["item"]!["compositionSource"]!)) }
+    let design = try session()
+    await design.begin()
+    check(try await design.write(project).contains("2 still to draw:\nsrc/scenes/City.tsx: "))
+    check(await film() == (try MotionFiles("").writing(project)))
+
+    // One call replaces a scene and adds a helper. The error stays in the agent's files only.
+    let broken = [MotionFile(path: "src/scenes/City.tsx", source: scene("City", "../theme").replacingOccurrences(of: "{/* \(todo): City */}", with: "<path pathLength={1} />")),
+                  MotionFile(path: "src/shapes.ts", source: "export const roof = 'M0 0L10 10';")]
+    check(await isRejected { try await design.write(broken) }?.contains("unsupported-svg-attribute") == true)
+    check(await film().sources["src/shapes.ts"] == nil)
+    check(try await design.read("src/scenes/City.tsx").contains("pathLength"))
+    check(try await design.read().contains("// @file src/shapes.ts"))
+    check(await isRejected { try await design.read("src/None.tsx") }?.contains("src/theme.ts") == true)
+    let turn = await design.turn(fixing: await design.unfinished)
+    precondition(turn.prompt.contains("// @file src/Composition.tsx") && turn.prompt.contains("src/theme.ts for the palette"))
+
+    // Edits in several files are one step.
+    _ = try await design.edit([.init(path: "src/scenes/City.tsx", old: "<path pathLength={1} />", new: "<div>City</div>"),
+                               .init(path: "src/scenes/Sun.tsx", old: "{/* \(todo): Sun */}", new: "<div>Sun</div>"),
+                               .init(path: "src/theme.ts", old: "#65e5c2", new: "#ffcc00")])
+    check(await design.unfinished == nil)
+    _ = try await design.write([], deleting: ["src/shapes.ts"])
+    await design.end()
+    let final = await film()
+    precondition(final.paths.count == 4 && final.sources["src/theme.ts"]!.contains("#ffcc00") && final.sources["src/scenes/City.tsx"]!.contains("City</div>"))
+
+    // A retry continues with the same files.
+    let copy = try session()
+    try await copy.restore(await design.savedReply!)
+    check(await copy.code == final.text)
+    check(await copy.unfinished == nil)
+
+    // A one-shot refinement can edit any file, or send only the files it changes.
+    let source = await transport.compositions["item"]!["compositionSource"]!
+    let video = FilmStudioClip(kind: .video, filmID: "film", sourceID: "remotion:item", duration: 20)
+    let original = FilmStudioClient.EditableComposition(video: video, source: source, width: 1920, height: 1080, fps: 30, seconds: 20)
+    precondition(original.editPrompt("Red").contains("// @file src/theme.ts"))
+    for reply in ["<<<<<<< SEARCH\nexport const accent = '#ffcc00';\n=======\nexport const accent = '#ff0000';\n>>>>>>> REPLACE",
+                  "```tsx\n// @file src/theme.ts\nexport const accent = '#ff0000';\n```"] {
+      let refined = MotionFiles(try original.refined(with: reply, instructions: "Red", visuals: []).source())
+      precondition(refined.paths == final.paths && refined.sources["src/theme.ts"]!.contains("#ff0000"))
+    }
+    print("PASS: several animation files, kept errors, edits across files, path rules, translation, preview and retry")
+  }
+
+  /// The same with a signed CLI: what the renderer reports, and what it saves.
+  @MainActor private static func verifyLocalFiles(bundle: URL, directory: URL) async throws {
+    let transport = LiveFilmStudioTransport(cli: FilmStudioCLI(bundle: bundle), directory: directory)
+    try transport.checkCompositionFiles()
+    let client = FilmStudioClient(transport: transport)
+    var step = WorkflowStepDefinition(kind: .generateVideo, durationSeconds: 2, aspectRatio: "16:9")
+    step.agentMotion = true
+    step.renderSettings = FilmRenderSettings(shortEdge: 720, fps: 24)
+    let design = MotionDesignSession(try FilmStudioComposition(step: step, text: "Several files"), filmStudio: client,
+                                     filmID: nil, audio: [], visuals: [], concept: nil, model: "director")
+    await design.begin()
+    _ = try await design.write(project)
+    let clip = await design.clip!
+    check(MotionSource.body(try await client.composition(clip).source) == (await design.code))
+    let city = "src/scenes/City.tsx", body = "{/* \(todo): City */}"
+    for (code, expected) in [("<div>", "closing tag"), ("{missing.x}", "missing"), ("<svg><path d=\"M0 0L9 9\" pathLength={1} /></svg>", "pathLength")] {
+      let error = await isRejected { try await design.edit([.init(path: city, old: body, new: code)]) }
+      print("Renderer error:", error ?? "none")
+      precondition(error?.contains(expected) == true && error?.contains(".d.ts") == false && error?.contains("../../") == false)
+      // Film Studio has the working version again, while the agent repairs its own.
+      check(MotionFiles(try await client.composition(clip).source).sources[city]?.contains(todo) == true)
+      _ = try await design.edit([.init(path: city, old: code, new: body)])
+    }
+    _ = try await design.write([.init(path: "src/extra.ts", source: "export const extra = 1;")])
+    _ = try await design.write([], deleting: ["src/extra.ts"])
+    _ = try await design.edit([.init(path: city, old: body, new: "<div>City</div>"), .init(path: "src/scenes/Sun.tsx", old: "{/* \(todo): Sun */}", new: "")])
+    await design.end()
+    let saved = try await client.composition(clip)
+    precondition(MotionFiles(saved.source).paths == [MotionFiles.entry, city, "src/scenes/Sun.tsx", "src/theme.ts"])
+    check(await design.unfinished == nil)
+    let output = try await client.render(await design.composition, video: clip, audio: [])
+    let image = try await AVAssetImageGenerator(asset: AVURLAsset(url: output.localFileURL!)).image(at: .zero).image
+    let pixel = NSBitmapImageRep(cgImage: image).colorAt(x: 1000, y: 600)!.usingColorSpace(.sRGB)!
+    precondition(abs(pixel.greenComponent - 0.9) < 0.06 && abs(pixel.redComponent - 0.4) < 0.08, "The scene uses the color from theme.ts: \(pixel)")
+    print("PASS: Film Studio saved, checked, repaired and exported a film in several files")
   }
 
   /// Optional offline integration check with a signed CLI and a disposable project.
@@ -220,6 +420,16 @@ enum MotionDesignTests {
         let count = calls.withLock { $0.append(number); return $0.count }
         if count == 3 { throw APIError.http(0, "Disconnected") }
         if count == 2 { return (clipBody(1), "director", nil) }
+        if number == 4 {
+          // The renderer's error is fixed with an edit to the clip, not another complete clip.
+          guard prompt.contains("Problem:") else {
+            return (clipBody(4).replacingOccurrences(of: "<div ", with: "<svg><path pathLength={1} /></svg><div "), "director", nil)
+          }
+          precondition(prompt.contains("unsupported-svg-attribute: pathLength") && prompt.contains("<path pathLength={1} />"))
+          precondition(prompt.contains("<<<<<<< SEARCH") && !prompt.contains("return the complete corrected reply"))
+          let line = "return <AbsoluteFill style={{backgroundColor:'#123456'}}><svg><path"
+          return ("<<<<<<< SEARCH\n\(line) pathLength={1}\n=======\n\(line)\n>>>>>>> REPLACE", "director", nil)
+        }
         return (clipBody(number), "director", 0.01)
       }, motionDesigner: withReview ? review : nil, imageGenerator: { _, _, _ in nil })
       let input = StepExecutionInput(runID: UUID(), draftID: UUID(), originalText: script, upstreamText: script,
@@ -230,7 +440,9 @@ enum MotionDesignTests {
       } catch APIError.http {}
       let output = try await executor.execute(input)
       precondition(output.mediaAssets.last?.filmStudioAssetID == "remotion:item")
-      precondition(calls.withLock { $0 } == [1, 2, 2] + Array(2...10))
+      precondition(calls.withLock { $0 } == [1, 2, 2, 2, 3, 4] + Array(4...10))
+      let saved = await transport.compositions["item"]?["compositionSource"]
+      precondition(saved?.contains("<svg><path /></svg>") == true && saved?.contains("pathLength") == false)
       precondition(plans.withLock { $0 } == 1 && step.videoSeconds == 420)
       precondition(reviews.withLock { $0 } == (withReview ? 1 : 0))
       let boundaries = (0...10).map { ($0 * 412 / 10) * 30 }

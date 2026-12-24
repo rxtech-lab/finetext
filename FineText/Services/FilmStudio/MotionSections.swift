@@ -1,6 +1,6 @@
 import Foundation
 
-/// Build one editable composition from consecutive, independently authored clips.
+/// Build one editable composition from consecutive, independently authored clips. Each clip gets its own file.
 /// FineText owns the timeline, so a model can neither shorten the film nor loop an earlier section.
 struct MotionSections: Sendable {
   let film: FilmStudioComposition
@@ -34,6 +34,7 @@ struct MotionSections: Sendable {
     """
     import React from 'react';
     import {AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig, interpolate, interpolateColors, Easing, spring, random} from 'remotion';
+    import {evolvePath, getLength} from '@remotion/paths';
     \(film.allows3D ? "import {ThreeCanvas} from '@remotion/three';" : "")
     """
   }
@@ -88,11 +89,11 @@ struct MotionSections: Sendable {
     return "Develop a new visual beat for this point in the film. \(text.suffix(800))"
   }
 
-  private var byteBudget: Int { 190_000 / film.sectionCount }
+  private var byteBudget: Int { 185_000 / film.sectionCount }
 
   mutating func append(_ reply: String) throws {
     guard !complete else { throw FilmStudioError.invalidComposition("All clips are already drawn.") }
-    let body = MotionSource.block(["tsx", "jsx"], in: reply)?.trimmed ?? reply.trimmed
+    let body = MotionFiles.clean(MotionSource.block(["tsx", "jsx"], in: reply) ?? reply).trimmed
     guard body.utf8.count <= byteBudget, body.contains("return"), !body.contains(MotionDesignSession.placeholder),
           !body.contains(/(?m)^\s*(import|export)\b/), !body.contains("<Loop") else {
       throw FilmStudioError.invalidComposition("Return a complete component body under \(byteBudget) bytes, without imports, exports, loops or placeholders.")
@@ -120,14 +121,16 @@ struct MotionSections: Sendable {
   }
 
   var source: String {
-    let components = bodies.enumerated().map { index, body in
-      "const Clip\(index + 1) = () => {\n\(body)\n};"
+    let clips = bodies.enumerated().map { index, body in
+      MotionFile(path: "src/clips/Clip\(index + 1).tsx", source: "\(imports)\nexport const Clip\(index + 1) = () => {\n\(body)\n};")
     }
+    let clipImports = bodies.indices.map { "import {Clip\($0 + 1)} from './clips/Clip\($0 + 1)';" }
     let timeline = bodies.indices.map { i in
       let span = seconds(i)
       return "  <Sequence from={\(span.lowerBound * film.fps)} durationInFrames={\(span.count * film.fps)}><Clip\(i + 1) /></Sequence>"
     }
-    return ([imports] + components + ["export const MyComposition = () => <AbsoluteFill>"] + timeline + ["</AbsoluteFill>;"])
-      .joined(separator: "\n")
+    let film = ["import React from 'react';", "import {AbsoluteFill, Sequence} from 'remotion';"] + clipImports
+      + ["export const MyComposition = () => <AbsoluteFill>"] + timeline + ["</AbsoluteFill>;"]
+    return MotionFiles(project: [MotionFile(path: MotionFiles.entry, source: film.joined(separator: "\n"))] + clips).text
   }
 }

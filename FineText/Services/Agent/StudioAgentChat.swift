@@ -93,6 +93,7 @@ import UIKit
   var pendingAddAccount: AgentAddAccountPrompt?
 
   var sheet: Sheet?
+  private(set) var queuedTurns: [Agent.QueuedTurn] = []
   var draft = ""
   var attachments: [AgentAttachment] = []
   var error: String?
@@ -441,26 +442,63 @@ import UIKit
 
   func send() {
     let text = draft.trimmed
-    let turnAttachments = attachments
-    let requests = queue
-    guard !busy, !text.isEmpty || !requests.isEmpty else { return }
+    guard !text.isEmpty || !attachments.isEmpty || (!busy && !queue.isEmpty) else { return }
+    if busy {
+      queuedTurns.append(.init(text: text, attachments: attachments))
+    } else {
+      guard readyForTurn else { return }
+      beginTurn(text: text, turnAttachments: attachments, requests: queue)
+    }
+    draft = ""
+    attachments = []
+  }
 
+  func removeQueuedTurn(_ id: UUID) {
+    queuedTurns.removeAll { $0.id == id }
+  }
+
+  private var readyForTurn: Bool {
     switch source {
     #if os(macOS)
     case .local:
       guard local.ready else {
         sheet = .agents
-        return
+        return false
       }
     #endif
     case .flowcy:
       syncFlowcyModelSelection()
       guard flowcy.isSignedIn, !flowcyModel.isEmpty, !flowcy.isLimitReached else {
         sheet = .flowcy
-        return
+        return false
       }
     }
 
+    return true
+  }
+
+  /// A queued turn owns its submitted text. Never consume a newer draft when a reply ends.
+  private func advanceQueue(afterSuccess success: Bool) {
+    if success && (!queuedTurns.isEmpty || sendsQueueNext) && readyForTurn {
+      if sendsQueueNext && !queue.isEmpty {
+        beginTurn(text: "", turnAttachments: [], requests: queue)
+        return
+      }
+      if !queuedTurns.isEmpty {
+        let next = queuedTurns.removeFirst()
+        beginTurn(text: next.text, turnAttachments: next.attachments, requests: [])
+        return
+      }
+    }
+    sendsQueueNext = false
+    guard !queuedTurns.isEmpty else { return }
+    // Stop, failure or sign-out: keep pending messages available for review.
+    draft = (queuedTurns.map(\.text) + [draft]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    attachments = queuedTurns.flatMap(\.attachments) + attachments
+    queuedTurns = []
+  }
+
+  private func beginTurn(text: String, turnAttachments: [AgentAttachment], requests: [DraftEditRequest]) {
     let priorHistory = messages
     let userMessage = AgentMessage(
       role: .user,
@@ -468,11 +506,9 @@ import UIKit
       attachments: turnAttachments
     )
     messages.append(userMessage)
-    draft = ""
     if !requests.isEmpty { studio.agentQueue = [] }
     sendsQueueNext = false
     pendingChanges = []
-    attachments = []
     pendingUICards = []
     streamingMessage = AgentMessage(role: .assistant, isStreaming: true)
 
@@ -481,6 +517,7 @@ import UIKit
     let background = UIApplication.shared.beginBackgroundTask(withName: "Agent reply")
     #endif
     turnTask = Task {
+      var success = false
       defer {
         #if os(iOS)
         UIApplication.shared.endBackgroundTask(background)
@@ -488,6 +525,7 @@ import UIKit
         turnTask = nil
         activeTurnCancel = nil
         streamingMessage = nil
+        advanceQueue(afterSuccess: success && !Task.isCancelled)
       }
       do {
         let reply = try await runTurn(
@@ -502,6 +540,7 @@ import UIKit
         }
         keepChanges(for: reply.id)
         messages.append(reply)
+        success = true
       } catch is CancellationError {
         finalizeCancelledTurn(originalPrompt: text, originalAttachments: turnAttachments, requests: requests)
       } catch {
@@ -514,10 +553,6 @@ import UIKit
         sendsQueueNext = false
       }
       persistChat()
-      if sendsQueueNext {
-        // Runs once this turn has ended.
-        Task { send() }
-      }
       if source == .flowcy, !Task.isCancelled {
         await refreshFlowcy()
       }
@@ -699,7 +734,9 @@ import UIKit
     for await event in client.send(request) {
       try Task.checkCancellation()
       _ = reducer.apply(event)
-      if let assistant = reducer.messages.last(where: { $0.role == .assistant }) {
+      // Tool rounds can start a new assistant message. Keep earlier text visible while streaming.
+      if var assistant = reducer.messages.last(where: { $0.role == .assistant }) {
+        assistant.blocks = reducer.messages.filter { $0.role == .assistant }.flatMap(\.blocks)
         #if os(macOS)
         streamingMessage = video?.renderTurn.submitted == true ? renderMessage(assistant) : assistant
         #else
@@ -780,7 +817,7 @@ import UIKit
 
   /// Puts an unanswered prompt back in the composer.
   private func restorePrompt(_ prompt: String, attachments original: [AgentAttachment], requests: [DraftEditRequest]) {
-    guard draft.isEmpty else { return }
+    guard draft.isEmpty, attachments.isEmpty else { return }
     draft = prompt
     attachments = original
     if !requests.isEmpty { studio.agentQueue.insert(contentsOf: requests, at: 0) }

@@ -67,6 +67,9 @@
 "humanizer" = "自然潤飾";
 "defaultTonePerPlatform" = "各平台的預設語氣";
 "images" = "圖片";
+"flows" = "工作流程";
+"maxParallelSteps" = "最大平行步驟數";
+"parallelStepsHint" = "工作流程中的獨立步驟可以同時執行。設為 1 時，每次只會執行一個步驟。";
 "quickSaveFolder" = "快速儲存資料夾";
 "updates" = "更新";
 "automaticallyCheckForUpdates" = "自動檢查更新";

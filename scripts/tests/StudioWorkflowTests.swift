@@ -275,6 +275,9 @@ actor AgentFilmTransport: FilmStudioTransport {
       return [:]
     case "footage_get": return compositions[id!] ?? [:]
     case "remotion_take_screenshots":
+      if let id, compositions[id]?["compositionSource"]?.contains("pathLength") == true {
+        throw FilmStudioError.toolError("Composition Main, frame 0: JavaScript: Error: ms/unsupported-svg-attribute: pathLength")
+      }
       if let first = arguments["first_frame"] as? Int, let last = arguments["last_frame"] as? Int {
         checkedFrames.append(first...last)
       }
@@ -2345,6 +2348,70 @@ actor SendCounter {
     print("PASS: added steps and first alias reuse completed work, preserve edits and respect disabled branches")
   }
 
+  @MainActor static func verifyParallelSteps(in directory: URL) async throws {
+    @MainActor final class Executor: WorkflowStepExecutor {
+      var waiting: [(step: WorkflowStepDefinition, reply: CheckedContinuation<Void, Never>)] = []
+      var started = 0
+
+      func execute(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
+        let branch = input.step.branchPlatform!.rawValue
+        precondition(input.upstreamText == (input.step.kind == .rewrite ? "Start" : branch))
+        started += 1
+        await withCheckedContinuation { waiting.append((input.step, $0)) }
+        return StepExecutionOutput(text: branch)
+      }
+
+      func resumeOrVerify(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
+        preconditionFailure("No external jobs")
+      }
+    }
+
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "parallel.store"))
+    let context = store.container.mainContext
+    let platforms: [PublishingPlatform] = [.x, .threads, .linkedin, .facebook]
+    let draft = ContentDraft(title: "Parallel", originalText: "Start", enabledPlatforms: platforms)
+    context.insert(draft)
+    let steps = [
+      WorkflowStepDefinition(kind: .originalText),
+      WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: platforms)
+    ] + platforms.flatMap { platform in
+      [WorkflowStepDefinition(kind: .rewrite, branchPlatform: platform),
+       WorkflowStepDefinition(kind: .translate, branchPlatform: platform, orderIndex: 1)]
+    }
+    let defaults = DefaultsKey.store
+    defer { defaults.removeObject(forKey: DefaultsKey.maxParallelSteps) }
+    precondition(DefaultsKey.flowStepLimit == 3)
+    for limit in [3, 1, 2] {
+      if limit != 3 { defaults.set(limit, forKey: DefaultsKey.maxParallelSteps) }
+      let executor = Executor()
+      let engine = WorkflowExecutionEngine(context: context, executor: executor)
+      let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+      let task = Task { @MainActor in
+        try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent).count
+      }
+      // Release just one request each time. A free slot must refill without waiting for the other branches.
+      let total = platforms.count * 2
+      var branchesLeft = platforms.count
+      for finished in 0..<total {
+        let expected = min(limit, branchesLeft)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+          if executor.waiting.count >= expected,
+             run.stepResults.filter({ $0.state == .completed }).count == finished + 2 { break }
+          await Task.yield()
+        }
+        precondition(executor.waiting.count == expected)
+        precondition(run.stepResults.filter { $0.state == .running }.count == expected)
+        let request = executor.waiting.removeFirst()
+        if request.step.kind == .translate { branchesLeft -= 1 }
+        request.reply.resume()
+      }
+      _ = try await task.value
+      precondition(run.status == .completed && executor.started == total)
+    }
+    print("PASS: Flow parallel step default, saved limits, slot refill and branch inputs")
+  }
+
   @MainActor static func verifyRunControls(in directory: URL) async throws {
     let store = StudioPersistence.makeContainer(url: directory.appending(path: "controls.store"))
     let context = store.container.mainContext
@@ -2775,6 +2842,7 @@ actor SendCounter {
     try await verifyGoogleLoopback()
     try await verifyEmailStepAndOAuth(in: tempDir)
     try await verifyRewritePresets()
+    try await verifyAgentPlatforms(in: tempDir)
     try await verifyCustomPlatforms(in: tempDir)
     try await verifyRewriteWordLimits(in: tempDir)
     try await testStepModels(in: tempDir)
@@ -2795,6 +2863,7 @@ actor SendCounter {
     try DraftSyncTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)
     try await verifyAddedSteps(in: tempDir)
+    try await verifyParallelSteps(in: tempDir)
     try await verifyRunControls(in: tempDir)
     try await verifyAccountRouting(in: tempDir)
 

@@ -285,12 +285,17 @@ extension FilmStudioComposition {
   private static let stepRules = """
     How to work
     - Build the film in small steps with the tools. Never put code in a reply.
-    - Start with write_video and a short skeleton: imports, palette, shared helpers, one component per scene, and MyComposition \
-    placing every scene in a Sequence with its final timing. Build the shared objects and their motion in MyComposition now. \
+    - Split the film into files, like any code project: src/theme.ts for the palette, type sizes and shared helpers, one file per scene \
+    such as src/scenes/City.tsx, and src/Composition.tsx, which imports the scenes.
+    - Start with one write_video call that creates all of these files as a short skeleton. MyComposition places every scene in a Sequence \
+    with its final timing. Build the shared objects and their motion in MyComposition now. \
     Each scene draws only its background and the comment \
     {/* \(MotionDesignSession.placeholder): what this scene will show */}.
-    - Then draw one scene per edit_video call. Replace its placeholder and remove the comment. Finish a scene before starting the next.
-    - Every call checks the file in the renderer. Fix a reported error before moving on.
+    - Then draw one scene at a time. Write its file again with write_video, or replace its placeholder with edit_video. \
+    Remove the comment. Finish a scene before starting the next. Files you don't pass stay as they are.
+    - Every call checks the film in the renderer. A change that fails the check stays in the files, and the error names the file and line. \
+    Fix it with small edits before moving on. Never send a file or a scene again to fix an error.
+    - edit_video takes several edits in one call, also across files. Use that when the same mistake appears in more than one place.
     - When no \(MotionDesignSession.placeholder) comment is left, reply with one short sentence. FineText renders the video.
     """
 
@@ -302,7 +307,7 @@ extension FilmStudioComposition {
       return MotionCut(source: visuals[cut.index].sourceID, start: cut.start, end: cut.end)
     }
     cuts = try MotionCut.checked(selected, visuals: visuals, seconds: Double(seconds))
-    authored = code
+    authored = MotionFiles(code).text
   }
 
   mutating func applySource(_ response: String, visuals: [FilmStudioClip]) throws {
@@ -407,6 +412,12 @@ struct FilmProductionPlan: Decodable, Sendable {
   }
 }
 
+/// Replaces one exact, unique passage of an animation file. Without a path it can be in any of its files.
+struct MotionEdit: Equatable, Sendable {
+  var path: String?
+  let old, new: String
+}
+
 /// Agent-written TSX runs in Film Studio's native renderer. Limit it to drawing: no assets,
 /// network, timers or packages, so draft text cannot steer it into reading other files.
 enum MotionSource {
@@ -437,10 +448,11 @@ enum MotionSource {
     \(clipBody ? """
     - FineText provides the imports and component. Return only its function body. Use only the supplied bindings below.
     """ : """
-    - Export the component with `export const MyComposition = () => {...}`. Keep helpers in the same file. \
+    - src/Composition.tsx exports the film with `export const MyComposition = () => {...}`. \
     FineText adds the COMPOSITION_WIDTH, COMPOSITION_HEIGHT, COMPOSITION_FPS and COMPOSITION_DURATION_IN_FRAMES exports.
     - It renders natively with MotionSwift, not in a browser. Import only from react, remotion, @remotion/paths, @remotion/shapes, \
-    @remotion/transitions (and its /fade, /slide, /wipe)\(allows3D ? ", @remotion/three, @react-three/fiber and three" : "").
+    @remotion/transitions (and its /fade, /slide, /wipe)\(allows3D ? ", @remotion/three, @react-three/fiber and three" : ""), \
+    and from the film's own files by relative path, such as '../theme'.
     - From remotion use useCurrentFrame, useVideoConfig, AbsoluteFill, Sequence, Series, Loop, Freeze, interpolate, interpolateColors, \
     Easing, spring and random. Always clamp interpolate with extrapolateLeft and extrapolateRight.
     """)
@@ -448,6 +460,12 @@ enum MotionSource {
     clipPath and mask. No svg text, images, video, audio, canvas or foreignObject.
     - SVG fill, stroke and stopColor accept only hex colors, named colors, none, currentColor or url(#id). Never pass rgb(), rgba(), hsl() \
     or the result of interpolateColors to them. Use hex with fillOpacity, strokeOpacity or stopOpacity, or cross-fade two shapes.
+    - The renderer rejects every SVG attribute outside this list: id, viewBox, preserveAspectRatio, width, height, x, y, x1, x2, y1, y2, \
+    cx, cy, r, rx, ry, d, points, fill, fillRule, fillOpacity, stroke, strokeWidth, strokeOpacity, strokeLinecap, strokeLinejoin, \
+    strokeMiterlimit, strokeDasharray, strokeDashoffset, opacity, transform, clipPath, clipRule, clipPathUnits, mask, maskUnits, \
+    maskContentUnits, gradientUnits, gradientTransform, spreadMethod, offset, stopColor, stopOpacity, fx, fy and fr.
+    - Never use pathLength. To draw a line on, spread evolvePath(progress, d) from @remotion/paths onto the path, \
+    or set strokeDasharray and strokeDashoffset from getLength(d).
     - Style with inline style props only. The renderer rejects every property outside this list: \
     position (absolute or relative), left, top, right, bottom, inset, width, height, minWidth, maxWidth, minHeight, maxHeight, aspectRatio, \
     display (flex, inline-flex, inline, inline-block or none), flex, flexDirection, flexWrap, flexGrow, flexShrink, flexBasis, justifyContent, \
@@ -472,14 +490,20 @@ enum MotionSource {
 
   /// Explain an export failure caused by the composition. Nil means something else went wrong, such as a full disk.
   static func problem(_ message: String) -> String? {
-    // The renderer's minified stack says nothing about the composition.
-    let message = message.split(separator: "\n").filter {
-      !$0.contains("@motionswift:") && !$0.contains("@[native code]")
-    }.joined(separator: "\n")
-    let markers = ["ms/", "Unsupported ", "Non-finite", "Invalid style", "Composition.tsx", "TypeError", "ReferenceError", "RangeError"]
+    let message = readable(message)
+    let markers = ["ms/", "Unsupported ", "Non-finite", "Invalid style", "src/", ".tsx", "tsgo:", "esbuild:",
+                   "TypeError", "ReferenceError", "RangeError"]
     guard markers.contains(where: message.contains) else { return nil }
     guard message.contains("Unsupported clip-path geometry") else { return message }
     return message + ". An element with rounded clipping is completely off the canvas in some frames. Don't render it in those frames."
+  }
+
+  /// Name files the way the agent does. Leave out the renderer's minified stack and the compiler's list of files it read.
+  static func readable(_ message: String) -> String {
+    message.replacing(/(?:\.\.\/|\/)[^\n"'()]*?\/(?:inputs|emitted)\/src\//, with: "src/").split(separator: "\n").filter {
+      !$0.contains("@motionswift:") && !$0.contains("@[native code]")
+        && $0.wholeMatch(of: /\s*(?:\/|src\/)[^:]*\.[jt]sx?/) == nil
+    }.joined(separator: "\n")
   }
 
   static let editRules = """
@@ -492,6 +516,13 @@ enum MotionSource {
     Each SEARCH must match exactly one place, including indentation. Edits apply in order. \
     If the same mistake appears elsewhere, fix every occurrence. Send the complete reply again only if most of it must change.
     """
+
+  /// Follows a renderer error after a change that is kept in the file.
+  static let repairHint = "Your change is in the files, so do not send it again. Fix only this problem with edit_video, everywhere it appears."
+
+  static func changes(_ edits: [MotionEdit]) -> String {
+    edits.map { ($0.path.map { $0 + "\n" } ?? "") + changes(from: $0.old, to: $0.new) }.joined(separator: "\n\n")
+  }
 
   /// Edited lines the way a chat card shows them.
   static func changes(from old: String, to new: String) -> String {
@@ -545,36 +576,44 @@ enum MotionSource {
 
   static func extract(_ response: String) throws -> String {
     let code = block(["tsx", "jsx", "typescript", "ts"], in: response) ?? response.trimmed
-    guard code.hasPrefix("import") || code.contains("\nimport") else {
+    guard code.hasPrefix("import") || code.contains("\nimport") || code.contains(MotionFiles.header) else {
       throw FilmStudioError.invalidComposition("Reply with the complete file in one tsx code block.")
     }
     return code
   }
 
+  /// Check every file. Film Studio compiles them afterwards.
   static func check(_ code: String, allows3D: Bool) throws {
-    func matches(_ pattern: String, group: Int = 0) -> [String] {
-      guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return [] }
-      return regex.matches(in: code, range: NSRange(code.startIndex..., in: code))
-        .compactMap { Range($0.range(at: group), in: code).map { String(code[$0]) } }
-    }
     guard code.utf8.count <= 200_000 else {
-      throw FilmStudioError.invalidComposition("Keep the file under 200 KB.")
+      throw FilmStudioError.invalidComposition("Keep the film under 200 KB.")
     }
-    guard !matches(#"^\s*export\s+(const|function)\s+MyComposition\b"#).isEmpty else {
-      throw FilmStudioError.invalidComposition("Export the component as MyComposition.")
+    let files = MotionFiles(code)
+    guard !matches(#"^\s*export\s+(const|function)\s+MyComposition\b"#, in: files.sources[MotionFiles.entry] ?? "").isEmpty else {
+      throw FilmStudioError.invalidComposition(files.isSingle || files.sources.isEmpty
+        ? "Export the component as MyComposition." : "Export MyComposition from \(MotionFiles.entry).")
     }
-    let imports = matches(#"^\s*(?:import|export)\b[^;"'=(]*["']([^"']+)["']"#, group: 1)
-    let allowed = allows3D ? packages.union(packages3D) : packages
-    if let unknown = imports.first(where: { !allowed.contains($0) }) {
-      throw FilmStudioError.invalidComposition(packages3D.contains(unknown)
-        ? "3D models are off for this video. Remove the \(unknown) import."
-        : "The package \(unknown) is unavailable. Remove its import.")
-    }
-    for rule in banned {
-      if let found = matches(rule.pattern).first {
-        throw FilmStudioError.invalidComposition("Remove “\(found.trimmed)”. The renderer does not allow \(rule.name).")
+    for path in files.paths where !path.hasSuffix(".json") {
+      func problem(_ text: String) -> FilmStudioError { .invalidComposition(files.isSingle ? text : "\(path): \(text)") }
+      let source = files.sources[path]!
+      let imports = matches(#"^\s*(?:import|export)\b[^;"'=(]*["']([^"']+)["']"#, group: 1, in: source)
+      let allowed = allows3D ? packages.union(packages3D) : packages
+      if let unknown = imports.first(where: { $0.hasPrefix(".") ? !files.resolves($0, from: path) : !allowed.contains($0) }) {
+        throw problem(unknown.hasPrefix(".") ? "There is no file for the import \(unknown). Create it or fix the import."
+          : packages3D.contains(unknown) ? "3D models are off for this video. Remove the \(unknown) import."
+          : "The package \(unknown) is unavailable. Remove its import.")
+      }
+      for rule in banned {
+        if let found = matches(rule.pattern, in: source).first {
+          throw problem("Remove “\(found.trimmed)”. The renderer does not allow \(rule.name).")
+        }
       }
     }
+  }
+
+  private static func matches(_ pattern: String, group: Int = 0, in code: String) -> [String] {
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return [] }
+    return regex.matches(in: code, range: NSRange(code.startIndex..., in: code))
+      .compactMap { Range($0.range(at: group), in: code).map { String(code[$0]) } }
   }
 
   /// Film Studio reads the size and length from these exports, so FineText always writes them.

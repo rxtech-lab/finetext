@@ -14,7 +14,7 @@ struct FilmPreview: Codable, Equatable, Sendable {
   }
 
   let width, height, fps, seconds: Int
-  /// The animation file. Nil until the agent has written one that passes FineText's checks.
+  /// The animation's files as `MotionFiles.text`. Nil until the agent has written one that passes FineText's checks.
   var animation: String?
   /// Local files for sound and cutaways, by Film Studio source.
   var files: [String: URL]
@@ -62,17 +62,16 @@ struct FilmPreview: Codable, Equatable, Sendable {
   /// A project the preview player can compile. It registers the component the way Film Studio does.
   var project: [String: String]? {
     guard let animation else { return nil }
-    return [
-      "src/Composition.tsx": animation,
-      "src/index.tsx": """
+    var project = MotionFiles(animation).sources
+    project["src/index.tsx"] = """
       import React from 'react';
       import {Composition, registerRoot} from 'remotion';
       import {MyComposition} from './Composition';
 
       registerRoot(() => <Composition id="Main" component={MyComposition} durationInFrames={\(max(1, seconds * fps))}
         fps={\(fps)} width={\(width)} height={\(height)} />);
-      """,
-    ]
+      """
+    return project
   }
 }
 

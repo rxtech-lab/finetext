@@ -191,6 +191,9 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case defaultTonePerPlatform
   case images
   case quickSaveFolder
+  case flows
+  case maxParallelSteps
+  case parallelStepsHint
   case updates
   case automaticallyCheckForUpdates
   case version

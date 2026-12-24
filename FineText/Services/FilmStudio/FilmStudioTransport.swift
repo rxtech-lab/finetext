@@ -85,15 +85,42 @@ private final class FilmRPC {
     fields.merge(changes) { _, new in new }
     fields["updatedAt"] = Date().timeIntervalSinceReferenceDate
     record["fields"] = fields
+    // The document only keeps a copy of Composition.tsx. The renderer reads the files on disk before it.
+    let files = (changes["compositionSource"] as? String).map(MotionFiles.init)
+    if let files {
+      fields["compositionSource"] = files.sources[MotionFiles.entry] ?? ""
+      record["fields"] = fields
+    }
     try call("document.applyChanges", [
       "expectedRevision": revision, "mutationID": UUID().uuidString,
       "changes": ["updated": [id: record], "deleted": []] as Fields
     ])
-    // The renderer reads an existing Composition.tsx from disk before the stored source.
-    if let source = changes["compositionSource"] as? String {
-      try call("remotion.edit", ["footageID": id, "source": source])
-    }
+    if let files { try write(files, to: id) }
     return try self.record(id)
+  }
+
+  /// The composition's files. Nil when the CLI only knows Composition.tsx.
+  private func files(_ id: String) throws -> MotionFiles? {
+    do {
+      let rows = try call("remotion.readFiles", ["footageID": id])["files"] as? [Fields] ?? []
+      return MotionFiles(project: rows.compactMap { row in
+        guard let path = row["path"] as? String, let source = row["source"] as? String else { return nil }
+        return MotionFile(path: path, source: source)
+      })
+    } catch FilmStudioError.unsupportedGenerator { return nil }
+  }
+
+  /// Replace all files. One that is left over could still stop the compiler.
+  private func write(_ files: MotionFiles, to id: String) throws {
+    guard let saved = try self.files(id) else {
+      guard files.isSingle else { throw FilmStudioCLI.outdated }
+      try call("remotion.edit", ["footageID": id, "source": files.text])
+      return
+    }
+    try call("remotion.writeFiles", [
+      "footageID": id, "files": files.paths.map { ["path": $0, "source": files.sources[$0]!] },
+      "deletePaths": saved.paths.filter { files.sources[$0] == nil }
+    ])
   }
 
   func editTracks(_ id: String, edit: (inout [Fields]) throws -> Void) throws {
@@ -140,7 +167,11 @@ private final class FilmRPC {
       return result
     case "footage_get", "footage_update":
       let row = try record(item, changes: args["fields"] as? Fields)
-      return row["fields"] as? Fields ?? [:]
+      var fields = row["fields"] as? Fields ?? [:]
+      if name == "footage_get", row["kind"] as? String == "remotion", let files = try files(item), !files.sources.isEmpty {
+        fields["compositionSource"] = files.text
+      }
+      return fields
     case "remotion_take_screenshots":
       let fields = try record(item)["fields"] as? Fields
       let frames = ((fields?["durationSeconds"] as? NSNumber)?.doubleValue ?? 1) * (fields?["compositionFps"] as? Double ?? 30)
@@ -212,6 +243,11 @@ struct LiveFilmStudioTransport: FilmStudioTransport {
   func isInstalled() -> Bool { (cli ?? .current).installed }
 
   func checkConnection() async throws { _ = try await (cli ?? .current).version() }
+
+  func checkCompositionFiles() throws {
+    let cli = self.cli ?? .current
+    guard !cli.installed || cli.writesFiles else { throw FilmStudioCLI.outdated }
+  }
 
   private func session<T: Sendable>(film: String? = nil, cloud: Bool = false,
                                     _ action: @escaping @Sendable (FilmRPC) throws -> T) async throws -> T {

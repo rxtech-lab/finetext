@@ -154,6 +154,8 @@ actor LocalVideoRenderQueue {
 protocol FilmStudioTransport: Sendable {
   func isInstalled() -> Bool
   func checkConnection() async throws
+  /// Throws when the installed CLI can't save a composition as several files.
+  func checkCompositionFiles() throws
   func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel]
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String]
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws
@@ -161,6 +163,7 @@ protocol FilmStudioTransport: Sendable {
 
 extension FilmStudioTransport {
   func checkConnection() async throws {}
+  func checkCompositionFiles() throws {}
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {}
 }
 
@@ -347,7 +350,7 @@ final class FilmStudioClient: Sendable {
         }
         _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: arguments)
       } catch FilmStudioError.toolError(let message) {
-        throw FilmStudioError.invalidComposition(MotionSource.problem(message) ?? message)
+        throw FilmStudioError.invalidComposition(MotionSource.problem(message) ?? MotionSource.readable(message))
       }
     }
   }
@@ -374,6 +377,7 @@ final class FilmStudioClient: Sendable {
 
   struct EditableComposition: Sendable {
     let video: FilmStudioClip
+    /// All files as `MotionFiles.text`.
     let source: String
     let width, height, fps, seconds: Int
   }
