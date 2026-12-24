@@ -709,6 +709,8 @@ struct FlowsView: View {
               .foregroundStyle(.secondary)
               .lineLimit(1)
           }
+        } else if step.kind == .exportCaptions {
+          Text(step.captionFormat.title).font(.caption).foregroundStyle(.secondary)
         } else if step.kind == .generateVideo {
           Text(step.videoLabel)
             .font(.caption)
@@ -837,6 +839,12 @@ struct FlowsView: View {
         }
       }
     } else {
+      if step.kind.outputType == .video {
+        Button("Export Captions", systemImage: StepKind.exportCaptions.symbolName) {
+          insertStep(kind: .exportCaptions, dependsOnPrevious: true,
+                     at: StepInsertion(branch: step.branchPlatform, after: step.id, cardTitle: card?.title))
+        }
+      }
       if step.isEditableVideo {
         Button("Translate Video Project…", systemImage: StepKind.translateVideo.symbolName) {
           insertStep(kind: .translateVideo, dependsOnPrevious: true,
@@ -1001,7 +1009,7 @@ struct FlowsView: View {
         }
       }
 
-      if let platform = step.branchPlatform, platform != .custom, step.kind != .sendEmail,
+      if let platform = step.branchPlatform, platform != .custom, step.kind != .sendEmail, step.kind != .exportCaptions,
          let destination = WorkflowGraphBuilder.destinations(for: platform, in: draftSteps).first(where: {
            $0.publishingSteps.contains(step)
          }), destination.rewrite?.publishURL == nil {
@@ -1016,7 +1024,13 @@ struct FlowsView: View {
     let connections = WorkflowGraphBuilder.connections(for: step, in: draftSteps)
     return Section("Dependencies") {
       StepDependencyTrail(step: step, connections: connections, location: stepLocation, onSelect: inspect)
-      if step.kind == .translateVideo {
+      if step.kind == .exportCaptions {
+        if connections.input?.kind.outputType != .video {
+          Label(WorkflowValidationError.invalidCaptionInput.localizedDescription, systemImage: "exclamationmark.triangle")
+            .font(.callout)
+            .foregroundStyle(.orange)
+        }
+      } else if step.kind == .translateVideo {
         if connections.input?.isEditableVideo != true {
           Label(WorkflowValidationError.invalidVideoInput.localizedDescription, systemImage: "exclamationmark.triangle")
             .font(.callout)
@@ -1078,13 +1092,25 @@ struct FlowsView: View {
           }
         }
 
-        if !media.isEmpty {
+        if step.kind == .exportCaptions {
+          if result.state == .completed || result.state == .needsReview {
+            Section("Caption files") {
+              let format = run.frozenSteps.first { $0.id == step.id }?.captionFormat ?? step.captionFormat
+              let files = media.first { $0.id == result.outputMediaAssetIDs.last }?.captionFiles(format) ?? []
+              CaptionFileActions(files: files)
+              if files.count < format.extensions.count {
+                Label("A caption file is missing. Rerun this step to restore it.", systemImage: "exclamationmark.triangle")
+                  .foregroundStyle(.orange)
+              }
+            }
+          }
+        } else if !media.isEmpty {
           Section("Media") {
             StepMediaOutput(assets: media)
           }
         }
 
-        if !result.outputText.isEmpty {
+        if step.kind != .exportCaptions && !result.outputText.isEmpty {
           Section {
             Text(result.outputText)
               .font(.callout)
@@ -1779,6 +1805,37 @@ struct DestinationLanguagePicker: View {
   }
 }
 
+struct CaptionFileActions: View {
+  @Environment(StudioController.self) private var studio
+  let files: [URL]
+
+  var body: some View {
+    ForEach(files, id: \.self) { url in
+      let format = url.pathExtension.uppercased()
+      HStack {
+        Button("Reveal \(format) Captions", systemImage: "captions.bubble") {
+          NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        Button("Save \(format) As…", systemImage: "square.and.arrow.down") {
+          let panel = NSSavePanel()
+          panel.nameFieldStringValue = url.lastPathComponent
+          panel.begin { response in
+            guard response == .OK, let destination = panel.url else { return }
+            do {
+              try Data(contentsOf: url).write(to: destination, options: .atomic)
+              studio.showOverlay("Saved \(destination.lastPathComponent)", symbol: "checkmark.circle")
+            } catch {
+              studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+            }
+          }
+        }
+        .labelStyle(.iconOnly)
+        .help("Save \(format) As…")
+      }
+    }
+  }
+}
+
 private struct StepMediaOutput: View {
   @Environment(StudioController.self) private var studio
   let assets: [MediaAsset]
@@ -1832,11 +1889,7 @@ private struct StepMediaOutput: View {
           .font(.caption2)
           .foregroundStyle(.secondary)
           .lineLimit(1)
-        if asset.kind.isVideoCompatible && FileManager.default.fileExists(atPath: asset.captionURL().path) {
-          Button("Reveal SRT Captions", systemImage: "captions.bubble") {
-            NSWorkspace.shared.activateFileViewerSelecting([asset.captionURL()])
-          }
-        }
+        CaptionFileActions(files: asset.captionFiles())
       }
       .contentShape(RoundedRectangle(cornerRadius: 8))
       .contextMenu {
@@ -2027,7 +2080,19 @@ private struct StepConfiguration: View {
       }
     }
 
-    if step.kind == .translateVideo {
+    if step.kind == .exportCaptions {
+      Section {
+        Picker("Format", selection: $step.captionFormat) {
+          ForEach(CaptionFormat.allCases, id: \.self) { format in
+            Text(format.title).tag(format)
+          }
+        }
+      } header: {
+        Text("Soft captions")
+      } footer: {
+        Text("Saves separate files beside the video. Uses existing captions or narration timing when available. Otherwise, timing is estimated from the script. Open Result to save a copy.")
+      }
+    } else if step.kind == .translateVideo {
       Section {
         ForEach(VideoTranslationPart.allCases, id: \.self) { part in
           Toggle(part.title, isOn: Binding(
@@ -2107,11 +2172,11 @@ private struct StepConfiguration: View {
     if step.kind == .compose || (step.kind == .generateVideo && !step.usesVideoModel) {
       Section {
         FilmRenderControls(settings: Binding(get: { step.renderSettings ?? FilmRenderSettings() },
-                                           set: { step.renderSettings = $0 }), inherit: step.kind == .compose)
+                                           set: { step.renderSettings = $0 }), inherit: step.kind == .compose, showCaptions: step.kind == .compose)
       } header: {
         Text("Video export")
       } footer: {
-        Text("SRT captions use the script with estimated timings. The resolution sets the shorter edge.")
+        Text("The resolution sets the shorter edge.")
       }
     }
 
@@ -2121,7 +2186,7 @@ private struct StepConfiguration: View {
       LoopConfiguration(step: $step, siblings: siblings)
     }
 
-    if ![.originalText, .splitByPlatform, .sendEmail, .updateDraft, .loop].contains(step.kind) {
+    if ![.originalText, .splitByPlatform, .sendEmail, .updateDraft, .loop, .exportCaptions].contains(step.kind) {
       Section {
         TextEditor(text: $step.instructions)
           .font(.body)
@@ -2164,6 +2229,7 @@ private struct StepConfiguration: View {
 struct FilmRenderControls: View {
   @Binding var settings: FilmRenderSettings
   var inherit = false
+  var showCaptions = true
 
   var body: some View {
     Picker("Resolution", selection: $settings.shortEdge) {
@@ -2177,10 +2243,10 @@ struct FilmRenderControls: View {
     if inherit {
       Picker("Export captions", selection: $settings.exportCaptions) {
         Text("Use video setting").tag(nil as Bool?)
-        Text("SRT file").tag(Optional(true))
+        Text("WebVTT and SRT").tag(Optional(true))
         Text("Off").tag(Optional(false))
       }
-    } else {
+    } else if showCaptions {
       Toggle("Export captions (.srt)", isOn: Binding(get: { settings.exportCaptions == true },
                                                     set: { settings.exportCaptions = $0 }))
     }
@@ -2215,11 +2281,12 @@ private struct VideoStepConfiguration: View {
       Picker("Video mode", selection: Binding(get: { step.usesVideoModel }, set: { useModel in
         guard useModel != step.usesVideoModel else { return }
         choose(useModel ? WorkflowStepDefinition.automaticModel : nil)
-        if useModel { step.renderSettings = nil }
+        if useModel { step.renderSettings = FilmRenderSettings(exportCaptions: step.renderSettings?.exportCaptions) }
       })) {
         Text("Video model").tag(true)
         Text("Remotion video").tag(false)
       }
+      Toggle("Soft captions (.vtt and .srt)", isOn: $step.exportsVideoCaptions)
       if step.usesVideoModel {
         FilmModelPicker(capability: .video, selection: Binding(get: { step.videoModelID }, set: choose))
         if step.videoModelID == WorkflowStepDefinition.agentVideoModel {
@@ -2282,10 +2349,13 @@ private struct VideoStepConfiguration: View {
     } header: {
       Text("Film Studio")
     } footer: {
+      if step.exportsVideoCaptions {
+        Text("Caption files are saved alongside the video. Timing follows the narration or is estimated from the script.")
+      }
       if step.usesVideoModel {
         Text(step.videoModelID == WorkflowStepDefinition.agentVideoModel
-          ? "The agent chooses a compatible model for each run. Cloud generation uses Film Studio credits. Set export options in Compose."
-          : "Cloud generation uses Film Studio credits. Set export options in Compose.")
+          ? "The agent chooses a compatible model for each run. Cloud generation uses Film Studio credits."
+          : "Cloud generation uses Film Studio credits.")
       } else if step.usesMotionAgent {
         Text("The agent designs original motion for your text. Length is a rough target and grows to fit the narration.")
       } else {
@@ -2532,7 +2602,7 @@ private struct EditStepSheet: View {
     original = step
     self.location = location
     self.siblings = siblings
-    previous = connections.canChooseInput && step.kind != .translateVideo ? connections.previous : nil
+    previous = connections.canChooseInput && step.kind != .translateVideo && step.kind != .exportCaptions ? connections.previous : nil
     self.onSave = onSave
     _step = State(initialValue: step)
     _alias = State(initialValue: step.stepAlias ?? "")
@@ -2547,6 +2617,7 @@ private struct EditStepSheet: View {
   private var height: CGFloat {
     switch step.kind {
     case .originalText, .splitByPlatform: previous == nil ? 230 : 345
+    case .exportCaptions: 350
     case .updateDraft: 440
     default: 620
     }
@@ -2799,6 +2870,7 @@ struct AddStepSheet: View {
         ForEach(StepCategory.allCases) { category in
           let kinds = StepKind.addableKinds.filter { kind in
             kind.category == category
+              && (kind != .exportCaptions || (previous?.kind.outputType == .video && depends))
               && (kind != .translateVideo || (previous?.isEditableVideo == true && depends))
               && (targetBranch == nil && allowsSplit || kind != .splitByPlatform)
               && (kind != .loop || (previous?.kind.canRepeat == true && depends))

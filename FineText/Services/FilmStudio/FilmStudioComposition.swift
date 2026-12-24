@@ -13,6 +13,8 @@ struct FilmStudioComposition: Sendable {
   let allows3D: Bool
   /// The language for the voice and on-screen text. Nil follows the script.
   let language: Language?
+  // Template titles page through the script. Omit them when a separate track carries the words.
+  var softCaptions = false
   private var authored: String?
   private(set) var cuts: [MotionCut] = []
 
@@ -92,7 +94,7 @@ struct FilmStudioComposition: Sendable {
     if let authored {
       return try MotionSource.assemble(authored, width: width, height: height, fps: fps, seconds: seconds, cuts: cuts)
     }
-    let copy = String(decoding: try JSONEncoder().encode(titles), as: UTF8.self)
+    let copy = String(decoding: try JSONEncoder().encode(softCaptions ? [] : titles), as: UTF8.self)
     let directions = (instructions + " " + script).lowercased()
     let cameraDistance = max(6.0, 5.0 * Double(height) / Double(width)) + (mode == .combined ? 1 : 0)
     let accent = directions.firstMatch(of: /#[0-9a-f]{6}/).map { String($0.output) } ?? "#65e5c2"
@@ -149,7 +151,7 @@ struct FilmStudioComposition: Sendable {
           borderRadius:height,border:'5px solid '+accent,opacity:0.22-i*0.034,
           left:width*0.7+Math.sin(t+i*0.25)*90,top:-height*0.28+i*48}}/>)}
         """ : scene)
-        \(mode == .threeD ? "" : typography)
+        \(mode == .threeD || softCaptions ? "" : typography)
       </AbsoluteFill>;
     };
     """
@@ -157,7 +159,7 @@ struct FilmStudioComposition: Sendable {
 }
 
 extension FilmStudioComposition {
-  /// Leave one beat after speech. A custom target can shrink as well as grow.
+  /// Leave one beat after speech. With `followVoice` the film can shrink as well as grow.
   mutating func fit(narration duration: Double, followVoice: Bool = false) throws {
     guard duration >= 0, let required = Int(exactly: (duration + 1).rounded(.up)),
           VideoLength.validSeconds.contains(required) else {
@@ -200,7 +202,7 @@ extension FilmStudioComposition {
       limit = "Write for your chosen duration at a natural speaking pace. The final edit will follow the recording."
     case .auto:
       timing = "Choose the film duration in whole seconds based on the source, creative direction and natural pacing. Allow time to read the text and hear any narration."
-      limit = "It must fit your chosen duration at a natural speaking pace."
+      limit = "Write for your chosen duration at a natural speaking pace. The final edit will follow the recording."
     default:
       timing = "You are directing a film of about \(seconds)s."
       limit = "It must fit \(seconds) seconds when spoken: at most \(Int(Double(seconds) * 2.3)) words, or \(seconds * 4) characters for Chinese, Japanese or Korean."
@@ -256,7 +258,8 @@ extension FilmStudioComposition {
     - Plan at least \(sceneCount) distinct scenes, each with its own layout and its own visual metaphor for what is being said. \
     Draw the ideas: diagrams that assemble, charts that race, interfaces, characters or objects built from shapes and SVG paths.
     - This is a film, not a slide deck. Never page through sentences of the script on a gradient, and never reuse one layout for every scene.
-    - Choose a palette and type style that suit this subject. Use strong scale contrast, depth, overlapping layers and deliberate negative space.
+    - Choose a palette and type style that suit this subject. Use strong scale contrast, depth and deliberate negative space.
+    - Never draw captions or subtitles. Use spoken lines only to time the visuals.
     - Keep on-screen text to a few key words per scene, in \(language?.name ?? "the language of the script"). Never cut a word or sentence short.
     - Keep each scene alive with purposeful motion. Use anticipation, staggered reveals or a gentle camera push to guide the eye. No empty frames.
     - Keep text inside the central 84% of the frame, legible, and never overlapping other text.
@@ -293,7 +296,8 @@ extension FilmStudioComposition {
     {/* \(MotionDesignSession.placeholder): what this scene will show */}.
     - Then draw one scene at a time. Write its file again with write_video, or replace its placeholder with edit_video. \
     Remove the comment. Finish a scene before starting the next. Files you don't pass stay as they are.
-    - Every call checks the film in the renderer. A change that fails the check stays in the files, and the error names the file and line. \
+    - In src/Composition.tsx add a // Review frames: comment listing comma-separated frame numbers for the most crowded poses and crossings.
+    - Every call checks the film in the renderer for errors. A successful render does not check visual overlap. A change that fails the check stays in the files, and the error names the file and line. \
     Fix it with small edits before moving on. Never send a file or a scene again to fix an error.
     - edit_video takes several edits in one call, also across files. Use that when the same mistake appears in more than one place.
     - When no \(MotionDesignSession.placeholder) comment is left, reply with one short sentence. FineText renders the video.
@@ -439,10 +443,21 @@ enum MotionSource {
     Scene transitions
     - For new scenes or requested transition edits, use Apple Keynote’s Magic Move unless the user specifies a different style. \
     Carry a recognizable object across each scene boundary. For example, the last dot on a chart glides into place as a marker on a map.
-    - Draw each shared object once in \(clipBody ? "the clip" : "MyComposition"), outside and above both scene Sequences. Read useCurrentFrame() there so motion \
+    - Draw each shared object once in \(clipBody ? "the clip" : "MyComposition"), outside both scene Sequences, at its intended depth. Read useCurrentFrame() there so motion \
     never resets. Interpolate position, scale and any rotation between layouts with one clamped progress value per transition.
     - Ease in and out over about 0.5 seconds centered on the boundary. Shorten the move for quick beats and preserve the audio timing. \
     Keep the shared object visible and the background continuous. Fade only unmatched details. Avoid hard cuts, full-frame slides, wipes and crossfades.
+
+    Layer order and overlap
+    - Plan each shot back to front. Paint the background and glows first, then decorative paths, subjects, foreground props and labels. \
+    Inside one SVG, later siblings paint over earlier ones. Reorder or split groups instead of setting zIndex on SVG shapes. \
+    For positioned HTML siblings use integer zIndex on the sibling wrappers. A child cannot escape a transformed or faded parent.
+    - Check transformed bounds at rest, during reveals and through each transition. Keep eyes, mouths, hands doing the action and text clear. \
+    A laptop may cover a torso but its top edge must stay below the chin. Move or resize props when changing depth alone cannot work.
+    - Draw connectors behind subjects. Stop at the object's edge or mask the hidden segment. Keep moving paths clear of faces and labels. \
+    Check every shared object's full trajectory, including when both scenes are visible.
+    - SVG radial gradients can render as solid black discs here. Use translucent solid shapes for soft glows. \
+    Set fill="none" explicitly on open paths meant only for strokes.
 
     Technical rules
     \(clipBody ? """
@@ -729,8 +744,20 @@ enum FilmCaptions {
       cues = srt.replacingOccurrences(of: "\r\n", with: "\n").trimmed.components(separatedBy: "\n\n")
         .map { $0.components(separatedBy: "\n") }
       guard !cues.isEmpty, cues.allSatisfy({ $0.count >= 3 && $0[1].contains(" --> ") }) else {
-        throw FilmStudioError.toolError("The source captions are incomplete. Regenerate captions before translating.")
+        throw FilmStudioError.toolError("The source captions are incomplete. Regenerate the source captions and try again.")
       }
+    }
+
+    /// Convert timing lines only. Punctuation in the spoken text is significant.
+    var webVTT: String {
+      "WEBVTT\n\n" + cues.map { cue in
+        let timing = cue[1].replacingOccurrences(of: ",", with: ".")
+        let text = cue.dropFirst(2).joined(separator: "\n")
+          .replacingOccurrences(of: "&", with: "&amp;")
+          .replacingOccurrences(of: "<", with: "&lt;")
+          .replacingOccurrences(of: ">", with: "&gt;")
+        return "\(timing)\n\(text)\n"
+      }.joined(separator: "\n")
     }
 
     /// The words without cue breaks. Cues can end in the middle of a sentence.

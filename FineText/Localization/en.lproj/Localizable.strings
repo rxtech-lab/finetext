@@ -480,6 +480,7 @@
 "summaryNatural" = "makes the wording more natural";
 "summaryImage" = "creates an image";
 "summaryVideo" = "creates a video";
+"summaryExportCaptions" = "exports caption files";
 "summaryTranslateVideo" = "translates the video into %@";
 "summaryMusic" = "creates music";
 "summaryNarration" = "adds narration";

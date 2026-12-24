@@ -873,11 +873,13 @@ extension Workspace {
     showOverlay("Saving video to Desktop…", symbol: "square.and.arrow.down", isWorking: true)
     Task {
       do {
-        let source = try await playableAsset(asset).localURL()
+        let movie = try await playableAsset(asset)
+        let source = movie.localURL(), captions = movie.captionFiles()
         let saved = try await Task.detached(priority: .userInitiated) {
-          try ManagedMediaStore.exportCopy(from: source, title: title, into: .desktopDirectory)
+          try ManagedMediaStore.exportCopy(from: source, title: title, into: .desktopDirectory, captions: captions)
         }.value
-        showOverlay("Saved \(saved.lastPathComponent) to Desktop", symbol: "checkmark.circle")
+        let label = saved.lastPathComponent + (captions.isEmpty ? "" : " and captions")
+        showOverlay("Saved \(label) to Desktop", symbol: "checkmark.circle")
       } catch {
         showOverlay("Couldn’t save video to Desktop. \(error.localizedDescription)", symbol: "exclamationmark.triangle", isError: true)
       }

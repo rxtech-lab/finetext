@@ -182,8 +182,11 @@ private final class FilmRPC {
       let kept = args["output_dir"] as? String
       let folder = kept.map { URL(filePath: $0) } ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
       defer { if kept == nil { try? FileManager.default.removeItem(at: folder) } }
-      for index in 0..<count {
-        let frame = first + Int(Double(last - first) * Double(index) / Double(max(1, count - 1)))
+      let samples = args["frame_numbers"] as? [Int] ?? (0..<count).map { index in
+        first + Int(Double(last - first) * Double(index) / Double(max(1, count - 1)))
+      }
+      for frame in samples {
+        try Task.checkCancellation()
         try call("remotion.screenshot", ["footageID": item, "frame": frame, "outputDir": folder.path])
       }
       return [:]

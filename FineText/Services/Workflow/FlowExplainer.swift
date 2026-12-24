@@ -219,6 +219,7 @@ private extension WorkflowStepDefinition {
     case .humanize: .summaryNatural
     case .generateImage: .summaryImage
     case .generateVideo: .summaryVideo
+    case .exportCaptions: .summaryExportCaptions
     case .translateVideo: .summaryTranslateVideo
     case .generateAudio: isMusic ? .summaryMusic : .summaryNarration
     case .generateNarrative: .summaryScript

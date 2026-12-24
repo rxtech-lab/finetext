@@ -26,13 +26,13 @@ enum MotionDesignTests {
   """
   static let first = "{/* \(todo): paper city */}", second = "{/* \(todo): sunrise */}"
 
-  static func writeFrames(_ count: Int, to folder: String) throws {
+  static func writeFrames(_ numbers: [Int], to folder: String) throws {
     let folder = URL(filePath: folder)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let context = CGContext(data: nil, width: 64, height: 36, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
     let png = NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])!
-    for index in 0..<count { try png.write(to: folder.appending(path: "frame-\(index * 100)-\(UUID()).png")) }
+    for index in numbers { try png.write(to: folder.appending(path: "frame-\(index)-\(UUID()).png")) }
   }
 
   /// `precondition` can't evaluate async values itself.
@@ -100,15 +100,19 @@ enum MotionDesignTests {
         // The agent stops too early.
         return .init(text: "Done", modelID: "director", costUSD: 0.01)
       case 2:
-        precondition(turn.frames == nil && turn.prompt.contains("still placeholders") && turn.prompt.contains("City") && turn.prompt.contains("sunrise"))
+        precondition(turn.sheets.isEmpty && turn.prompt.contains("still placeholders") && turn.prompt.contains("City") && turn.prompt.contains("sunrise"))
         _ = try await session.edit(second, with: "<div>Sun</div>")
       case 3:
-        precondition(turn.frames.flatMap(NSImage.init(data:)) != nil, "The review shows rendered frames")
+        precondition(turn.sheets.count == 2 && turn.sheets.allSatisfy { NSImage(data: $0) != nil }, "The review shows rendered frames")
+        precondition(turn.prompt.contains("Check occlusion") && turn.prompt.contains("props hiding faces"))
         precondition(turn.prompt.contains("never jumps, disappears or appears twice"))
         _ = try await session.edit("Sun<", with: "Sunrise<")
         // The film is finished, so an edit left broken is dropped at the end of the turn.
         check(await isRejected { try await session.edit("Sunrise<", with: "<path pathLength={1} /><") } != nil)
       case 4:
+        precondition(!turn.sheets.isEmpty && turn.prompt.contains("Sunrise<") && !turn.prompt.contains("pathLength"))
+        check(await transport.reviewSamples.count == 2, "Review the repaired frames before export")
+      case 5:
         precondition(turn.prompt.contains("completely off the canvas in some frames"), "An export error goes back to the agent")
         _ = try await session.edit("Sunrise<", with: "Morning<")
       default: preconditionFailure("Too many turns")
@@ -117,7 +121,7 @@ enum MotionDesignTests {
     }
     _ = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
     let result = run.result(for: motion.id)
-    precondition(run.status == .completed && turns.withLock { $0.count } == 4, result?.errorMessage ?? "")
+    precondition(run.status == .completed && turns.withLock { $0.count } == 5, result?.errorMessage ?? "")
     let final = await transport.compositions["item"]?["compositionSource"].map(MotionSource.body)
     precondition(final?.contains("City") == true && final?.contains("Morning") == true && final?.contains(todo) == false)
     let key = AgentActivity.Key(runID: run.id, stepID: motion.id)
@@ -127,6 +131,7 @@ enum MotionDesignTests {
     precondition(entries.contains { $0.kind == .tool(.motionEdit, attempt: 1, state: .completed) && $0.text.contains("+ <div>City</div>") })
     precondition(AgentActivity.shared.previews[key]?.animation?.contains("Morning") == true)
 
+    try verifyLayerReview()
     try verifyFileText()
     try await verifyFiles()
     try await verifyRetry(tempDir: tempDir, text: text)
@@ -139,6 +144,23 @@ enum MotionDesignTests {
       try await verifyLocalRender(bundle: URL(fileURLWithPath: path), directory: tempDir)
     }
     print("PASS: stepwise animation, rollback, placeholders, frame review, export fixes, retry and complete-file fallback")
+  }
+
+  private static func verifyLayerReview() throws {
+    var step = WorkflowStepDefinition(kind: .generateVideo, durationSeconds: 420, aspectRatio: "16:9")
+    step.agentMotion = true
+    let film = try FilmStudioComposition(step: step, text: "Two people and a laptop")
+    let section = MotionSections(film: film, visuals: [], audio: [], concept: nil)
+    for prompt in [section.prompt, film.motionPrompt(visuals: []), film.motionPrompt(visuals: [], inSteps: true)] {
+      precondition(prompt.contains("later siblings paint over earlier ones") && prompt.contains("below the chin"))
+      precondition(prompt.contains("behind subjects") && !prompt.contains("above both scene Sequences"))
+    }
+    let files = MotionFiles(project: [.init(path: MotionFiles.entry, source: skeleton),
+                                      .init(path: "src/clips/Clip4.tsx", source: "// Review frames: 1230, 1230, 99999\nreturn null")])
+    let frames = film.reviewFrames(in: files)
+    precondition(frames.contains(3 * 1260 + 1230) && frames == Set(frames).sorted() && frames.count == 60)
+    precondition(frames.allSatisfy { (0..<12600).contains($0) })
+    print("PASS: SVG depth guidance and bounded local-to-global frame sampling")
   }
 
   // MARK: - Several files
@@ -404,7 +426,14 @@ enum MotionDesignTests {
       let reviews = Mutex(0)
       let plans = Mutex(0)
       let review: MotionDesigner = { session, turn, _ in
-        precondition(turn.frames != nil && turn.prompt.contains("<Clip10 />"))
+        precondition(turn.sheets.count == 7 && turn.prompt.contains("<Clip10 />"))
+        let samples = await transport.reviewSamples
+        precondition(samples.count == 1 && samples[0].count == 60)
+        for i in 0..<10 {
+          let span = (i * 412 / 10 * 30)..<((i + 1) * 412 / 10 * 30)
+          precondition(samples[0].filter(span.contains).count == 6)
+          precondition(samples[0].contains(span.upperBound - 60), "Review the closing pose in every clip")
+        }
         reviews.withLock { $0 += 1 }
         return .init(text: "Done")
       }

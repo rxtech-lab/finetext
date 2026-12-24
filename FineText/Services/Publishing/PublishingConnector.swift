@@ -592,10 +592,11 @@ struct PublishingConnectorRegistry: Sendable {
 
     for asset in mediaAssets {
       let source = asset.localURL(in: mediaDirectory)
-      if FileManager.default.fileExists(atPath: source.path) {
-        let dest = exportDir.appending(path: source.lastPathComponent)
+      guard asset.fileExists(in: mediaDirectory) else { continue }
+      for file in [source] + asset.captionFiles(in: mediaDirectory) {
+        let dest = exportDir.appending(path: file.lastPathComponent)
         try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.copyItem(at: source, to: dest)
+        try FileManager.default.copyItem(at: file, to: dest)
       }
     }
     return exportDir

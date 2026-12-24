@@ -687,6 +687,16 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             defer { AgentActivity.shared.end(activityKey) }
             #endif
             do {
+                #if os(macOS)
+                if step.kind == .exportCaptions {
+                    guard let source = parentResults.first, source.state == .completed else {
+                        throw WorkflowValidationError.invalidCaptionInput
+                    }
+                    try exportCaptions(from: source, format: step.captionFormat, run: run)
+                    finish(upstreamText)
+                    return
+                }
+                #endif
                 let output: StepExecutionOutput
                 // If this step was previously interrupted with an external job ID, check/resume instead of issuing a second request!
                 let resume = result.externalJobID != nil && step.kind != .sendEmail
@@ -1149,6 +1159,41 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         return output
     }
 
+    #if os(macOS)
+    /// Keep the movie and post inputs intact. Only write sidecars for the final movie, never its cutaways.
+    private func exportCaptions(from source: StepResult, format: CaptionFormat, run: WorkflowRun) throws {
+        let ids = source.outputMediaAssetIDs
+        guard let id = ids.last,
+              let movie = try context.fetch(FetchDescriptor<MediaAsset>(predicate: #Predicate { $0.id == id })).first,
+              movie.runID == run.id, movie.kind.isVideoCompatible, movie.fileExists(in: mediaDirectory) else {
+            throw FilmStudioError.toolError("The previous video is missing. Restore it or rerun the video step.")
+        }
+        let srtURL = movie.captionURL(in: mediaDirectory)
+        let hasTrack = FileManager.default.fileExists(atPath: srtURL.path)
+        let srt: String
+        if hasTrack {
+            // A translated track can have different words from both the script and the voice.
+            srt = try String(contentsOf: srtURL, encoding: .utf8)
+        } else {
+            let voice = try filmClips(for: ids, run: run).last { $0.kind == .narration }
+            let duration = movie.durationSeconds ?? voice?.duration ?? 0
+            srt = try voice?.srt(trim: duration)
+                ?? FilmCaptions.srt(script: source.outputText, duration: duration, trim: duration)
+        }
+        try writeCaptions(srt, for: movie, format: format)
+    }
+
+    private func writeCaptions(_ srt: String, for movie: MediaAsset, format: CaptionFormat) throws {
+        let track = try FilmCaptions.Track(srt)
+        for ext in format.extensions {
+            let url = movie.captionURL(in: mediaDirectory, extension: ext)
+            if ext == "srt", FileManager.default.fileExists(atPath: url.path) { continue }
+            try (ext == "vtt" ? track.webVTT : srt).write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    #endif
+
     func filmClips(for ids: [UUID], run: WorkflowRun, includeSourceCaptions: Bool = false) throws -> [FilmStudioClip] {
         let runID = run.id
         guard !ids.isEmpty else { return [] }
@@ -1290,14 +1335,20 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         )
         do {
             if let captions = payload.captions {
+                #if os(macOS)
+                try writeCaptions(captions, for: asset, format: asset.kind.isVideoCompatible ? .both : .srt)
+                #else
                 try captions.write(to: asset.captionURL(in: mediaDirectory), atomically: true, encoding: .utf8)
+                #endif
             }
             if !payload.track.isEmpty {
                 try JSONEncoder().encode(payload.track).write(to: asset.trackURL(in: mediaDirectory), options: .atomic)
             }
         } catch {
             try? FileManager.default.removeItem(at: asset.localURL(in: mediaDirectory))
-            try? FileManager.default.removeItem(at: asset.captionURL(in: mediaDirectory))
+            for ext in CaptionFormat.both.extensions {
+                try? FileManager.default.removeItem(at: asset.captionURL(in: mediaDirectory, extension: ext))
+            }
             throw error
         }
         context.insert(asset)
@@ -1448,7 +1499,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     func execute(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
         let step = input.step
         switch step.kind {
-        case .originalText, .splitByPlatform:
+        case .originalText, .splitByPlatform, .exportCaptions:
             return StepExecutionOutput(state: .completed, text: input.upstreamText)
 
         case .findReferences, .factCheck, .webCheck, .newsCheck, .sourcePageCheck, .referenceCheck, .grammarFix:
@@ -1668,7 +1719,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             let resp = try await filmStudio.renderSequence(video: video, audio: soundtrack(input), title: step.title,
                                                            settings: step.renderSettings ?? FilmRenderSettings(), visuals: input.filmClips.filter(\.isCutaway))
             var output = Self.mapFilmResponse(resp, kind: .renderedVideo, title: step.title, text: input.upstreamText)
-            if (step.renderSettings?.exportCaptions ?? video.settings?.exportCaptions) == true {
+            if step.renderSettings?.exportCaptions ?? video.settings?.exportCaptions ?? true {
                 if let captions = video.captions, !output.mediaAssets.isEmpty {
                     output.mediaAssets[0].captions = captions
                 } else {
@@ -1986,10 +2037,23 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                     await AgentActivity.note("Looking at the frames…")
                     // The film is already complete, so a model that can't see images doesn't stop it.
                     do {
-                        if let turn = try await session.reviewTurn() { _ = try await run(turn) }
+                        // An edit was checked for render errors only. Let the designer see the result once.
+                        for pass in 0..<2 {
+                            let before = await session.code
+                            guard var turn = try await session.reviewTurn() else { break }
+                            if try await run(turn) == nil, !turn.sheets.isEmpty {
+                                turn.sheets = []
+                                _ = try await run(turn)
+                                break
+                            }
+                            guard pass == 0, !turn.sheets.isEmpty, await session.code != before,
+                                  await session.unfinished == nil else { break }
+                            await AgentActivity.note("Checking the updated layers…")
+                        }
                     } catch {
                         if error is CancellationError { throw error }
                         if let failure = await session.failure { throw failure }
+                        await AgentActivity.note("The visual check stopped early: \(error.localizedDescription)", kind: .problem)
                     }
                     problem = await session.unfinished
                     if problem != nil { continue }
@@ -2016,6 +2080,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     private func generateComposition(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
         let step = input.step
         var composition = try FilmStudioComposition(step: step, text: input.upstreamText)
+        composition.softCaptions = !input.previewOnly
         // Find out before paying for narration and music.
         if step.usesMotionAgent { try filmStudio.transport.checkCompositionFiles() }
         var cost: Double?
@@ -2104,7 +2169,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                 if planLength { try composition.applyPlannedLength(saved.plan) }
             } else {
                 var request = composition.productionPrompt(narration: narrate, music: score, length: step.videoLength)
-                if custom, let existingVoice {
+                if planLength, let existingVoice {
                     request = "The existing narration lasts \(existingVoice)s. End naturally after it finishes.\n" + request
                 }
                 entry = try .init(plan: await corrected(.scriptAndScore, request) { reply in
@@ -2148,13 +2213,14 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                         return voice.clip.parts[next].start
                     }
                     let length = voice.clip.duration ?? Double(composition.seconds)
-                    try composition.fit(narration: length, followVoice: custom)
+                    try composition.fit(narration: length, followVoice: planLength)
                     payloads += try Self.payloads(voice.clip, takes: voice.takes, title: step.title + " narration", captions: voice.clip.srt(trim: length))
                     audio.append(voice.clip)
                     await AgentActivity.show(FilmPreview(composition, animation: nil, audio: audio, visuals: cutaways))
                 }
-                if custom, let existingVoice {
-                    try composition.fit(narration: existingVoice)
+                if planLength, let existingVoice {
+                    // Auto has no target to honor, so a wrong estimate must not leave a silent tail.
+                    try composition.fit(narration: existingVoice, followVoice: !custom)
                 }
                 if planLength {
                     let target = custom ? " (target \(VideoLength.formatted(step.videoSeconds)))" : ""
@@ -2196,7 +2262,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             var output = Self.mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
             output.modelID = modelID ?? output.modelID
             output.costUSD = cost
-            if step.renderSettings?.exportCaptions == true {
+            if step.exportsVideoCaptions && !input.previewOnly {
                 try addCaptions(to: &output, input: input, script: composition.script, duration: Double(composition.seconds))
             }
             await soundtracks.set(nil as SoundtrackCache.Entry?, for: key)
@@ -2261,7 +2327,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             var output = Self.mapFilmResponse(resp, kind: .video, title: step.title, text: input.upstreamText)
             output.modelID = modelID ?? output.modelID
             output.costUSD = cost
-            if step.renderSettings?.exportCaptions == true {
+            if step.exportsVideoCaptions && !input.previewOnly {
                 let voice = audio.last { $0.kind == .narration }
                 try addCaptions(to: &output, speech: voice, script: composition.script, duration: Double(composition.seconds))
             }
@@ -2379,8 +2445,9 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         }
         try Task.checkCancellation()
         let response = try await filmStudio.generateModelVideo(filmID: input.existingFilmID, model: selected,
-                                                               prompt: prompt, aspect: step.videoAspect, seconds: step.videoSeconds, checkpoint: input.checkpointVideo)
-        var output = Self.mapFilmResponse(response, kind: .video, title: step.title, text: input.upstreamText)
+                                                               prompt: prompt + "\n\nDo not add captions or subtitles.",
+                                                               aspect: step.videoAspect, seconds: step.videoSeconds, checkpoint: input.checkpointVideo)
+        var output = try modelVideoOutput(response, input: input)
         output.costUSD = choiceCost
         return output
     }
@@ -2492,7 +2559,18 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             return try await execute(input)
         }
         let resp = try await filmStudio.checkAndResumeVideoJob(filmID: filmID, itemID: itemID, jobID: jobID)
-        return Self.mapFilmResponse(resp, kind: .video, title: input.step.title, text: input.upstreamText)
+        return try modelVideoOutput(resp, input: input)
+    }
+
+    private func modelVideoOutput(_ response: FilmStudioMediaResponse, input: StepExecutionInput) throws -> StepExecutionOutput {
+        let step = input.step
+        var output = Self.mapFilmResponse(response, kind: .video, title: step.title, text: input.upstreamText)
+        if step.exportsVideoCaptions, output.state == .completed, !output.mediaAssets.isEmpty {
+            let script = input.upstreamText.trimmed.isEmpty ? step.instructions : input.upstreamText
+            try addCaptions(to: &output, input: input, script: script,
+                            duration: response.durationSeconds ?? Double(step.videoSeconds))
+        }
+        return output
     }
 
     /// The files of one track. Each keeps the arrangement, so the track survives if one is removed from the library.

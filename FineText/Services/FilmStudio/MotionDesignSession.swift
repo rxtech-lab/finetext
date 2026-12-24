@@ -11,8 +11,8 @@ typealias MotionDesigner = @Sendable (
 actor MotionDesignSession {
   struct Turn: Sendable {
     let prompt: String
-    /// A sheet of rendered frames for the agent to look at.
-    var frames: Data?
+    /// Several small sheets keep individual frames legible even on long films.
+    var sheets: [Data] = []
   }
 
   struct Reply: Sendable {
@@ -47,7 +47,7 @@ actor MotionDesignSession {
   private let brief: String
   /// What the agent looks for in the rendered frames.
   private let checks: String
-  private let frameCount: Int
+  private let translating: Bool
   private let model: String
   /// Tools can be called from the tool server's own tasks, which don't inherit the step's task-local value.
   private let activity: AgentActivity.Key?
@@ -76,9 +76,13 @@ actor MotionDesignSession {
     hasCutaways = !visuals.isEmpty
     maxRounds = min(12, composition.sceneCount) * 3 + 12
     brief = composition.motionPrompt(visuals: visuals, audio: audio, concept: concept, inSteps: true)
-    frameCount = max(9, composition.sectionCount * 2)
+    translating = false
     checks = """
-      The film is complete. The attached sheet shows frames of it with their times.
+      Review the finished animation. Use the time labels on the attached frames and trace the source between samples. \
+      If images are unavailable, inspect the source for these issues before replying.
+      Check occlusion in every scene. Follow SVG paint order and parent stacking contexts through motion and fades. \
+      Look for props hiding faces or gestures, paths crossing subjects or text, unintended solid black shapes and stray transition layers. \
+      Compare transformed positions at the closest approach. Reorder, mask or reroute only the offending layers, keeping intentional depth.
       \(composition.sectionCount > 1 ? "Keep the individual clip components, their timing and their distinct designs. Check for repeated scenes." : "")
       Look for text that is cut off, too small or overlapping, empty or unbalanced frames, weak contrast, and scenes that look alike.
       Check the source between sampled frames. At each Magic Move, verify that the shared object never jumps, disappears or appears twice.
@@ -106,7 +110,7 @@ actor MotionDesignSession {
     // The original edit stays as it is.
     hasCutaways = false
     maxRounds = 24
-    frameCount = 18
+    translating = true
     brief = """
       You are localizing a finished Remotion film into \(language.name) (\(language.code)). These files are a copy of the original project, \
       and its on-screen text has already been translated. The original is not affected by your edits.
@@ -163,16 +167,21 @@ actor MotionDesignSession {
   /// Show the agent what it made. Tool results are text only, so frames need their own turn.
   func reviewTurn() async throws -> Turn? {
     guard let clip, let code else { return nil }
-    let frames = try await filmStudio.frames(of: clip, fps: composition.fps, count: frameCount)
-    guard let sheet = FilmContactSheet.jpeg(frames) else { return nil }
+    let numbers = translating ? nil : composition.reviewFrames(in: MotionFiles(code))
+    let frames = try await filmStudio.frames(of: clip, fps: composition.fps, count: numbers?.count ?? 18,
+                                             numbers: numbers, thumbnailSize: 480)
+    let sheets = stride(from: 0, to: frames.count, by: 9).compactMap { start in
+      FilmContactSheet.jpeg(Array(frames[start...].prefix(9)))
+    }
+    guard !sheets.isEmpty || !translating else { return nil }
     return Turn(prompt: brief + """
 
 
       \(checks)
       Fix real problems with small edit_video calls and keep everything that works. \
-      If it already looks right, or you can't see the image, reply “Done” without calling a tool.
+      If the checks pass, reply “Done” without calling a tool.
       \(Self.current(code))
-      """, frames: sheet)
+      """, sheets: sheets)
   }
 
   /// What still has to happen before the film can be rendered.
@@ -297,7 +306,7 @@ actor MotionDesignSession {
       (composition, code, cuts, problem, working) = (candidate, newCode, newCuts, nil, newCode)
       await AgentActivity.show(FilmPreview(candidate, animation: try candidate.source(), audio: audio, visuals: visuals))
       let left = Self.placeholders(in: newCode)
-      return "Saved and checked. " + (left.isEmpty ? "Every scene is drawn." : "\(left.count) still to draw:\n" + left.joined(separator: "\n"))
+      return "Sample frames rendered. Check visual overlap separately. " + (left.isEmpty ? "Every scene is drawn." : "\(left.count) still to draw:\n" + left.joined(separator: "\n"))
     } catch FilmStudioError.invalidComposition(let reason) {
       if staging, working != nil, let clip {
         // Put the last working version back, so a render never picks up the broken one.

@@ -106,6 +106,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
     The video is a Remotion composition stored in Film Studio.
 
     How to work
+    - Captions are separate WebVTT and SRT files. Never draw subtitles into the animation.
     - Call get_video first. It returns the current source files, timing and audio.
     - Make the change with edit_video for small edits, or write_video for new files and redesigns. Both compile the film once and return errors to fix. \
     Each takes several files or edits in one call. Put a new scene in its own file, such as src/scenes/City.tsx, and import it in src/Composition.tsx. \
@@ -372,7 +373,11 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
         let captions = try current.audio.first { $0.kind == .narration }.flatMap { voice in
           try voice.srt(trim: voice.duration ?? Double(film.seconds))
         }
-        if step.renderSettings?.exportCaptions == true, !output.mediaAssets.isEmpty { output.mediaAssets[0].captions = captions }
+        if step.exportsVideoCaptions, !output.mediaAssets.isEmpty {
+          let duration = Double(film.seconds)
+          output.mediaAssets[0].captions = try current.video.captions ?? captions
+            ?? FilmCaptions.srt(script: result.outputText, duration: duration, trim: duration)
+        }
         // Keep the audio that is still in use next to the new video.
         output.mediaAssets = try audioPayloads(current.audio, captions: captions, title: step.title) + output.mediaAssets
         try studio.workflowEngine.applyRevision(output, to: step.id, in: run)

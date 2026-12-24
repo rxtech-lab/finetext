@@ -2,6 +2,7 @@ import Foundation
 
 enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
   case circularConnection(stepTitles: [String])
+  case invalidCaptionInput
   case invalidVideoInput
   case missingTranslationParts
   case missingVideoLanguage
@@ -16,6 +17,8 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
     case .circularConnection(let titles):
       let path = titles.joined(separator: " → ")
       return "This flow contains a circular connection (\(path)). Remove the loop before running."
+    case .invalidCaptionInput:
+      return "Place Export Captions directly after Generate Video or Translate Video Project and use its output."
     case .invalidVideoInput:
       return "Place Translate Video Project directly after an editable Film Studio video and use its output."
     case .missingTranslationParts:
@@ -109,6 +112,13 @@ enum WorkflowGraphValidator {
       throw WorkflowValidationError.missingDraftTarget
     }
 
+    for step in steps where step.kind == .exportCaptions {
+      let parents = edges.filter { $0.toStepID == step.id }
+      guard step.usesPreviousOutput, parents.count == 1, let parent = parents.first,
+            stepByID[parent.fromStepID]?.kind.outputType == .video else {
+        throw WorkflowValidationError.invalidCaptionInput
+      }
+    }
     for step in steps where step.kind == .translateVideo {
       guard !step.translatedParts.isEmpty else { throw WorkflowValidationError.missingTranslationParts }
       let parents = edges.filter { $0.toStepID == step.id }

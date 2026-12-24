@@ -1,5 +1,34 @@
 import Foundation
 
+extension FilmStudioComposition {
+  func sectionSeconds(_ index: Int) -> Range<Int> {
+    (index * seconds / sectionCount)..<((index + 1) * seconds / sectionCount)
+  }
+
+  /// Keep time coverage even when the model marks many crossings in just one scene.
+  /// Clip clocks restart at zero. A frame number sent to Film Studio is always global.
+  func reviewFrames(in files: MotionFiles) -> [Int] {
+    let samples = sectionCount == 1 ? max(9, sceneCount * 2) : min(6, 72 / sectionCount)
+    var result = [Int]()
+    for index in 0..<sectionCount {
+      let span = sectionSeconds(index)
+      let path = sectionCount == 1 ? MotionFiles.entry : "src/clips/Clip\(index + 1).tsx"
+      let line = files.sources[path]?.firstMatch(of: /(?m)^[ \t]*\/\/ Review frames:[ \t]*([0-9, \t]+)/)
+      let marks = line?.1.split(separator: ",").compactMap { Int(String($0).trimmed) } ?? []
+      let length = span.count * fps
+      let count = min(samples, length)
+      for slot in 0..<count {
+        let start = slot * length / count, end = (slot + 1) * length / count
+        // Favor the closing pose over the fade on the very last frame.
+        let fallback = slot == count - 1 ? max(start, length - max(1, min(2 * fps, length / 20))) : (start + end) / 2
+        let local = marks.first { (start..<end).contains($0) } ?? fallback
+        result.append(span.lowerBound * fps + local)
+      }
+    }
+    return result
+  }
+}
+
 /// Build one editable composition from consecutive, independently authored clips. Each clip gets its own file.
 /// FineText owns the timeline, so a model can neither shorten the film nor loop an earlier section.
 struct MotionSections: Sendable {
@@ -11,13 +40,8 @@ struct MotionSections: Sendable {
   private(set) var cuts: [MotionCutRequest] = []
   var complete: Bool { bodies.count == film.sectionCount }
 
-  private func seconds(_ index: Int) -> Range<Int> {
-    let count = film.sectionCount
-    return (index * film.seconds / count)..<((index + 1) * film.seconds / count)
-  }
-
   var frames: Range<Int> {
-    let span = seconds(bodies.count)
+    let span = film.sectionSeconds(bodies.count)
     return (span.lowerBound * film.fps)..<(span.upperBound * film.fps)
   }
 
@@ -40,7 +64,7 @@ struct MotionSections: Sendable {
   }
 
   var prompt: String {
-    let span = seconds(bodies.count)
+    let span = film.sectionSeconds(bodies.count)
     let history = bodies.enumerated().map { i, body in
       "\(i + 1). \(body.prefix(while: { !$0.isNewline }).prefix(240))"
     }.joined(separator: "\n")
@@ -54,13 +78,14 @@ struct MotionSections: Sendable {
     Draw at least five different scenes illustrating this passage with moving diagrams, objects or characters. \
     Use fresh visuals and staging for each idea. Never replay a previous clip or cycle through layouts. \
     Keep the same palette and type, picking up the previous closing object in the first frame. \
-    Keep text short, in \(film.language?.name ?? "the source language"), legible and inside the central 84%. Sound is mixed separately.
+    Keep text short, in \(film.language?.name ?? "the source language"), legible and inside the central 84%. Sound is mixed separately. Never draw captions or subtitles.
     \(film.allows3D && bodies.isEmpty ? "Use ThreeCanvas to model and animate a subject from this passage." : "")
     \(MotionSource.rules(allows3D: film.allows3D, clipBody: true))
     \(imports)
     Reply with one ```tsx block containing ONLY the body of a React function component, including return (<AbsoluteFill>...</AbsoluteFill>). \
     No imports, exports, outer function or loops of the clip. Clamp interpolation. Keep it under \(byteBudget) UTF-8 bytes. \
     Start with a // comment describing this clip's visuals, colors, and closing object for the next designer.
+    On the second line write // Review frames: followed by comma-separated local frame numbers of crowded poses and crossings.
     \(catalog.isEmpty ? "" : """
     Then return a ```json block {"cuts":[{"index":\(available[0]),"start":0.2,"end":0.8}]}. \
     Use at least one of these cutaways, each at most once. Times are local seconds. Avoid overlaps and respect clip lengths.
@@ -110,7 +135,7 @@ struct MotionSections: Sendable {
     }
     let offered = available
     let selected = MotionCutRequest.List.parse(reply) ?? []
-    let span = seconds(bodies.count)
+    let span = film.sectionSeconds(bodies.count)
     guard (offered.isEmpty || !selected.isEmpty), Set(selected.map(\.index)).count == selected.count,
           selected.allSatisfy({ offered.contains($0.index) && $0.start >= 0 && $0.end <= Double(span.count) }) else {
       throw FilmStudioError.invalidComposition("Use only the listed cutaways, once each, with times in this clip.")
@@ -126,7 +151,7 @@ struct MotionSections: Sendable {
     }
     let clipImports = bodies.indices.map { "import {Clip\($0 + 1)} from './clips/Clip\($0 + 1)';" }
     let timeline = bodies.indices.map { i in
-      let span = seconds(i)
+      let span = film.sectionSeconds(i)
       return "  <Sequence from={\(span.lowerBound * film.fps)} durationInFrames={\(span.count * film.fps)}><Clip\(i + 1) /></Sequence>"
     }
     let film = ["import React from 'react';", "import {AbsoluteFill, Sequence} from 'remotion';"] + clipImports

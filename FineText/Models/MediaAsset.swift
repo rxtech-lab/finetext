@@ -151,8 +151,14 @@ struct FilmTrackPart: Codable, Hashable, Sendable {
     baseDirectory.appending(path: relativeFilePath)
   }
 
-  func captionURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> URL {
-    localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension("srt")
+  func captionURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory, extension ext: String = "srt") -> URL {
+    localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension(ext)
+  }
+
+  func captionFiles(_ format: CaptionFormat = .both, in directory: URL = ManagedMediaStore.defaultDirectory) -> [URL] {
+    guard kind.isVideoCompatible else { return [] }
+    return format.extensions.map { captionURL(in: directory, extension: $0) }
+      .filter { FileManager.default.fileExists(atPath: $0.path) }
   }
 
   /// Every recording of a multi-part track keeps the whole arrangement, so removing one from the library doesn't lose it.

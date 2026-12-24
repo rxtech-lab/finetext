@@ -246,6 +246,7 @@ enum StepDataType: String, CaseIterable, Codable, Hashable, Sendable {
   case narration
   case music
   case composition
+  case captions
 }
 
 enum MediaGenerationLocation: String, CaseIterable, Codable, Hashable, Sendable {
@@ -315,6 +316,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case generateImage
   case generateVideo
   case translateVideo
+  case exportCaptions
   case generateAudio
   case generateNarrative
   case generateNarration
@@ -343,6 +345,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Humanize"
     case .generateImage: "Generate Image"
     case .generateVideo: "Generate Video"
+    case .exportCaptions: "Export Captions"
     case .translateVideo: "Translate Video Project"
     case .generateAudio: "Generate Audio"
     case .generateNarrative: "Generate Narrative"
@@ -371,7 +374,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .rewrite: "Changes structure, tone, length, or style."
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
-    case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
+    case .generateVideo: "Create a video with separate WebVTT and SRT caption files."
+    case .exportCaptions: "Save soft captions as separate WebVTT or SRT files beside the video."
     case .translateVideo: "Copy the Film Studio project and choose what to translate in the copy. The original stays unchanged."
     case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
@@ -401,6 +405,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "wand.and.sparkles"
     case .generateImage: "photo.badge.plus"
     case .generateVideo: "film"
+    case .exportCaptions: "captions.bubble.fill"
     case .translateVideo: "captions.bubble"
     case .generateAudio: "waveform"
     case .generateNarrative: "text.book.closed"
@@ -419,7 +424,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     switch self {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize:
       return .text
-    case .generateImage, .generateVideo, .translateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
+    case .generateImage, .generateVideo, .translateVideo, .exportCaptions, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
     case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop:
       return .workflow
@@ -431,7 +436,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .translateVideo: .text
     case .generateImage: .image
     case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop,
-         .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
+         .exportCaptions, .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
 
@@ -449,7 +454,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var isPaidOrExternal: Bool {
     switch self {
-    case .originalText, .splitByPlatform, .compose, .review, .updateDraft:
+    case .originalText, .splitByPlatform, .compose, .review, .updateDraft, .exportCaptions:
       return false
     default:
       return true
@@ -464,6 +469,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .references
     case .generateImage:
       return .image
+    case .exportCaptions:
+      return .captions
     case .generateVideo, .translateVideo:
       return .video
     case .generateAudio:
@@ -528,6 +535,20 @@ struct FilmRenderSettings: Codable, Hashable, Sendable {
   }
 }
 
+enum CaptionFormat: String, Codable, CaseIterable, Sendable {
+  case vtt, srt, both
+
+  var title: String {
+    switch self {
+    case .vtt: "WebVTT (.vtt)"
+    case .srt: "SubRip (.srt)"
+    case .both: "WebVTT and SRT"
+    }
+  }
+
+  var extensions: [String] { self == .both ? ["vtt", "srt"] : [rawValue] }
+}
+
 enum VideoTranslationPart: String, CaseIterable, Codable, Sendable {
   case remotion, captions, narration
 
@@ -549,6 +570,11 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var orderIndex: Int
   var instructions: String
   var targetLanguageCode: String?
+  private var savedCaptionFormat: CaptionFormat?
+  var captionFormat: CaptionFormat {
+    get { savedCaptionFormat ?? .both }
+    set { savedCaptionFormat = newValue }
+  }
   var translationParts: Set<VideoTranslationPart>?
   var translatedParts: Set<VideoTranslationPart> { translationParts ?? Set(VideoTranslationPart.allCases) }
   var toneRaw: String?
@@ -619,6 +645,14 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   static let agentVideoModel = automaticModel
   var audioSelection: String? { isMusic ? musicModelID : speechProvider }
   var choosesAudioModel: Bool { kind.isAudioStep && audioSelection == Self.automaticModel }
+  var exportsVideoCaptions: Bool {
+    get { renderSettings?.exportCaptions ?? true }
+    set {
+      var settings = renderSettings ?? FilmRenderSettings()
+      settings.exportCaptions = newValue
+      renderSettings = settings
+    }
+  }
   var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
   var isEditableVideo: Bool { (kind == .generateVideo && !usesVideoModel) || kind == .translateVideo }
   var videoLabel: String {
@@ -653,7 +687,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   }
   var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
   var effectiveLocation: MediaGenerationLocation {
-    kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
+    if kind == .exportCaptions { return .local }
+    return kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
   }
 
   var outputFormat: RewriteOutputFormat {
@@ -817,6 +852,7 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       emailBcc ?? "",
       emailSubject ?? "",
     ]
+    if kind == .exportCaptions { values.append(captionFormat.rawValue) }
     if kind == .translateVideo {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
     }

@@ -355,22 +355,33 @@ final class FilmStudioClient: Sendable {
     }
   }
 
-  /// Evenly spaced frames of a saved composition, for the agent to look at.
-  func frames(of video: FilmStudioClip, fps: Int, count: Int) async throws -> [FilmFrame] {
+  /// Decode review thumbnails directly so a long film never holds dozens of full-resolution bitmaps.
+  func frames(of video: FilmStudioClip, fps: Int, count: Int, numbers: [Int]? = nil, thumbnailSize: Int? = nil) async throws -> [FilmFrame] {
     let folder = FileManager.default.temporaryDirectory.appending(path: "FineText-Frames-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
     try await renderQueue.enqueue(label: video.filmID) {
-      _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: [
+      var arguments: [String: any Sendable] = [
         "film": video.filmID, "footage_id": Self.itemID(video.sourceID), "count": count, "output_dir": folder.path
-      ])
+      ]
+      arguments["frame_numbers"] = numbers
+      _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: arguments)
     }
     // Film Studio names each file frame-<number>-<id>.png.
     let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
     return files.compactMap { file -> FilmFrame? in
       let parts = file.lastPathComponent.split(separator: "-")
       guard file.pathExtension == "png", parts.count > 1, let frame = Int(parts[1]),
-            let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+            let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+      let image: CGImage?
+      if let thumbnailSize {
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+          kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: thumbnailSize,
+          kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+      } else {
+        image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+      }
+      guard let image else { return nil }
       return FilmFrame(time: Double(frame) / Double(max(1, fps)), image: image)
     }.sorted { $0.time < $1.time }
   }

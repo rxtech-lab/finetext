@@ -47,6 +47,7 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case summaryNatural
   case summaryImage
   case summaryVideo
+  case summaryExportCaptions
   case summaryTranslateVideo
   case summaryMusic
   case summaryNarration

@@ -105,7 +105,7 @@ extension MotionEdit {
         return headers
       }))
     }
-    guard client.capabilities.contains(.mcpServers), turn.frames == nil || client.capabilities.contains(.attachments) else { return nil }
+    guard client.capabilities.contains(.mcpServers), turn.sheets.isEmpty || client.capabilities.contains(.attachments) else { return nil }
 
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FineText-Agent-\(UUID())")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -119,7 +119,7 @@ extension MotionEdit {
       ? FineTextAgentPermissions(threadID: thread, allowedNames: Set(names)) : AllowAllPermissions()
     let request = AgentSendRequest(
       threadID: thread, prompt: turn.prompt,
-      attachments: turn.frames.map { [AgentAttachment(kind: .image($0, mimeType: "image/jpeg"), label: "Rendered frames")] } ?? [],
+      attachments: turn.sheets.map { AgentAttachment(kind: .image($0, mimeType: "image/jpeg"), label: "Rendered frames") },
       workingDirectory: directory, model: model, contextText: role, toolServer: server, permissions: permissions,
       localTools: tools, toolContext: context, allowedTools: names, disallowedTools: external ? .claudeDefaultTools() : [],
       maxToolIterations: session.maxRounds

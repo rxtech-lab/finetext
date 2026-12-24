@@ -191,6 +191,9 @@ extension AgentToolCall {
     from list_flows. Verify the alias on every member of that post in the result.
     Look up custom_platforms in list_workspace_state or use create_custom_platform to save new rules. Use
     platform "custom" and the returned preset_id for these manual destinations. Aliases belong to the flow.
+  - generateVideo outputs the movie and separate WebVTT and SRT files by default.
+    To re-export captions, use exportCaptions directly after generateVideo or translateVideo.
+    Set caption_format to vtt, srt or both. Never draw subtitles into the animation.
   - Use translateVideo directly after an editable generateVideo (no video_model_id) with target_language_code
     and depends_on_previous true. Set translation_parts to any subset of remotion, captions and narration.
     Omitting it defaults to all three for a new step. Re-recording speech uses credits.
@@ -1495,7 +1498,9 @@ extension AgentToolCall {
         "agent_direction": .object(["type": .string("boolean"), "description": .string("Ask the rewrite agent for music or narration direction.")]),
         "resolution": .object(["type": .string("integer"), "description": .string("Short edge in pixels: 720, 1080, 1440, 2160. For compose or editable video.")]),
         "fps": .object(["type": .string("integer"), "description": .string("24, 25, 30, 50 or 60 for compose or editable video.")]),
-        "export_captions": .object(["type": .string("boolean"), "description": .string("Write a separate SRT from the script with estimated timings.")]),
+        "caption_format": .object(["type": .string("string"), "enum": .array(CaptionFormat.allCases.map { .string($0.rawValue) }),
+          "description": .string("exportCaptions only. Defaults to both.")]),
+        "export_captions": .object(["type": .string("boolean"), "description": .string("Write separate WebVTT and SRT files using narration or estimated script timing. Defaults to true for generateVideo.")]),
         "video_model_id": .object(["type": .string("string"), "description": .string("generateVideo only. Use an id from list_video_models or auto for agent selection. Omit for a local composition. Mutually exclusive with film_studio_mode.")]),
         "video_length": .object(["type": .string("string"), "enum": .array(VideoLength.allCases.map { .string($0.rawValue) }),
           "description": .string("Editable video only. Short (default) is 30s, medium 90s, long 300s. Auto lets the agent choose at run time. Custom requires duration_seconds.")]),
@@ -1603,6 +1608,14 @@ extension AgentToolCall {
         splitPlatforms: splitPlatforms
       )
       if let length { step.videoLength = length }
+      if let value = item["caption_format"] {
+        guard kind == .exportCaptions, let format = value.stringValue.flatMap(CaptionFormat.init(rawValue:)) else {
+          throw ToolMessageError("Use vtt, srt or both for caption_format on exportCaptions.")
+        }
+        step.captionFormat = format
+      } else if kind == .exportCaptions, let existing {
+        step.captionFormat = existing.captionFormat
+      }
       if let parts = item["translation_parts"] {
         guard kind == .translateVideo, let list = parts.arrayValue, !list.isEmpty else {
           throw ToolMessageError("Select at least one translation_parts value for translateVideo.")
@@ -1647,10 +1660,11 @@ extension AgentToolCall {
       if item["resolution"] != nil || item["fps"] != nil || item["export_captions"] != nil {
         let edge = item["resolution"]?.numberValue.flatMap { Int(exactly: $0) }
         let fps = item["fps"]?.numberValue.flatMap { Int(exactly: $0) }
-        guard kind == .compose || (kind == .generateVideo && !step.usesVideoModel),
+        guard kind == .compose || kind == .generateVideo,
+              !step.usesVideoModel || (item["resolution"] == nil && item["fps"] == nil),
               item["resolution"] == nil || FilmRenderSettings.resolutions.contains(edge ?? 0),
               item["fps"] == nil || FilmRenderSettings.frameRates.contains(fps ?? 0) else {
-          throw ToolMessageError("Choose supported export settings on Compose or an editable video.")
+          throw ToolMessageError("Use caption settings on Generate Video or Compose. Resolution and frame rate require Compose or an editable video.")
         }
         step.renderSettings = FilmRenderSettings(shortEdge: edge, fps: fps, exportCaptions: item["export_captions"]?.boolValue)
       }
@@ -1838,6 +1852,7 @@ extension AgentToolCall {
           }
           else { s["film_studio_mode"] = step.videoMode.rawValue }
         }
+        if step.kind == .exportCaptions { s["caption_format"] = step.captionFormat.rawValue }
         if step.kind == .translateVideo { s["translation_parts"] = step.translatedParts.map(\.rawValue).sorted() }
         s["resolution"] = step.renderSettings?.shortEdge
         s["fps"] = step.renderSettings?.fps

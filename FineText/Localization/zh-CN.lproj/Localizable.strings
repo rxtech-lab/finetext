@@ -480,6 +480,7 @@
 "summaryNatural" = "润色文字";
 "summaryImage" = "生成配图";
 "summaryVideo" = "制作视频";
+"summaryExportCaptions" = "导出字幕文件";
 "summaryTranslateVideo" = "将视频译成%@";
 "summaryMusic" = "制作配乐";
 "summaryNarration" = "添加旁白";
