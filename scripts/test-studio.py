@@ -76,6 +76,8 @@ def run_tests(binary, temporary):
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
     binary = Path(temporary) / 'studio_tests'
+    for localization in (root / 'FineText/Localization').glob('*.lproj'):
+        shutil.copytree(localization, Path(temporary) / localization.name)
     sources = [
         'FineText/Localization/LocalizableKey.swift',
         'FineText/Models.swift',
@@ -88,11 +90,17 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/GrammarMarkup.swift',
         'FineText/Services/DraftMarkdown.swift',
         'FineText/Views/Drafts/RichDraftEditorView.swift',
+        'FineText/Views/Drafts/DraftBlocks.swift',
+        'FineText/Views/Drafts/DraftMediaGeneration.swift',
+        'FineText/Services/DraftMediaStore.swift',
+        'FineText/Services/DraftAutosave.swift',
+        'FineText/Views/LazyMenu.swift',
         'FineText/Views/Drafts/DraftReferenceEditor.swift',
         'FineText/Models/ContentDraft.swift',
         'FineText/Models/DraftReference.swift',
         'FineText/Models/DraftVersion.swift',
         'FineText/Models/DraftImage.swift',
+        'FineText/Models/DraftStatistics.swift',
         'FineText/Models/DraftEditing.swift',
         'FineText/Models/TextDiff.swift',
         'FineText/Models/AgentChatSession.swift',
@@ -115,10 +123,12 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Workflow/StarterFlows.swift',
         'FineText/Services/Workflow/WorkflowGraphValidator.swift',
         'FineText/Services/Workflow/WorkflowExecutionEngine.swift',
+        'FineText/Services/Workflow/FlowExplainer.swift',
         'FineText/Services/Research/ResearchService.swift',
         'FineText/Services/Research/EvidenceClient.swift',
         'FineText/Services/FlowcyEndpoint.swift',
         'FineText/Services/FilmStudio/FilmStudioComposition.swift',
+        'FineText/Services/FilmStudio/FilmSoundtrack.swift',
         'FineText/Services/FilmStudio/MotionDesignSession.swift',
         'FineText/Services/FilmStudio/MotionSections.swift',
         'FineText/Services/FilmStudio/FilmContactSheet.swift',
@@ -147,9 +157,14 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'scripts/tests/FlowcyStreamTests.swift',
         'scripts/tests/VideoTranslationTests.swift',
         'scripts/tests/MotionDesignTests.swift',
+        'scripts/tests/SoundtrackTests.swift',
         'scripts/tests/PostContentTests.swift',
+        'scripts/tests/FlowExplainerTests.swift',
         'scripts/tests/DraftImprovementTests.swift',
         'scripts/tests/DraftSyncTests.swift',
+        'scripts/tests/DraftBlockTests.swift',
+        'scripts/tests/DraftAutosaveTests.swift',
+        'scripts/tests/DraftStatisticsTests.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
     swiftc = ['swiftc', '-swift-version', '6', '-strict-concurrency=complete',

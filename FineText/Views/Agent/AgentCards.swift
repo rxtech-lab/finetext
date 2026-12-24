@@ -3,13 +3,19 @@ import SwiftUI
 
 // The cards shared by a step's Create chat and its Refine chat, so both read as one conversation.
 
-/// A scrolling chat that follows new output until the reader scrolls up.
+enum AgentCardLayout {
+  static let spacing: CGFloat = 14
+  static let padding: CGFloat = 20
+}
+
+/// A scrolling chat that follows new output until the reader scrolls up or sends something.
 struct AgentCardList<Content: View>: View {
-  /// Changes when the reader sends something, which always scrolls to it.
-  var latest: AnyHashable?
+  /// The id of the reader's latest prompt. A new one scrolls to the top and stays there.
+  var latest: UUID?
   @ViewBuilder let content: Content
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var following = true
+  @State private var atBottom = true
 
   private struct Metrics: Equatable {
     let offset, bottom, height: CGFloat
@@ -17,36 +23,41 @@ struct AgentCardList<Content: View>: View {
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 14) { content }
-        .padding(20)
+      VStack(alignment: .leading, spacing: AgentCardLayout.spacing) { content }
+        .scrollTargetLayout()
+        .padding(AgentCardLayout.padding)
     }
     .scrollPosition($position)
     .onScrollGeometryChange(for: Metrics.self) { geometry in
       Metrics(offset: geometry.visibleRect.minY, bottom: geometry.visibleRect.maxY, height: geometry.contentSize.height)
     } action: { old, new in
-      if new.bottom >= new.height - 1 {
-        following = true
+      atBottom = new.bottom >= new.height - 1
+      if atBottom {
+        // A new prompt also ends at the bottom. Only the reader resumes following from there.
+        if position.isPositionedByUser { following = true }
       } else if new.offset < old.offset {
         following = false
       } else if following && new.height > old.height {
         position.scrollTo(edge: .bottom)
       }
     }
-    .onChange(of: latest) { jump() }
+    .onChange(of: latest) { _, id in
+      guard let id else { return }
+      following = false
+      Task { withAnimation(.snappy) { position.scrollTo(id: id, anchor: .top) } }
+    }
     .overlay(alignment: .bottom) {
-      if !following {
-        Button(action: jump) {
+      if !following && !atBottom {
+        Button {
+          following = true
+          position.scrollTo(edge: .bottom)
+        } label: {
           Label("Jump to latest", systemImage: "arrow.down")
         }
         .buttonStyle(.glass)
         .padding(.bottom, 12)
       }
     }
-  }
-
-  private func jump() {
-    following = true
-    position.scrollTo(edge: .bottom)
   }
 }
 
@@ -242,6 +253,11 @@ struct AgentMessageCards: View {
       AgentCodeDisclosure(title: "Script", text: value("script"))
     case "set_music" where !value("prompt").isEmpty:
       AgentCodeDisclosure(title: "Direction", text: value("prompt"))
+    case "ask_user":
+      if let card = call.uiCard {
+        DisclosureGroup("Question") { AgentJSONUIView(spec: card.spec).padding(.top, 8) }
+          .font(.callout)
+      }
     default:
       EmptyView()
     }
@@ -256,7 +272,7 @@ struct AgentMessageCards: View {
     case "set_music": "Music"
     case "render_video": "Render"
     case "ask_user": "Question for you"
-    default: LocalizedStringKey(name.replacingOccurrences(of: "_", with: " ").localizedCapitalized)
+    default: LocalizedStringKey(AgentToolTitle.title(name))
     }
   }
 

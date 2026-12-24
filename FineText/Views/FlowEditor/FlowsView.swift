@@ -1754,7 +1754,7 @@ struct RewriteHistoryButton: View {
   }
 }
 
-private struct DestinationLanguagePicker: View {
+struct DestinationLanguagePicker: View {
   @Binding var code: String?
 
   var body: some View {
@@ -1774,6 +1774,7 @@ private struct StepMediaOutput: View {
   @Environment(StudioController.self) private var studio
   let assets: [MediaAsset]
   @State private var playingID: UUID?
+  @State private var livePreview: MediaAsset?
 
   var body: some View {
     ForEach(assets) { asset in
@@ -1787,7 +1788,7 @@ private struct StepMediaOutput: View {
                 }
             } else {
               VideoThumbnail(asset: asset, style: .step) {
-                playingID = asset.id
+                if asset.isLiveMotion { livePreview = asset } else { playingID = asset.id }
               }
             }
           }
@@ -1850,6 +1851,7 @@ private struct StepMediaOutput: View {
         }
       }
     }
+    .sheet(item: $livePreview) { VideoPreviewSheet(title: $0.title, url: $0.localURL()) }
   }
 }
 
@@ -2089,7 +2091,7 @@ private struct StepConfiguration: View {
         }
         Text(step.isMusic
           ? "Film Studio generates a 30 or 60 second track."
-          : "Film Studio speaks the script as written.")
+          : "Film Studio speaks the script as written. Long scripts are recorded in parts and joined.")
       }
     }
 
@@ -2299,7 +2301,7 @@ private struct VideoStepConfiguration: View {
               systemImage: "exclamationmark.triangle")
           .foregroundStyle(.orange)
       } else {
-        Text("Narration and music use Film Studio credits. The agent builds 3D models from shapes, lights and materials.")
+        Text("Narration and music use Film Studio credits. Each chapter gets its own music, so longer videos use more. The agent builds 3D models from shapes, lights and materials.")
       }
     }
     .toggleStyle(.switch)
@@ -2347,7 +2349,7 @@ private struct CustomVideoLengthField: View {
   }
 }
 
-private struct SpeechProviderPicker: View {
+struct SpeechProviderPicker: View {
   @Binding var selection: String?
 
   var body: some View {
@@ -2359,7 +2361,7 @@ private struct SpeechProviderPicker: View {
   }
 }
 
-private struct FilmModelPicker: View {
+struct FilmModelPicker: View {
   @Environment(StudioController.self) private var studio
   let capability: FilmModelCapability
   @Binding var selection: String?

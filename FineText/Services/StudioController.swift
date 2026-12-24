@@ -15,6 +15,7 @@ extension Workspace {
 @MainActor @Observable final class StudioController {
   let context: ModelContext
   let workspace: Workspace
+  let autosave: DraftAutosave
   private(set) var storageHealth: StorageHealth
   let filmStudio: FilmStudioClient
   let workflowEngine: WorkflowExecutionEngine
@@ -23,6 +24,7 @@ extension Workspace {
   let evidence: EvidenceClient
   /// Passages selected in the editor, waiting in the assistant window.
   var agentQueue: [DraftEditRequest] = []
+  var draftMediaJobs: [DraftMediaJob] = []
   let publishingService: PublishingService
   let performanceService: PerformanceTrackingService
   let insightsService: InsightsAgentService
@@ -88,7 +90,9 @@ extension Workspace {
     workspace: Workspace,
     filmStudio: FilmStudioClient? = nil
   ) {
-    self.context = container.mainContext
+    let context = container.mainContext
+    self.context = context
+    autosave = DraftAutosave { try context.save() }
     self.storageHealth = storageHealth
     self.workspace = workspace
     let filmStudio = filmStudio ?? FilmStudioClient(transport: LiveFilmStudioTransport(token: {
@@ -143,6 +147,15 @@ extension Workspace {
     self.insightsService = InsightsAgentService(context: container.mainContext)
 
     reloadAll()
+
+    autosave.onFailure = { [weak self] error in
+      self?.showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+    }
+    for name in [NSApplication.didResignActiveNotification, NSApplication.willTerminateNotification] {
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [autosave] _ in
+        MainActor.assumeIsolated { autosave.flush() }
+      }
+    }
 
     if selectedPublishedPostID == nil {
       selectedPublishedPostID = publishedPosts.first(where: { $0.title == "FineText launch" })?.id ?? publishedPosts.first?.id
@@ -283,23 +296,23 @@ extension Workspace {
     showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
   }
 
+  /// Every edit saves itself shortly after the last change.
+  func draftEdited(_ draft: ContentDraft) {
+    moveToFront(draft)
+    autosave.schedule()
+  }
+
   /// Keep the cached draft list in edit order without refetching the store on every keystroke.
-  func markDraftEdited(_ draft: ContentDraft) {
+  private func moveToFront(_ draft: ContentDraft) {
     draft.updatedAt = .now
     guard drafts.first?.id != draft.id, let index = drafts.firstIndex(where: { $0.id == draft.id }) else { return }
     drafts.remove(at: index)
     drafts.insert(draft, at: 0)
   }
 
-  func saveDraft(_ draft: ContentDraft, successMessage: String? = nil) {
-    markDraftEdited(draft)
-    do {
-      try context.save()
-      let message = storageHealth.isPersistent ? "Draft saved locally" : "Draft updated in temporary session"
-      showOverlay(successMessage ?? message, symbol: "checkmark.circle")
-    } catch {
-      showOverlay("Couldn’t save draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
-    }
+  /// Saves an action's result right away and confirms it. Typing and toggles use `draftEdited`.
+  func saveDraft(_ draft: ContentDraft, successMessage: String) {
+    commitDraft(draft, message: successMessage, symbol: "checkmark.circle")
   }
 
   func deleteDraft(_ draft: ContentDraft) {
@@ -316,6 +329,8 @@ extension Workspace {
     }
     try? FileManager.default.removeItem(at: imageDirectory)
     agentQueue.removeAll { $0.draftID == id }
+    for job in draftMediaJobs where job.draftID == id { job.task?.cancel() }
+    draftMediaJobs.removeAll { $0.draftID == id }
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
   }
@@ -359,9 +374,9 @@ extension Workspace {
 
   @discardableResult
   private func commitDraft(_ draft: ContentDraft, message: String, symbol: String) -> Bool {
-    markDraftEdited(draft)
+    moveToFront(draft)
     do {
-      try context.save()
+      try autosave.save()
       showOverlay(message, symbol: symbol)
       return true
     } catch {
@@ -779,6 +794,21 @@ extension Workspace {
 
   // MARK: - Media Import
 
+  func keepImage(_ image: DraftLibraryImage, for draft: ContentDraft) throws {
+    let asset = try image.save(for: draft.id, in: context, assets: mediaAssets)
+    if !mediaAssets.contains(where: { $0.id == asset.id }) { mediaAssets.insert(asset, at: 0) }
+  }
+
+  func keepVideo(_ video: DraftLibraryVideo, for draft: ContentDraft) throws -> MediaAsset {
+    if video.generated == nil, let existing = mediaAssets.first(where: { $0.kind.isVideoCompatible && $0.localURL() == video.url }) {
+      return existing
+    }
+    let asset = try video.save(for: draft.id, in: context)
+    if video.recordings.isEmpty { mediaAssets.insert(asset, at: 0) }
+    else { reloadAll() }
+    return asset
+  }
+
   var mediaDraft: ContentDraft? {
     get { drafts.first { $0.id == selections.mediaDraftID } }
     set { selections.mediaDraftID = newValue?.id }
@@ -829,12 +859,20 @@ extension Workspace {
     }
   }
 
+  private func playableAsset(_ asset: MediaAsset) async throws -> MediaAsset {
+    guard asset.isLiveMotion else { return asset }
+    let ids = try await workflowEngine.postFiles([asset.id], runID: nil, storageHealth: storageHealth)
+    reloadAll()
+    guard let rendered = mediaAssets.first(where: { $0.id == ids.first }) else { throw CocoaError(.fileReadUnknown) }
+    return rendered
+  }
+
   func saveVideoToDesktop(_ asset: MediaAsset) {
-    let source = asset.localURL()
     let title = asset.title
     showOverlay("Saving video to Desktop…", symbol: "square.and.arrow.down", isWorking: true)
     Task {
       do {
+        let source = try await playableAsset(asset).localURL()
         let saved = try await Task.detached(priority: .userInitiated) {
           try ManagedMediaStore.exportCopy(from: source, title: title, into: .desktopDirectory)
         }.value
@@ -846,6 +884,14 @@ extension Workspace {
   }
 
   func copyMediaAsset(_ asset: MediaAsset) {
+    if asset.isLiveMotion {
+      showOverlay("Rendering video to copy…", symbol: "film", isWorking: true)
+      Task {
+        do { copyMediaAsset(try await playableAsset(asset)) }
+        catch { showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true) }
+      }
+      return
+    }
     if MediaClipboard.copyAsset(asset) {
       let label = asset.kind == .image ? "Image copied — paste directly into web composers" : "\(asset.kind.displayName) copied"
       showOverlay(label, symbol: "doc.on.doc")
@@ -953,7 +999,7 @@ extension Workspace {
 
   // MARK: - Provider bridge
 
-  private static func runTextGeneration(
+  static func runTextGeneration(
     workspace: Workspace,
     prompt: String,
     modelRef: ModelRef?
@@ -1051,11 +1097,12 @@ extension Workspace {
     }
   }
 
-  private static func runImageGeneration(
+  static func runImageGeneration(
     workspace: Workspace,
     prompt: String,
     aspectRatio: String,
-    modelRef: ModelRef?
+    modelRef: ModelRef?,
+    input: Data? = nil
   ) async throws -> Data? {
     let providers = workspace.providers
     let preferred = modelRef ?? workspace.preferences.lastModel(.image)
@@ -1063,14 +1110,17 @@ extension Workspace {
       if let modelRef { throw WorkflowEngineError.modelUnavailable(modelRef.modelID) }
       return nil
     }
-    let size: ImageSize = aspectRatio == "9:16" || aspectRatio == "4:5" ? .portrait : (aspectRatio == "1:1" ? .square : .landscape)
+    let size = ImageSize(aspectRatio: aspectRatio)
     if providers.isCodex(resolved) {
       guard let install = providers.codex else { throw CodexError.notInstalled }
       return try await CodexSession.generateImage(
-        install: install, prompt: prompt + "\n\n" + Prompts.aspect(size), size: size.value(for: resolved.modelID)
+        install: install, prompt: prompt + "\n\n" + Prompts.aspect(size), inputImage: input, size: size.value(for: resolved.modelID)
       ) { _ in }
     }
     let client = try providers.client(for: resolved)
+    if let input {
+      return try await client.editImage(model: resolved.modelID, image: input, prompt: prompt, size: size.value(for: resolved.modelID))
+    }
     return try await client.generateImage(model: resolved.modelID, prompt: prompt, size: size.value(for: resolved.modelID))
   }
 }

@@ -26,7 +26,11 @@ import UniformTypeIdentifiers
   var previewRect: CGRect = .zero
   fileprivate var holdsSelection: Bool { isEditingLink || panel != nil || newReference != nil }
 
-  fileprivate weak var textView: RichDraftTextView?
+  weak var textView: RichDraftTextView?
+  var handle: Handle?
+  var commandMenu: DraftCommandMenu?
+  var mediaRequest: DraftMediaRequest?
+  @ObservationIgnored var revision = UUID()
   fileprivate weak var scrollView: NSScrollView?
   fileprivate var savedLinkRange: NSRange?
 
@@ -256,12 +260,18 @@ import UniformTypeIdentifiers
 /// Automatically converts typed and pasted Markdown into styled rich text without showing raw syntax,
 /// and floats a formatting toolbar directly above any active text selection.
 struct RichDraftEditorView: View {
+  /// Room for the block handles. The title above lines up with the text.
+  static let textInset: CGFloat = 46
+  /// Lets the last line scroll clear of the controls floating over the text.
+  static let bottomInset: CGFloat = 64
+
   let draft: ContentDraft
   var actions: DraftEditorActions?
-  var placeholder: String = "Write or paste your text here…"
+  @Bindable var controller: RichDraftEditorController
+  var mediaJobs: [DraftMediaJob] = []
+  @GestureState private var drag: CGPoint?
+  var placeholder: String = "Write, paste, or type / for blocks…"
   var onEditingChanged: (() -> Void)? = nil
-
-  @State private var controller = RichDraftEditorController()
 
   var body: some View {
     GeometryReader { proxy in
@@ -269,6 +279,11 @@ struct RichDraftEditorView: View {
         RichDraftTextViewRepresentable(
           draft: draft,
           controller: controller,
+          mediaJobs: mediaJobs,
+          onPasteImages: actions?.onPasteImages,
+          video: actions?.video,
+          player: actions?.player,
+          pasteVideo: actions?.pasteVideo,
           onEditingChanged: onEditingChanged
         )
         .accessibilityLabel("Original text")
@@ -278,21 +293,42 @@ struct RichDraftEditorView: View {
           })
         }
 
-        if draft.originalText.isEmpty && controller.isEditorEmpty {
+        if draft.originalText.isEmpty && controller.isEditorEmpty && mediaJobs.isEmpty {
           Text(placeholder)
             .font(.system(size: 16))
             .foregroundStyle(.tertiary)
             .padding(.top, 2)
+            .padding(.leading, Self.textInset)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
 
-        if controller.showToolbar {
+        if let menu = controller.commandMenu {
+          DraftCommandPicker(controller: controller, menu: menu, size: proxy.size)
+        } else if let handle = controller.handle, !controller.showToolbar {
+          DraftBlockHandle(controller: controller, handle: handle, drag: $drag)
+          if let drag, let target = controller.handleAt(drag), target.block != handle.block {
+            let below = target.block.start > handle.block.start
+            Capsule().fill(Color.accentColor).frame(height: 2).padding(.horizontal, 42)
+              .offset(y: below ? target.bounds.maxY : target.bounds.minY)
+              .allowsHitTesting(false)
+          }
+        }
+        if controller.showToolbar && controller.mediaRequest == nil {
           InlineFormattingToolbar(controller: controller, draft: draft, actions: actions, containerSize: proxy.size)
             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
             .zIndex(10)
         }
       }
+      .coordinateSpace(name: "draftBlocks")
+      .onContinuousHover { phase in
+        guard drag == nil else { return }
+        switch phase {
+        case .active(let point): controller.hover(point)
+        case .ended: controller.handle = nil
+        }
+      }
+      .onChange(of: proxy.size) { controller.repositionCommands() }
       .animation(.easeOut(duration: 0.14), value: controller.showToolbar)
       .animation(.easeOut(duration: 0.12), value: controller.isEditingLink)
     }
@@ -320,9 +356,14 @@ struct DraftSelection: Identifiable {
 
 /// What the editor asks of the workspace around it. Without these it only formats text.
 struct DraftEditorActions {
+  typealias Player = @MainActor (DraftVideoSource, @escaping () -> Void) -> NSView
   let ask: @MainActor (DraftSelection, DraftEditAction, String) -> Void
   let saveReference: @MainActor (DraftReference) -> DraftReference
   let openReference: @MainActor (UUID) -> Void
+  let onPasteImages: @MainActor ([Data]) -> Void
+  let video: @MainActor (UUID) -> MediaAsset?
+  let player: Player
+  let pasteVideo: @MainActor (URL) -> MediaAsset?
 }
 
 private struct InlineFormattingToolbar: View {
@@ -382,6 +423,17 @@ private struct InlineFormattingToolbar: View {
   }
 
   private var formattingBar: some View {
+    VStack(spacing: 4) {
+      styleRow
+      if let actions {
+        Divider()
+        actionRow(actions)
+      }
+    }
+    .fixedSize()
+  }
+
+  private var styleRow: some View {
     HStack(spacing: 2) {
       Menu {
         ForEach(DraftBlockStyle.allCases) { style in
@@ -461,50 +513,68 @@ private struct InlineFormattingToolbar: View {
             .font(.system(size: 11, weight: .medium))
         }
       }
+    }
+  }
 
-      if let actions {
-        toolbarToggle(active: controller.panel == .reference, help: "Link to a reference", accessibility: "Link to reference") {
-          controller.open(.reference)
-        } label: {
-          Image(systemName: "quote.opening")
-            .font(.system(size: 11, weight: .semibold))
+  private func actionRow(_ actions: DraftEditorActions) -> some View {
+    HStack(spacing: 6) {
+      toolbarToggle(active: controller.panel == .reference, help: "Link to a reference", accessibility: "Link to reference") {
+        controller.open(.reference)
+      } label: {
+        Image(systemName: "quote.opening")
+          .font(.system(size: 11, weight: .semibold))
+      }
+      .popover(isPresented: shows(.reference), arrowEdge: .bottom) {
+        DraftReferencePicker(references: draft.references, linked: controller.linkURL) { reference in
+          guard let selection = controller.selection else { return controller.closePanel() }
+          controller.closePanel()
+          controller.link(selection.range, to: reference)
+        } onAdd: {
+          controller.newReference = controller.selection
+          controller.closePanel()
         }
-        .popover(isPresented: shows(.reference), arrowEdge: .bottom) {
-          DraftReferencePicker(references: draft.references, linked: controller.linkURL) { reference in
-            guard let selection = controller.selection else { return controller.closePanel() }
-            controller.closePanel()
-            controller.link(selection.range, to: reference)
-          } onAdd: {
-            controller.newReference = controller.selection
-            controller.closePanel()
+      }
+
+      Divider()
+        .frame(height: 16)
+        .padding(.horizontal, 3)
+
+      toolbarToggle(active: false, help: "Generate an image from this selection", accessibility: "Generate image from selection") {
+        controller.openMedia(.generate, usingSelection: true)
+      } label: {
+        Image(systemName: "photo.badge.plus").font(.system(size: 13, weight: .medium))
+      }
+      toolbarToggle(active: false, help: "Generate a video from this selection", accessibility: "Generate video from selection") {
+        // Suggest Motion Video until someone picks another engine.
+        controller.openMedia(.generate, video: true, motion: DraftMediaChoices.load().videoEngine == nil, usingSelection: true)
+      } label: {
+        Image(systemName: "video.badge.plus").font(.system(size: 13, weight: .medium))
+      }
+
+      Button {
+        controller.open(.ask)
+      } label: {
+        Label("Ask", systemImage: "sparkles")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 7)
+          .frame(height: 26)
+          .background {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+              .fill(Color(red: 0.45, green: 0.24, blue: 0.83))
+              .brightness(controller.panel == .ask ? -0.1 : 0)
           }
-        }
-
-        Divider()
-          .frame(height: 16)
-          .padding(.horizontal, 3)
-
-        Button {
-          controller.open(.ask)
-        } label: {
-          Label("Ask", systemImage: "sparkles")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color.accentColor)
-            .padding(.horizontal, 7)
-            .frame(height: 26)
-            .background(Color.accentColor.opacity(controller.panel == .ask ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help("Ask the assistant to edit this text (⌘J)")
-        .accessibilityLabel("Ask the assistant")
-        .popover(isPresented: shows(.ask), arrowEdge: .bottom) {
-          DraftAskPopover { action, instructions in
-            let selection = controller.selection
-            controller.closePanel()
-            if let selection { actions.ask(selection, action, instructions) }
-          }
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .fixedSize()
+      .help("Ask the assistant to edit this text (⌘J)")
+      .accessibilityLabel("Ask the assistant")
+      .popover(isPresented: shows(.ask), arrowEdge: .bottom) {
+        DraftAskPopover { action, instructions in
+          let selection = controller.selection
+          controller.closePanel()
+          if let selection { actions.ask(selection, action, instructions) }
         }
       }
     }
@@ -588,6 +658,11 @@ private struct InlineFormattingToolbar: View {
 private struct RichDraftTextViewRepresentable: NSViewRepresentable {
   let draft: ContentDraft
   let controller: RichDraftEditorController
+  let mediaJobs: [DraftMediaJob]
+  let onPasteImages: (@MainActor ([Data]) -> Void)?
+  let video: (@MainActor (UUID) -> MediaAsset?)?
+  let player: DraftEditorActions.Player?
+  let pasteVideo: (@MainActor (URL) -> MediaAsset?)?
   let onEditingChanged: (() -> Void)?
 
   func makeCoordinator() -> Coordinator {
@@ -602,6 +677,9 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     scrollView.drawsBackground = false
     scrollView.borderType = .noBorder
     scrollView.contentView.postsBoundsChangedNotifications = true
+    scrollView.automaticallyAdjustsContentInsets = false
+    scrollView.contentInsets.bottom = RichDraftEditorView.bottomInset
+    scrollView.scrollerInsets.bottom = -RichDraftEditorView.bottomInset
 
     let textStorage = NSTextStorage()
     let layoutManager = NSLayoutManager()
@@ -627,7 +705,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     textView.isAutomaticTextReplacementEnabled = false
     textView.isAutomaticLinkDetectionEnabled = false
     textView.usesFindBar = true
-    textView.textContainerInset = NSSize(width: 0, height: 2)
+    textView.textContainerInset = NSSize(width: RichDraftEditorView.textInset, height: 2)
     textView.typingAttributes = DraftMarkdown.attributes(for: .body)
     textView.linkTextAttributes = [
       .foregroundColor: NSColor.controlAccentColor,
@@ -636,6 +714,10 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     ]
     textView.delegate = context.coordinator
     textView.editorController = controller
+    textView.onPasteImages = { [weak coordinator = context.coordinator] in coordinator?.parent.onPasteImages?($0) }
+    textView.video = { [weak coordinator = context.coordinator] in coordinator?.parent.video?($0) }
+    textView.player = player
+    textView.pasteVideo = { [weak coordinator = context.coordinator] in coordinator?.parent.pasteVideo?($0) }
     textView.onProgrammaticChange = { [weak coordinator = context.coordinator] in
       coordinator?.syncMarkdownFromEditor()
     }
@@ -657,6 +739,14 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     controller.textView = context.coordinator.textView
     controller.scrollView = scrollView
     context.coordinator.syncFromExternalMarkdownIfNeeded(draft.originalText)
+    if let view = controller.textView {
+      for job in mediaJobs { job.anchor.attach(view) }
+      view.showPendingMedia(mediaJobs)
+    }
+  }
+
+  static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+    coordinator.textView?.stopVideo()
   }
 
   @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
@@ -689,6 +779,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       ) { [weak self] _ in
         MainActor.assumeIsolated {
           self?.parent.controller.refreshToolbarState()
+          self?.parent.controller.repositionCommands()
         }
       }
     }
@@ -708,12 +799,15 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     func loadMarkdown(_ markdown: String) {
       guard let tv = textView, let storage = tv.textStorage else { return }
       undoManager.removeAllActions()
+      parent.controller.revision = UUID()
+      parent.controller.commandMenu = nil
+      parent.controller.handle = nil
       isApplyingInternalUpdate = true
       defer { isApplyingInternalUpdate = false }
 
       let document = DraftEditorDocument(markdown: markdown, images: parent.draft.inlineImages)
       imageIDs = Set(document.images.keys)
-      storage.setAttributedString(document.render())
+      storage.setAttributedString(document.render(video: parent.video))
       tv.typingAttributes = DraftMarkdown.attributes(for: .body)
       tv.needsDisplay = true
       lastSyncedMarkdown = markdown
@@ -742,6 +836,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       lastSyncedMarkdown = serialized
       parent.controller.isEditorEmpty = tv.string.isEmpty && DraftMarkdown.blockStyle(in: tv.typingAttributes) == .body
       if parent.draft.originalText != serialized {
+        parent.controller.revision = UUID()
         isApplyingInternalUpdate = true
         parent.draft.originalText = serialized
         if imageIDs != Set(document.images.keys) {
@@ -760,11 +855,17 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
         tv.applyLiveMarkdownAutoFormat()
       }
       syncMarkdownFromEditor()
+      parent.controller.handle = nil
+      parent.controller.updateCommands()
       tv.needsDisplay = true
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
       guard let tv = textView else { return }
+      if let menu = parent.controller.commandMenu,
+         tv.selectedRange() != NSRange(location: NSMaxRange(menu.range), length: 0) {
+        parent.controller.commandMenu = nil
+      }
       if tv.selectedRange().length == 0 && !parent.controller.isEditingLink {
         tv.syncTypingAttributesForCaret()
       }
@@ -817,6 +918,11 @@ struct DraftEditorDocument: Codable {
     let source = NSMutableAttributedString(attributedString: text)
     var images: [String: Data] = [:]
     text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length), options: .reverse) { value, range, _ in
+      if let cell = (value as? NSTextAttachment)?.attachmentCell as? DraftVideoCell {
+        let marker = String(repeating: DraftVideoReference.marker(cell.id), count: range.length)
+        source.replaceCharacters(in: range, with: NSAttributedString(string: marker, attributes: DraftMarkdown.attributes(for: .body)))
+        return
+      }
       guard let wrapper = (value as? NSTextAttachment)?.fileWrapper,
             let name = wrapper.preferredFilename, let data = wrapper.regularFileContents else { return }
       let id = (name as NSString).deletingPathExtension
@@ -828,19 +934,31 @@ struct DraftEditorDocument: Codable {
     self.init(markdown: DraftMarkdown.markdown(from: source), images: images)
   }
 
-  @MainActor func render() -> NSAttributedString {
+  @MainActor func render(video: (@MainActor (UUID) -> MediaAsset?)? = nil) -> NSAttributedString {
     let text = DraftMarkdown.attributedString(fromMarkdown: markdown)
-    guard !images.isEmpty else { return text }
+    guard !images.isEmpty || markdown.contains("![Video][finetext-") else { return text }
     let string = text.string
-    let matches = DraftImageReference.pattern.matches(in: string, range: NSRange(location: 0, length: text.length))
+    let matches = DraftImageReference.mediaPattern.matches(in: string, range: NSRange(location: 0, length: text.length))
     for match in matches.reversed() {
-      let id = (string as NSString).substring(with: match.range(at: 1))
+      let id = (string as NSString).substring(with: match.range(at: 2))
+      if (string as NSString).substring(with: match.range(at: 1)) == "Video", let uuid = UUID(uuidString: id) {
+        text.replaceCharacters(in: match.range, with: Self.video(id: uuid, asset: video?(uuid)))
+        continue
+      }
       let block = DraftMarkdown.blockStyle(in: text.attributes(at: match.range.location, effectiveRange: nil))
       if let data = images[id], let image = Self.image(data, id: id, block: block) {
         text.replaceCharacters(in: match.range, with: image)
       }
     }
     return text
+  }
+
+  @MainActor static func video(id: UUID, asset: MediaAsset?) -> NSAttributedString {
+    let attachment = NSTextAttachment()
+    attachment.attachmentCell = DraftVideoCell(id: id, asset: asset)
+    let content = NSMutableAttributedString(attachment: attachment)
+    content.addAttributes(DraftMarkdown.attributes(for: .body), range: NSRange(location: 0, length: 1))
+    return content
   }
 
   @MainActor static func image(_ data: Data, id: String = UUID().uuidString, block: DraftBlockStyle) -> NSAttributedString? {
@@ -863,7 +981,7 @@ struct DraftEditorDocument: Codable {
   }
 }
 
-private final class DraftImageCell: NSTextAttachmentCell {
+private class DraftImageCell: NSTextAttachmentCell {
   nonisolated override func cellFrame(
     for textContainer: NSTextContainer, proposedLineFragment lineFrag: NSRect,
     glyphPosition position: NSPoint, characterIndex charIndex: Int
@@ -873,35 +991,294 @@ private final class DraftImageCell: NSTextAttachmentCell {
       .attribute(.paragraphStyle, at: charIndex, effectiveRange: nil) as? NSParagraphStyle
     let indents = (style?.headIndent ?? 0) - min(0, style?.tailIndent ?? 0)
     let width = max(0, lineFrag.width - 2 * textContainer.lineFragmentPadding - indents)
-    let height = min(440, width * size.height / size.width)
+    let height = DraftMediaLayout.image(size).height(for: width)
     return NSRect(x: 0, y: 0, width: width, height: height)
   }
 
   override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
     guard let image else { return }
     // Keep the whole image visible when the height limit leaves space on either side.
-    let width = min(cellFrame.width, cellFrame.height * image.size.width / image.size.height)
-    let rect = cellFrame.insetBy(dx: (cellFrame.width - width) / 2, dy: 0)
+    guard image.size.width > 0, image.size.height > 0 else { return }
+    let scale = min(cellFrame.width / image.size.width, cellFrame.height / image.size.height)
+    let rect = cellFrame.insetBy(dx: (cellFrame.width - image.size.width * scale) / 2,
+                                 dy: (cellFrame.height - image.size.height * scale) / 2)
     image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
   }
 }
 
 // MARK: - Custom NSTextView (Notion-style Auto-Format, Shortcuts, & Custom Block Decorations)
 
-final class RichDraftTextView: NSTextView {
+final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
   weak var editorController: RichDraftEditorController?
   var onProgrammaticChange: (() -> Void)?
+  var onPasteImages: (([Data]) -> Void)?
+  var video: (@MainActor (UUID) -> MediaAsset?)?
+  var player: DraftEditorActions.Player?
+  private var playback: (anchor: DraftMediaAnchor, view: NSView, jobID: UUID?)?
+  var pasteVideo: ((URL) -> MediaAsset?)?
   private var isAutoFormatting = false
+
+  // Reserve space in TextKit only. Pending media must never become part of
+  // the draft, its undo history, or a selection copied to another app.
+  private var pendingMedia: [NSHostingView<DraftMediaPlaceholder>] = []
+
+  private static let mediaParagraph = DraftMarkdown.paragraphStyle(for: .body)
+
+  private func mediaWidth(in container: NSTextContainer) -> CGFloat {
+    max(0, container.containerSize.width - 2 * container.lineFragmentPadding)
+  }
+
+  // TextKit adds both line and paragraph spacing to an attachment on its own line.
+  private func slotHeight(for job: DraftMediaJob, in container: NSTextContainer) -> CGFloat {
+    job.layout.height(for: mediaWidth(in: container)) + Self.mediaParagraph.lineSpacing + Self.mediaParagraph.paragraphSpacing
+  }
+
+  func showPendingMedia(_ jobs: [DraftMediaJob]) {
+    if let id = playback?.jobID, !jobs.contains(where: { $0.id == id }) { stopVideo() }
+    let insertions = jobs.filter { $0.anchor.target == nil }
+    guard insertions.map(\.id) != pendingMedia.map({ $0.rootView.job.id }) else { return }
+    let previous = Set(pendingMedia.map { $0.rootView.job.id })
+    for view in pendingMedia { view.removeFromSuperview() }
+    pendingMedia = insertions.map { job in
+      let view = NSHostingView(rootView: DraftMediaPlaceholder(job: job))
+      view.sizingOptions = []
+      addSubview(view)
+      return view
+    }
+    layoutManager?.delegate = insertions.isEmpty ? nil : self
+    refreshMediaLayout()
+    if let newest = pendingMedia.last, !newest.isHidden, !previous.contains(newest.rootView.job.id) {
+      scrollToVisible(newest.frame.insetBy(dx: 0, dy: -8))
+    }
+  }
+
+  // AppKit moves the first line back to the top, which would push media waiting above it out of view.
+  override var textContainerOrigin: NSPoint {
+    var origin = super.textContainerOrigin
+    if pendingMedia.contains(where: { $0.rootView.job.anchor.location == 0 }) { origin.y = textContainerInset.height }
+    return origin
+  }
+
+  private func refreshMediaLayout() {
+    layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: string.utf16.count),
+                                    actualCharacterRange: nil)
+    minSize.height = 0
+    sizeToFit()
+    positionPendingMedia()
+    needsDisplay = true
+  }
+
+  func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect rect: UnsafeMutablePointer<NSRect>,
+                     lineFragmentUsedRect used: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
+                     in textContainer: NSTextContainer, forGlyphRange glyphs: NSRange) -> Bool {
+    let range = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    var changed = false
+    for view in pendingMedia {
+      guard let index = view.rootView.job.anchor.location else { continue }
+      let height = slotHeight(for: view.rootView.job, in: textContainer)
+      if index == 0 && range.location == 0 {
+        rect.pointee.origin.y += height
+        used.pointee.origin.y += height
+      } else if index > 0 && NSLocationInRange(index - 1, range) {
+        rect.pointee.size.height += height
+      } else { continue }
+      changed = true
+    }
+    return changed
+  }
+
+  override func layout() {
+    super.layout()
+    positionPendingMedia()
+    positionPlayer()
+  }
+
+  func playVideo(_ asset: MediaAsset, at index: Int) {
+    guard mediaTarget(at: index) == .video(asset.id) else { return }
+    let anchor = DraftMediaAnchor(editor: self, location: index, target: .video(asset.id))
+    play(.saved(asset.localURL(), title: asset.title), anchor: anchor)
+  }
+
+  func playPreview(_ job: DraftMediaJob) {
+    guard job.preview != nil, job.anchor.editor === self, job.anchor.location != nil else { return }
+    if let playback, playback.jobID == job.id {
+      scrollToVisible(playback.view.frame)
+      return
+    }
+    play(.live(job), anchor: job.anchor, jobID: job.id)
+  }
+
+  private func play(_ source: DraftVideoSource, anchor: DraftMediaAnchor, jobID: UUID? = nil) {
+    guard let player else { return }
+    stopVideo()
+    let view = player(source) { [weak self] in self?.stopVideo() }
+    playback = (anchor, view, jobID)
+    addSubview(view)
+    if anchor.target == nil { positionPendingMedia() }
+    positionPlayer()
+    scrollToVisible(view.frame)
+  }
+
+  func stopVideo() {
+    guard let playback else { return }
+    self.playback = nil
+    playback.view.removeFromSuperview()
+    if playback.anchor.target == nil { positionPendingMedia() }
+  }
+
+  private func positionPlayer() {
+    guard let (anchor, view, id) = playback else { return }
+    if anchor.target == nil {
+      guard anchor.location != nil, let slot = pendingMedia.first(where: { $0.rootView.job.id == id }) else {
+        stopVideo()
+        return
+      }
+      view.frame = slot.frame
+      return
+    }
+    guard let index = anchor.location, mediaTarget(at: index) == anchor.target,
+          let layout = layoutManager, let container = textContainer else {
+      stopVideo()
+      return
+    }
+    let glyph = layout.glyphIndexForCharacter(at: index)
+    var frame = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+      .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    frame.size = layout.attachmentSize(forGlyphAt: glyph)
+    view.frame = frame
+  }
+
+  private func positionPendingMedia() {
+    guard !pendingMedia.isEmpty, let manager = layoutManager, let container = textContainer else { return }
+    manager.ensureLayout(for: container)
+    let width = mediaWidth(in: container)
+    var nextY: [CGFloat: CGFloat] = [:]
+    let origin = textContainerOrigin
+    for view in pendingMedia {
+      guard let index = view.rootView.job.anchor.location, index <= string.utf16.count else {
+        view.isHidden = true
+        continue
+      }
+      view.isHidden = playback?.jobID == view.rootView.job.id
+      let job = view.rootView.job
+      let top: CGFloat
+      if index == 0 {
+        top = string.isEmpty ? manager.extraLineFragmentRect.maxY : 0
+      } else {
+        let glyph = manager.glyphIndexForCharacter(at: index - 1)
+        let used = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        let style = textStorage?.attribute(.paragraphStyle, at: index - 1, effectiveRange: nil) as? NSParagraphStyle
+        let spacing = style ?? Self.mediaParagraph
+        top = used.maxY + spacing.paragraphSpacing + (index == string.utf16.count && !string.hasSuffix("\n") ? spacing.lineSpacing : 0)
+      }
+      let y = nextY[top] ?? top
+      view.frame = NSRect(x: origin.x + container.lineFragmentPadding, y: origin.y + y,
+                          width: width, height: job.layout.height(for: width))
+      nextY[top] = y + slotHeight(for: job, in: container)
+    }
+    // The last line has no following glyph to extend the scrollable area.
+    var bottom = nextY.values.max() ?? 0
+    // AppKit measures the text without the space held above its first line.
+    if nextY[0] != nil { bottom = max(bottom, manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY) }
+    let height = bottom + 2 * origin.y
+    if minSize.height != height {
+      minSize.height = height
+      sizeToFit()
+    }
+  }
 
   override func resignFirstResponder() -> Bool {
     let result = super.resignFirstResponder()
     if result, let controller = editorController, !controller.holdsSelection {
+      controller.commandMenu = nil
       controller.showToolbar = false
     }
     return result
   }
 
   // MARK: - Keyboard Shortcuts
+
+  func mediaTarget(at index: Int) -> DraftMediaTarget? {
+    guard let storage = textStorage, index >= 0, index < storage.length,
+          let attachment = storage.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment else { return nil }
+    if let cell = attachment.attachmentCell as? DraftVideoCell { return .video(cell.id) }
+    guard let data = attachment.fileWrapper?.regularFileContents else { return nil }
+    return .image(data)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let standard = super.menu(for: event)
+    guard isEditable, let layout = layoutManager, let container = textContainer else { return standard }
+    let point = convert(event.locationInWindow, from: nil)
+    let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+    let glyph = layout.glyphIndex(for: local, in: container)
+    guard glyph < layout.numberOfGlyphs,
+          layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local),
+          let item = refineItem(at: layout.characterIndexForGlyph(at: glyph)) else { return standard }
+    let menu = standard?.copy() as? NSMenu ?? NSMenu()
+    if !menu.items.isEmpty { menu.insertItem(.separator(), at: 0) }
+    menu.insertItem(item, at: 0)
+    return menu
+  }
+
+  func refineItem(at index: Int) -> NSMenuItem? {
+    guard let controller = editorController, let target = mediaTarget(at: index) else { return nil }
+    let item = NSMenuItem(title: target.isVideo ? "Refine Video…" : "Refine Image…",
+                          action: #selector(refineMedia(_:)), keyEquivalent: "")
+    item.image = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: nil)
+    item.target = self
+    item.representedObject = DraftMediaRequest(source: .generate, video: target.isVideo, motion: false,
+                                               prompt: "", location: index, revision: controller.revision, target: target)
+    return item
+  }
+
+  @objc func refineMedia(_ item: NSMenuItem) {
+    guard let request = item.representedObject as? DraftMediaRequest, let controller = editorController,
+          controller.revision == request.revision, mediaTarget(at: request.location) == request.target else { return }
+    controller.commandMenu = nil
+    controller.showToolbar = false
+    controller.handle = nil
+    controller.mediaRequest = request
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    if event.modifierFlags.contains(.control) { super.mouseDown(with: event); return }
+    editorController?.commandMenu = nil
+    if let layout = layoutManager, let container = textContainer, let storage = textStorage {
+      let point = convert(event.locationInWindow, from: nil)
+      let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+      let glyph = layout.glyphIndex(for: local, in: container)
+      if glyph < layout.numberOfGlyphs,
+         let attachment = storage.attribute(.attachment, at: layout.characterIndexForGlyph(at: glyph), effectiveRange: nil) as? NSTextAttachment,
+         let cell = attachment.attachmentCell as? DraftVideoCell,
+         layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local),
+         let asset = video?(cell.id), asset.fileExists() {
+        playVideo(asset, at: layout.characterIndexForGlyph(at: glyph))
+        return
+      }
+    }
+    super.mouseDown(with: event)
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if let controller = editorController, let menu = controller.commandMenu, !hasMarkedText(),
+       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+      switch event.keyCode {
+      case 125, 126:
+        let count = menu.items.count
+        controller.commandMenu?.index = (menu.index + (event.keyCode == 125 ? 1 : -1) + count) % count
+        return
+      case 36, 76, 48:
+        controller.choose(menu.items[menu.index])
+        return
+      case 53:
+        controller.commandMenu = nil
+        return
+      default: break
+      }
+    }
+    super.keyDown(with: event)
+  }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     guard event.type == .keyDown, window?.firstResponder === self else {
@@ -973,8 +1350,27 @@ final class RichDraftTextView: NSTextView {
     let content: NSAttributedString
     if let data = board.data(forType: DraftEditorDocument.pasteboardType),
        let document = try? PropertyListDecoder().decode(DraftEditorDocument.self, from: data) {
-      content = document.render()
-    } else if let image = pastedImage(from: board, block: block) {
+      content = document.render(video: video)
+      if content.length == 1, content.containsAttachments, selectedRange().length == 0 {
+        if insertMediaBlock(content, at: selectedRange().location), !document.images.isEmpty {
+          onPasteImages?(Array(document.images.values))
+        }
+        return true
+      }
+    } else if let pasteVideo, let url = board.readObjects(forClasses: [NSURL.self], options: [
+      .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.movie.identifier]
+    ])?.first as? URL, url.isFileURL {
+      if let asset = pasteVideo(url) {
+        insertMediaBlock(DraftEditorDocument.video(id: asset.id, asset: asset), at: NSMaxRange(selectedRange()))
+      }
+      return true
+    } else if let image = pastedImage(from: board, block: selectedRange().length == 0 ? .body : block) {
+      if selectedRange().length == 0 {
+        if insertMediaBlock(image, at: selectedRange().location) {
+          onPasteImages?(Array(DraftEditorDocument(image).images.values))
+        }
+        return true
+      }
       content = image
     } else if let raw = board.string(forType: .string) {
       content = DraftMarkdown.containsMarkdownSyntax(raw)
@@ -990,6 +1386,10 @@ final class RichDraftTextView: NSTextView {
     didChangeText()
     syncTypingAttributesForCaret()
     scrollRangeToVisible(selectedRange())
+    if content.containsAttachments {
+      let images = DraftEditorDocument(content).images
+      if !images.isEmpty { onPasteImages?(Array(images.values)) }
+    }
     return true
   }
 
@@ -1018,7 +1418,7 @@ final class RichDraftTextView: NSTextView {
       return MediaClipboard.copyImageData(image, to: pboard)
     }
     pboard.clearContents()
-    if !document.images.isEmpty, let data = try? PropertyListEncoder().encode(document) {
+    if slice.containsAttachments, let data = try? PropertyListEncoder().encode(document) {
       pboard.setData(data, forType: DraftEditorDocument.pasteboardType)
     }
     pboard.setString(DraftImageReference.removingImages(from: document.markdown), forType: .string)
@@ -1500,5 +1900,93 @@ final class RichDraftTextView: NSTextView {
     case .body, .heading1, .heading2, .heading3:
       break
     }
+  }
+}
+
+private final class DraftVideoCell: DraftImageCell {
+  let id: UUID
+  private let url: URL?
+  private let videoTitle: String
+  private var loading = false
+
+  init(id: UUID, asset: MediaAsset?) {
+    self.id = id
+    url = asset?.localURL()
+    videoTitle = asset?.title ?? "Video"
+    super.init(imageCell: NSImage(size: NSSize(width: 640, height: 360)))
+  }
+
+  required init(coder: NSCoder) {
+    id = (coder.decodeObject(of: NSUUID.self, forKey: "draftVideo") as UUID?) ?? UUID()
+    url = nil
+    videoTitle = "Video"
+    super.init(coder: coder)
+  }
+
+  override func encode(with coder: NSCoder) {
+    super.encode(with: coder)
+    coder.encode(id as NSUUID, forKey: "draftVideo")
+  }
+
+  nonisolated override func cellFrame(
+    for textContainer: NSTextContainer, proposedLineFragment lineFrag: NSRect,
+    glyphPosition position: NSPoint, characterIndex charIndex: Int
+  ) -> NSRect {
+    var frame = super.cellFrame(for: textContainer, proposedLineFragment: lineFrag,
+                                glyphPosition: position, characterIndex: charIndex)
+    frame.size.height = DraftMediaLayout.video.height(for: frame.width)
+    return frame
+  }
+
+  override func draw(withFrame frame: NSRect, in controlView: NSView?) {
+    let available = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    if available, !loading, let url {
+      loading = true
+      Task { @MainActor [weak self, weak controlView] in
+        if let poster = await MediaVideoPoster.load(url)?.image {
+          self?.image = NSImage(cgImage: poster, size: NSSize(width: poster.width, height: poster.height))
+          controlView?.needsDisplay = true
+        }
+      }
+    }
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    let radius = DraftVideoCard.radius
+    let card = NSBezierPath(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+    NSColor.controlBackgroundColor.setFill()
+    card.fill()
+    NSColor.separatorColor.setStroke()
+    card.stroke()
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byTruncatingTail
+    let title = available ? videoTitle : "Video unavailable on this Mac"
+    let symbol = NSImage(systemSymbolName: "film", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(hierarchicalColor: .controlAccentColor))
+    symbol?.draw(in: NSRect(x: frame.minX + 14, y: frame.minY + 12, width: 16, height: 14),
+                 from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    (title as NSString).draw(in: NSRect(x: frame.minX + 38, y: frame.minY + 11,
+                                        width: max(0, frame.width - 52), height: 18),
+      withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                       .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
+
+    let inset = DraftVideoCard.inset
+    let media = NSRect(x: frame.minX + inset, y: frame.minY + DraftVideoCard.header,
+                       width: frame.width - 2 * inset, height: frame.height - DraftVideoCard.header - inset)
+    guard media.width > 0, media.height > 0 else { return }
+    NSBezierPath(roundedRect: media, xRadius: DraftVideoCard.mediaRadius, yRadius: DraftVideoCard.mediaRadius).addClip()
+    NSColor.black.setFill()
+    media.fill()
+    guard available else { return }
+    super.draw(withFrame: media, in: controlView)
+    let center = NSPoint(x: media.midX, y: media.midY)
+    NSColor.black.withAlphaComponent(0.6).setFill()
+    NSBezierPath(ovalIn: CGRect(x: center.x - 25, y: center.y - 25, width: 50, height: 50)).fill()
+    NSColor.white.setFill()
+    let play = NSBezierPath()
+    play.move(to: NSPoint(x: center.x - 6, y: center.y - 10))
+    play.line(to: NSPoint(x: center.x + 10, y: center.y))
+    play.line(to: NSPoint(x: center.x - 6, y: center.y + 10))
+    play.close()
+    play.fill()
   }
 }

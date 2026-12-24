@@ -7,6 +7,7 @@ enum FlowcyEndpoint {
   #else
   static let searchBaseURL = baseURL
   #endif
+  static let mediaBaseURL = searchBaseURL
 }
 
 enum FlowcyError: LocalizedError, Equatable {

@@ -174,6 +174,15 @@
 "languageCount" = "%lld 种语言";
 "imageCount" = "%lld 张图片";
 "characterCount" = "%lld 个字符";
+"textStatistics" = "文本统计";
+"statisticsWords" = "字数";
+"statisticsWordsHint" = "每个汉字计为一个字，其他文字按单词计。";
+"statisticsChinese" = "汉字";
+"statisticsParagraphs" = "段落";
+"statisticsCharacters" = "字符";
+"statisticsWithoutSpaces" = "不含空格";
+"statisticsWithoutPunctuation" = "不含空格和标点";
+"statisticsPunctuation" = "标点符号";
 "again" = "再次使用：%1$@ · %2$@";
 "translationSource" = "%1$@ · 来源：%2$@";
 "noArtDirection" = "无美术指导 · %@";
@@ -294,7 +303,7 @@
 "claudeCodeError" = "Claude Code：%@";
 "startingClaudeCode" = "正在启动 Claude Code…";
 "claudeCodeCheckLogin" = "Claude Code 运行失败。请在终端运行 `claude auth login`，然后重试。";
-"claudeCodeSetup" = "安装 Claude Code（`brew install --cask claude-code`），并在终端运行 `claude auth login`。在 Claude Code 子菜单中选择模型，使用现有登录进行改写和翻译。「CLI 默认模型」使用 Claude Code 配置。不支持图片生成。";
+"claudeCodeSetup" = "安装 Claude Code（`brew install --cask claude-code`），并在终端运行 `claude auth login`。在 Claude Code 子菜单中选择模型，使用现有登录进行改写和翻译。「CLI 默认模型」使用 Claude Code 配置。可在草稿编辑器的“生成”标签中选择图片模型。";
 
 "cliDefaultModel" = "CLI 默认模型";
 
@@ -451,6 +460,36 @@
 "mcpProgress" = "进度";
 "mcpRequest" = "请求";
 "mcpResponse" = "响应";
+"summaryOriginalLanguage" = "原文语言";
+"summaryAnotherLanguage" = "另一种语言";
+"summaryInLanguage" = "用%2$@%1$@";
+"summarySources" = "查找资料";
+"summaryFacts" = "核查事实";
+"summaryGrammar" = "修正拼写和语法";
+"summaryWeb" = "上网核查事实";
+"summaryPages" = "核对链接内容";
+"summaryNews" = "核对新闻报道";
+"summaryReferences" = "核对引用";
+"summaryTranslate" = "将文字译成%@";
+"summaryPost" = "改写帖子";
+"summaryPostPart" = "撰写部分文案";
+"summaryEmail" = "撰写邮件";
+"summaryNatural" = "润色文字";
+"summaryImage" = "生成配图";
+"summaryVideo" = "制作视频";
+"summaryTranslateVideo" = "将视频译成%@";
+"summaryMusic" = "制作配乐";
+"summaryNarration" = "添加旁白";
+"summaryScript" = "撰写脚本";
+"summaryCompose" = "整合文案和素材";
+"summaryRender" = "合成最终视频";
+"summaryNarratedVideo" = "合成带旁白的视频";
+"summaryReview" = "等待审核";
+"summarySend" = "发送邮件";
+"summaryNewDraft" = "另存为新草稿";
+"summaryUpdate" = "更新草稿";
+"summaryOtherDraft" = "更新另一份草稿";
+"summaryLoop" = "最多润色 %lld 轮";
 "targetLanguage" = "目标语言";
 "sameAsOriginal" = "与原文相同";
 
@@ -482,7 +521,7 @@
 "flowcySignedInAs" = "已登录：%@";
 "flowcySignInTitle" = "登录 Flowcy";
 "flowcySignInSubtitle" = "使用 rxlab 账户，通过 Flowcy 模型改写和翻译。";
-"flowcyDescription" = "Flowcy 模型在云端运行，费用计入你的 Flowcy 方案。在文本模型菜单的 Flowcy 子菜单中选择模型。不支持图片生成。";
+"flowcyDescription" = "Flowcy 模型在云端运行，费用计入你的 Flowcy 方案。在文本模型菜单的 Flowcy 子菜单中选择模型。可在草稿编辑器的“生成”标签中选择图片模型。";
 "flowcyNotConfigured" = "此版本未配置 Flowcy OAuth 客户端。请在构建配置中设置 FLOWCY_OAUTH_CLIENT_ID。";
 "flowcyAccount" = "账户";
 "flowcyName" = "名称";

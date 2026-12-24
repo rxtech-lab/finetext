@@ -8,11 +8,8 @@ private let agentAccentLight = Color(red: 0.52, green: 0.42, blue: 0.98)
 struct AgentPanel: View {
   @Environment(MobileStudio.self) private var studio
   @Environment(StudioAgentChat.self) private var chat
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let onClose: () -> Void
   @State private var showsSessions = false
-  @State private var viewport: CGFloat = 0
-  private static let latestID = "agent-latest"
 
   private var theme: AgentTheme {
     var theme = AgentTheme.compact
@@ -111,35 +108,13 @@ struct AgentPanel: View {
 
   // MARK: Transcript
 
-  private var lastPromptID: UUID? { chat.messages.last { $0.role == .user }?.id }
-
   private var transcript: some View {
-    let split = chat.messages.lastIndex { $0.role == .user } ?? chat.messages.endIndex
-    return ScrollViewReader { proxy in
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 18) {
-          ForEach(chat.messages[..<split]) { row($0) }
-          // The latest exchange fills the panel, so a new prompt starts at the top.
-          VStack(alignment: .leading, spacing: 18) {
-            ForEach(chat.messages[split...]) { row($0) }
-            if chat.busy {
-              reply(chat.streamingMessage, cards: chat.pendingUICards, changes: chat.pendingChanges)
-              if chat.pendingQuestion == nil { AgentStreamingIndicator(isStreaming: true) }
-            }
-          }
-          .frame(minHeight: max(0, viewport - 32), alignment: .top)
-          .id(Self.latestID)
-        }
-        .padding(16)
-        // A wide card must not push the rest of the conversation past the edge.
-        .containerRelativeFrame(.horizontal)
-      }
-      .scrollDismissesKeyboard(.interactively)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
-      .onChange(of: lastPromptID, initial: true) { old, id in
-        guard id != nil else { return }
-        if old == nil || reduceMotion { return proxy.scrollTo(Self.latestID, anchor: .top) }
-        Task { withAnimation(.snappy) { proxy.scrollTo(Self.latestID, anchor: .top) } }
+    AgentTranscript(messages: chat.messages, spacing: 18, insets: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+      row($0)
+    } live: {
+      if chat.busy {
+        reply(chat.streamingMessage, cards: chat.pendingUICards, changes: chat.pendingChanges)
+        if chat.pendingQuestion == nil { AgentStreamingIndicator(isStreaming: true) }
       }
     }
   }
@@ -154,7 +129,12 @@ struct AgentPanel: View {
 
   private func reply(_ message: AgentMessage?, cards: [AgentUICard], changes: [DraftChange]) -> some View {
     VStack(alignment: .leading, spacing: 12) {
-      if let message, !message.blocks.isEmpty { AgentMessageRow(item: .message(message)) }
+      if let message, !message.blocks.isEmpty {
+        AgentReplyView(message: message) {
+          Haptics.tap()
+          chat.presentedDialogUI = $0
+        }
+      }
       ForEach(cards) { card in AgentUICardView(card: card) { chat.presentedDialogUI = $0 } }
       ForEach(changes) { DraftChangeCard(change: $0) }
     }.frame(maxWidth: .infinity, alignment: .leading)

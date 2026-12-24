@@ -11,11 +11,14 @@ struct FilmStudioComposition: Sendable {
   let instructions: String
   let fps: Int
   let allows3D: Bool
+  /// The language for the voice and on-screen text. Nil follows the script.
+  let language: Language?
   private var authored: String?
   private(set) var cuts: [MotionCut] = []
 
   init(step: WorkflowStepDefinition, text: String) throws {
     mode = step.videoMode
+    language = step.targetLanguageCode.map { Language.named(code: $0) }
     allows3D = step.includes3D
     seconds = step.videoSeconds
     guard VideoLength.validSeconds.contains(seconds) else {
@@ -40,6 +43,11 @@ struct FilmStudioComposition: Sendable {
   /// Build a new composition from the saved project, keeping the original edit list outside the model's control.
   init(translating original: FilmStudioClient.EditableComposition, code: String?, script: String,
        language: Language, visuals: [FilmStudioClip]) throws {
+    try self.init(copying: original, code: code, script: script, instructions: "Translated into \(language.name)", visuals: visuals)
+  }
+
+  init(copying original: FilmStudioClient.EditableComposition, code: String?, script: String,
+       instructions: String, visuals: [FilmStudioClip]) throws {
     width = original.width
     height = original.height
     fps = original.fps
@@ -47,7 +55,8 @@ struct FilmStudioComposition: Sendable {
     allows3D = original.source.contains("<ThreeCanvas")
     mode = allows3D ? .combined : .remotion
     self.script = script
-    instructions = "Translated into \(language.name)"
+    self.language = nil
+    self.instructions = instructions
     if let code {
       try applyDraft(code, cuts: [], visuals: [])
     } else {
@@ -170,11 +179,16 @@ extension FilmStudioComposition {
     if length == .auto || length == .custom {
       fields.append(#""durationSeconds": positive integer"#)
     }
-    if narration {
-      fields.append(#""narration": "the exact words to speak""#)
-      fields.append(#""voice": "tone, pace, emotion and pauses for the voice actor""#)
+    if narration { fields.append(#""voice": "tone, pace, emotion and pauses for the voice actor""#) }
+    if narration || music {
+      var chapter = [#""title": "short name""#]
+      chapter.append(narration ? #""narration": "the exact words to speak in this chapter""# : #""seconds": approximate length"#)
+      if music {
+        chapter.append(#""music": "instrumental score prompt for this chapter: genre, instruments, tempo in BPM, mood and arc""#)
+        chapter.append(#""reuseMusic": null or the number of an earlier chapter"#)
+      }
+      fields.append(#""chapters": [{"# + chapter.joined(separator: ", ") + "}]")
     }
-    if music { fields.append(#""music": "instrumental score prompt: genre, instruments, tempo in BPM, mood and arc""#) }
     let timing: String
     let limit: String
     switch length {
@@ -195,11 +209,20 @@ extension FilmStudioComposition {
     \(timing) Plan its story and sound before any picture is made.
     Find the single most interesting idea in the source. Open with a hook, build with specific examples, end on a takeaway.
     \(narration ? """
-    Write narration in the language of the source. \(limit) \
+    Write narration in \(language.map { $0.name + ", translating the source where needed" } ?? "the language of the source"). \(limit) \
     Write for the ear in short sentences. Condense the source, never read it out. Keep its facts accurate. \
     Leave out headings, stage directions and links.
     """ : "")
-    \(music ? "The score is instrumental. \(narration ? "Leave room for the voice." : "It carries the pacing alone.")" : "")
+    \(narration || music ? """
+    Divide the film into chapters, one for each distinct idea or mood, usually 30 to 60 seconds long. \
+    A film under 45 seconds can be a single chapter. Together the chapters cover the whole film in order.
+    """ : "")
+    \(music ? """
+    The score is instrumental. \(narration ? "Leave room for the voice." : "It carries the pacing alone.") \
+    Write new music for each chapter that follows what happens in it. Relate the keys and instruments so it sounds like one film, \
+    but change the melody, energy and texture. To bring back a theme on purpose, such as in the closing chapter, set reuseMusic to that chapter's number, \
+    counting from 1. Do this for no more than one chapter in three, and never for the chapter directly before. Otherwise use null.
+    """ : "")
     Return ONLY this JSON object, with no tools or commentary:
     {\(fields.joined(separator: ", "))}
     Creative direction: \(instructions)
@@ -217,10 +240,10 @@ extension FilmStudioComposition {
   func motionPrompt(visuals: [FilmStudioClip], audio: [FilmStudioClip] = [], concept: String? = nil, inSteps: Bool = false) -> String {
     let soundtrack = audio.map { clip in
       let length = min(Double(seconds), clip.duration ?? Double(seconds))
-      let cues = clip.kind == .narration ? clip.script.flatMap {
-        try? FilmCaptions.srt(script: $0, duration: clip.duration ?? Double(seconds), trim: Double(seconds))
-      } : nil
-      return "\(clip.kind.rawValue) from 0 to \(length)s. \(clip.brief ?? "")" + (cues.map { "\nSpoken lines with estimated times:\n" + $0 } ?? "")
+      let cues = clip.kind == .narration ? (try? clip.srt(trim: Double(seconds))).flatMap(\.self) : nil
+      let changes = clip.kind == .music && clip.parts.count > 1
+        ? "The music changes with the chapters:\n" + clip.directions(in: 0..<seconds) : clip.brief ?? ""
+      return "\(clip.kind.rawValue) from 0 to \(length)s. \(changes)" + (cues.map { "\nSpoken lines with estimated times:\n" + $0 } ?? "")
     }.joined(separator: "\n")
     let catalog = visuals.enumerated().map { index, clip in
       "\(index): \(clip.kind.rawValue), up to \(clip.duration ?? Double(seconds))s, \(clip.brief ?? "")"
@@ -234,7 +257,7 @@ extension FilmStudioComposition {
     Draw the ideas: diagrams that assemble, charts that race, interfaces, characters or objects built from shapes and SVG paths.
     - This is a film, not a slide deck. Never page through sentences of the script on a gradient, and never reuse one layout for every scene.
     - Choose a palette and type style that suit this subject. Use strong scale contrast, depth, overlapping layers and deliberate negative space.
-    - Keep on-screen text to a few key words per scene, in the language of the script. Never cut a word or sentence short.
+    - Keep on-screen text to a few key words per scene, in \(language?.name ?? "the language of the script"). Never cut a word or sentence short.
     - Keep each scene alive with purposeful motion. Use anticipation, staggered reveals or a gentle camera push to guide the eye. No empty frames.
     - Keep text inside the central 84% of the frame, legible, and never overlapping other text.
     \(allows3D ? """
@@ -311,15 +334,74 @@ struct MotionCutRequest: Codable, Sendable {
 }
 
 struct FilmProductionPlan: Decodable, Sendable {
+  struct Chapter: Decodable, Sendable {
+    var title, narration, music: String?
+    /// The number of an earlier chapter whose theme returns, counting from 1.
+    var reuseMusic: Int?
+    var seconds: Double?
+  }
+
   var concept, narration, voice, music: String?
   var durationSeconds: Int?
+  var chapters: [Chapter]?
+
+  /// A reply without chapters describes the film as a single one.
+  var sections: [Chapter] {
+    guard let chapters, !chapters.isEmpty else { return [Chapter(narration: narration, music: music)] }
+    return chapters
+  }
+
+  /// Time each chapter's music. Without `starts` from a recording, the planned lengths are scaled to the film.
+  func score(starts: [Double]? = nil, seconds total: Double) -> [FilmScoreChapter] {
+    let sections = sections
+    var starts = starts ?? []
+    if starts.count != sections.count {
+      let planned = sections.compactMap(\.seconds).filter { $0 > 0 }
+      let lengths = planned.count == sections.count ? planned : sections.map { _ in 1 }
+      let sum = lengths.reduce(0, +)
+      var elapsed = 0.0
+      starts = lengths.map { length in
+        defer { elapsed += length }
+        return elapsed / sum * total
+      }
+    }
+    starts[0] = 0
+    // A theme can return, but most chapters get their own music.
+    var returns = sections.count / 3
+    var prompts = [String]()
+    return sections.enumerated().map { index, section in
+      let earlier = section.reuseMusic.map { $0 - 1 }.flatMap { (0..<index).contains($0) ? $0 : nil }
+      let prompt = section.music?.trimmed ?? ""
+      prompts.append(prompt.isEmpty ? earlier.map { prompts[$0] + "\nA new variation for this chapter." } ?? "" : prompt)
+      let allowed = returns > 0 && earlier.map { $0 < index - 1 } == true
+      if allowed { returns -= 1 }
+      return FilmScoreChapter(prompt: prompts[index], reuse: allowed ? earlier : nil, start: starts[index],
+                              end: index + 1 < starts.count ? starts[index + 1] : total)
+    }
+  }
 
   static func parse(_ response: String, narration: Bool, music: Bool) throws -> Self {
     guard let start = response.firstIndex(of: "{"), let end = response.lastIndex(of: "}"), start < end,
-          let plan = try? JSONDecoder().decode(Self.self, from: Data(response[start...end].utf8)),
-          !narration || plan.narration?.trimmed.isEmpty == false,
-          !music || plan.music?.trimmed.isEmpty == false else {
+          var plan = try? JSONDecoder().decode(Self.self, from: Data(response[start...end].utf8)) else {
       throw FilmStudioError.invalidComposition("Return the JSON object with every requested field.")
+    }
+    let sections = plan.sections
+    func missing(_ text: String?) -> Bool { text?.trimmed.isEmpty != false }
+    for (index, section) in sections.enumerated() {
+      let returns = section.reuseMusic.map { (1..<(index + 1)).contains($0) } == true
+      guard !narration || !missing(section.narration), !music || !missing(section.music) || returns else {
+        throw FilmStudioError.invalidComposition("Return the JSON object with every requested field. Chapter \(index + 1) is incomplete.")
+      }
+    }
+    // The chat shows the whole script and score.
+    if plan.chapters?.isEmpty == false {
+      func joined(_ lines: [String], _ separator: String) -> String? { lines.isEmpty ? nil : lines.joined(separator: separator) }
+      plan.narration = joined(sections.compactMap { missing($0.narration) ? nil : $0.narration?.trimmed }, "\n\n")
+      plan.music = joined(sections.enumerated().compactMap { index, section in
+        let title = "\(index + 1). " + (missing(section.title) ? "" : section.title!.trimmed + ": ")
+        if !missing(section.music) { return title + section.music!.trimmed }
+        return section.reuseMusic.map { title + "Theme from chapter \($0)" }
+      }, "\n")
     }
     return plan
   }
@@ -632,6 +714,28 @@ enum FilmCaptions {
   }
 
   static func srt(script: String, duration: Double, trim: Double) throws -> String {
+    try document(cues(script: script, duration: duration, trim: trim))
+  }
+
+  /// Captions for a voice recorded in parts. Each part keeps its own timing.
+  static func srt(parts: [FilmTrackPart], trim: Double) throws -> String {
+    try document(parts.filter { $0.start < trim }.flatMap { part in
+      let offset = Int((part.start * 1000).rounded())
+      return try cues(script: part.text, duration: part.duration, trim: trim - part.start).map {
+        ($0.start + offset, $0.end + offset, $0.line)
+      }
+    })
+  }
+
+  private static func document(_ cues: [(start: Int, end: Int, line: String)]) throws -> String {
+    guard !cues.isEmpty else { throw FilmStudioError.toolError("The caption script is empty.") }
+    func time(_ ms: Int) -> String {
+      String(format: "%02ld:%02ld:%02ld,%03ld", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
+    }
+    return cues.enumerated().map { "\($0 + 1)\n\(time($1.start)) --> \(time($1.end))\n\($1.line)\n" }.joined(separator: "\n")
+  }
+
+  private static func cues(script: String, duration: Double, trim: Double) throws -> [(start: Int, end: Int, line: String)] {
     guard duration.isFinite, duration > 0, duration <= Double(VideoLength.validSeconds.upperBound), trim > 0, !script.trimmed.isEmpty else {
       throw FilmStudioError.toolError("Add a script and a timed video to export captions.")
     }
@@ -649,19 +753,15 @@ enum FilmCaptions {
     if !line.trimmed.isEmpty { lines.append(line.trimmed) }
     let total = Double(lines.reduce(0) { $0 + $1.count })
     let limit = Int((min(duration, trim) * 1000).rounded())
-    func time(_ ms: Int) -> String {
-      String(format: "%02ld:%02ld:%02ld,%03ld", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
-    }
     var consumed = 0, start = 0
-    var cues = [String]()
+    var cues = [(start: Int, end: Int, line: String)]()
     for line in lines where start < limit {
       consumed += line.count
       let end = min(limit, Int((Double(consumed) / total * duration * 1000).rounded()))
       guard end > start else { continue }
-      cues.append("\(cues.count + 1)\n\(time(start)) --> \(time(end))\n\(line)\n")
+      cues.append((start, end, line))
       start = end
     }
-    guard !cues.isEmpty else { throw FilmStudioError.toolError("The caption script is empty.") }
-    return cues.joined(separator: "\n")
+    return cues
   }
 }

@@ -152,15 +152,18 @@ struct Language: Hashable, Codable, Identifiable, Sendable {
 
   /// Localized display name; `name` stays stable for Codable and model prompts.
   var localizedName: String {
+    localizedName(in: Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en"))
+  }
+
+  func localizedName(in locale: Locale) -> String {
     if code == "zh-HK" {
-      switch Bundle.main.preferredLocalizations.first ?? "en" {
-      case "zh-CN": return "粤语（香港）"
-      case "zh-HK", "zh-TW": return "廣東話（香港）"
+      switch locale.language.script?.identifier {
+      case "Hans": return "粤语（香港）"
+      case "Hant": return "廣東話（香港）"
       default: return "Cantonese (Hong Kong)"
       }
     }
-    return Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en")
-      .localizedString(forIdentifier: code) ?? name
+    return locale.localizedString(forIdentifier: code) ?? name
   }
 
   static func outputInstruction(for language: Language?) -> String {
@@ -256,13 +259,26 @@ enum ImageSize: String, CaseIterable, Identifiable, Sendable {
     }
   }
 
-  func value(for modelID: String) -> String {
-    let dalle3 = modelID.lowercased().contains("dall-e-3")
-    switch self {
-    case .square: return "1024x1024"
-    case .landscape: return dalle3 ? "1792x1024" : "1536x1024"
-    case .portrait: return dalle3 ? "1024x1792" : "1024x1536"
+  init(aspectRatio: String) {
+    switch aspectRatio {
+    case "9:16", "4:5": self = .portrait
+    case "1:1": self = .square
+    default: self = .landscape
     }
+  }
+
+  func dimensions(for modelID: String = "") -> CGSize {
+    let longEdge: CGFloat = modelID.lowercased().contains("dall-e-3") ? 1792 : 1536
+    switch self {
+    case .square: return CGSize(width: 1024, height: 1024)
+    case .landscape: return CGSize(width: longEdge, height: 1024)
+    case .portrait: return CGSize(width: 1024, height: longEdge)
+    }
+  }
+
+  func value(for modelID: String = "") -> String {
+    let size = dimensions(for: modelID)
+    return "\(Int(size.width))x\(Int(size.height))"
   }
 }
 
@@ -319,6 +335,7 @@ enum DefaultsKey {
   static let providers = "providers"
   static let modelCache = "modelCache"
   static let preferences = "preferences"
+  static let draftMediaChoices = "draftMediaChoices"
   static let localModels = "localModels"
   static let settingsTab = "settingsTab"
   static let analyticsEnabled = "analyticsEnabled"

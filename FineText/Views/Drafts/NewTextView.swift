@@ -5,6 +5,7 @@ struct NewTextView: View {
   @Environment(\.openWindow) private var openWindow
   @State private var checkWriting = false
   @State private var showHistory = false
+  @State private var editorController = RichDraftEditorController()
   @State private var references: ReferencesTarget?
   @State private var branchEditor: TemporaryBranchOverride?
 
@@ -30,25 +31,37 @@ struct NewTextView: View {
     }
     .sheet(isPresented: $checkWriting) { WritingCheckSheet(draft: draft) }
     .sheet(isPresented: $showHistory) { DraftHistorySheet(draft: draft) }
+    .sheet(item: $editorController.mediaRequest, onDismiss: { editorController.restoreEditorFocus() }) { request in
+      if let target = request.target {
+        DraftRefinementSheet(draft: draft, request: request, controller: editorController, target: target)
+      } else {
+        DraftMediaSheet(draft: draft, request: request, controller: editorController)
+      }
+    }
     .sheet(item: $references) { DraftReferencesSheet(draft: draft, opening: $0.opening) }
   }
 
   private var editor: some View {
     @Bindable var draft = self.draft
+    let jobs = studio.draftMediaJobs.filter { $0.draftID == draft.id }
 
     return VStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 16) {
         HStack {
-          Label("Original text", systemImage: "doc.text")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
-            .help("Your original text stays separate from generated versions.")
+          ViewThatFits(in: .horizontal) {
+            Label("Original text", systemImage: "doc.text")
+            Image(systemName: "doc.text").accessibilityLabel("Original text")
+          }
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(.secondary)
+          .help("Your original text stays separate from generated versions.")
           Spacer()
-          let count = draft.references.count
-          Button(count == 0 ? "References" : "References (\(count))", systemImage: "quote.opening") { references = .init() }
-            .help("Sources for this draft")
-          Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
-            .disabled(draft.plainText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
+          ViewThatFits(in: .horizontal) {
+            editorTools
+            editorTools.labelStyle(.titleOnly)
+            editorTools.labelStyle(.iconOnly)
+          }
+          .layoutPriority(1)
           Menu {
             Text("Updated \(draft.updatedAt.formatted(date: .long, time: .shortened))")
             Button("Version History…", systemImage: "clock.arrow.circlepath") { showHistory = true }
@@ -66,42 +79,50 @@ struct NewTextView: View {
         TextField("Draft title", text: $draft.title)
           .textFieldStyle(.plain)
           .font(.largeTitle.weight(.bold))
-          .onChange(of: draft.title) { studio.markDraftEdited(draft) }
+          .onChange(of: draft.title) { studio.draftEdited(draft) }
 
         Divider()
-
-        RichDraftEditorView(draft: draft, actions: editorActions) {
-          studio.markDraftEdited(draft)
-        }
-        .id(draft.id)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
-      .padding(.horizontal, 24)
+      .padding(.horizontal, RichDraftEditorView.textInset)
       .padding(.top, 32)
       .padding(.bottom, 16)
-      .frame(maxWidth: 800)
 
-      Divider()
-
-      HStack(spacing: 10) {
-        ViewThatFits(in: .horizontal) {
-          Text(LocalizableKey.characterCount.format(draft.plainText.count))
-          Text(draft.plainText.count, format: .number)
-        }
-        .font(.callout.monospacedDigit())
-        .foregroundStyle(.secondary)
-        Spacer()
-        if studio.activeRun?.draftID == draft.id {
-          Button("Review Results") { studio.selectedDestination = .composer }
-        }
-        Button("Save Draft") { studio.saveDraft(draft) }
-          .keyboardShortcut("s", modifiers: .command)
+      RichDraftEditorView(draft: draft, actions: editorActions, controller: editorController, mediaJobs: jobs) {
+        studio.draftEdited(draft)
       }
-      .buttonStyle(.bordered)
-      .padding(.horizontal, 22)
-      .frame(minHeight: 66)
+      .id(draft.id)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .overlay(alignment: .bottomTrailing) {
+        HStack(spacing: 10) {
+          if studio.activeRun?.draftID == draft.id {
+            Button("Review Results") { studio.selectedDestination = .composer }
+              .buttonStyle(.glass).buttonBorderShape(.capsule).controlSize(.large)
+          }
+          DraftStatisticsButton(draft: draft)
+        }
+        .padding(16)
+      }
+
+      if !jobs.isEmpty {
+        DraftMediaProgress(jobs: jobs)
+          .padding(.horizontal, RichDraftEditorView.textInset)
+          .padding(.vertical, 12)
+      }
     }
     .background(Color(nsColor: .textBackgroundColor))
+  }
+
+  private var editorTools: some View {
+    HStack {
+      let count = draft.references.count
+      Button("Media", systemImage: "photo.on.rectangle") { editorController.openMedia(.library) }
+        .help("Insert an image or video at the cursor")
+      Button(count == 0 ? "References" : "References (\(count))", systemImage: "quote.opening") { references = .init() }
+        .help("Sources for this draft")
+      Button("Check Writing", systemImage: "text.badge.checkmark") { checkWriting = true }
+        .disabled(draft.plainText.trimmed.isEmpty || !studio.storageHealth.isPersistent)
+        .help("Check writing")
+    }
   }
 
   private var editorActions: DraftEditorActions {
@@ -109,7 +130,31 @@ struct NewTextView: View {
       studio.queueAgentEdit(DraftEditRequest(draftID: draft.id, draftTitle: draft.displayTitle, passage: selection.markdown,
                                              preceding: selection.preceding, action: action, instructions: instructions))
       openWindow(id: AppNavigation.agentWindowID)
-    }, saveReference: { studio.saveReference($0, in: draft) }, openReference: { references = .init(opening: $0) })
+    }, saveReference: { studio.saveReference($0, in: draft) }, openReference: { references = .init(opening: $0) },
+    onPasteImages: { images in
+      do {
+        for data in images {
+          try studio.keepImage(DraftLibraryImage(data: data, title: "Pasted image"), for: draft)
+        }
+        studio.showOverlay("Saved to Media Library", symbol: "photo.on.rectangle")
+      } catch {
+        studio.showOverlay("Pasted into draft. Couldn’t save to Media Library. \(error.localizedDescription)",
+                           symbol: "exclamationmark.triangle", isError: true)
+      }
+    }, video: { id in studio.mediaAssets.first { $0.id == id && $0.kind.isVideoCompatible } }, player: { source, close in
+      let view = NSHostingView(rootView: DraftVideoPlayer(source: source, close: close))
+      view.sizingOptions = []
+      return view
+    }, pasteVideo: { url in
+      do {
+        let asset = try studio.keepVideo(DraftLibraryVideo(url: url, title: url.lastPathComponent), for: draft)
+        studio.showOverlay("Video saved to Media Library", symbol: "film")
+        return asset
+      } catch {
+        studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+        return nil
+      }
+    })
   }
 
   private func inspector(for draft: ContentDraft) -> some View {
@@ -175,9 +220,8 @@ struct NewTextView: View {
             }
 
             ForEach(orderedCandidatePlatforms(for: draft, workflow: workflow)) { platform in
-              let branch = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
               HStack {
-                platformToggle(platform, draft: draft, steps: branch)
+                platformToggle(platform, draft: draft, steps: steps)
                 if let temporary = draft.temporaryBranches.first(where: { $0.platform == platform }) {
                   Button("Edit branch", systemImage: "pencil") { branchEditor = temporary }
                     .labelStyle(.iconOnly)
@@ -284,7 +328,7 @@ struct NewTextView: View {
             draft.selectedWorkflowID = workflow.id
             draft.selectedWorkflowVersionNumber = workflow.currentVersionNumber
             draft.enabledPlatforms = workflow.targetPlatforms
-            studio.saveDraft(draft)
+            studio.draftEdited(draft)
           }
         )) {
           ForEach(studio.activeWorkflows) { workflow in
@@ -302,6 +346,7 @@ struct NewTextView: View {
     draft: ContentDraft,
     steps: [WorkflowStepDefinition]
   ) -> some View {
+    let plan = FlowExplainer.Plan(platform: platform, steps: steps)
     let isEnabled = Binding(
       get: { draft.enabledPlatforms.contains(platform) },
       set: { enabled in
@@ -310,13 +355,13 @@ struct NewTextView: View {
         } else {
           draft.enabledPlatforms.removeAll { $0 == platform }
         }
-        studio.saveDraft(draft)
+        studio.draftEdited(draft)
       }
     )
 
     return Toggle(isOn: isEnabled) {
       HStack(alignment: .top, spacing: 9) {
-        Image(systemName: steps.first(where: \.startsPost)?.customPlatform?.icon ?? platform.symbolName)
+        Image(systemName: plan.symbolName)
           .foregroundStyle(.secondary)
           .frame(width: 20, height: 16)
         VStack(alignment: .leading, spacing: 4) {
@@ -326,11 +371,8 @@ struct NewTextView: View {
               Text("Draft only").font(.caption).foregroundStyle(.secondary)
             }
           }
-          if !steps.isEmpty {
-            Text(steps.map { $0.customChoice?.name ?? $0.displayLabel }.joined(separator: " → "))
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
+          if !plan.steps.isEmpty {
+            FlowExplanationText(plan: plan)
           }
         }
         Spacer(minLength: 0)

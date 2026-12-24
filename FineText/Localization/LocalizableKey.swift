@@ -30,6 +30,36 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case newPickerDetail
   case newPickerOpen
   case newPickerAll
+  case summaryOriginalLanguage
+  case summaryAnotherLanguage
+  case summaryInLanguage
+  case summarySources
+  case summaryFacts
+  case summaryGrammar
+  case summaryWeb
+  case summaryPages
+  case summaryNews
+  case summaryReferences
+  case summaryTranslate
+  case summaryPost
+  case summaryPostPart
+  case summaryEmail
+  case summaryNatural
+  case summaryImage
+  case summaryVideo
+  case summaryTranslateVideo
+  case summaryMusic
+  case summaryNarration
+  case summaryScript
+  case summaryCompose
+  case summaryRender
+  case summaryNarratedVideo
+  case summaryReview
+  case summarySend
+  case summaryNewDraft
+  case summaryUpdate
+  case summaryOtherDraft
+  case summaryLoop
   case targetLanguage
   case sameAsOriginal
   case nllbInvalidOutput
@@ -283,6 +313,15 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case languageCount
   case imageCount
   case characterCount
+  case textStatistics
+  case statisticsWords
+  case statisticsWordsHint
+  case statisticsChinese
+  case statisticsParagraphs
+  case statisticsCharacters
+  case statisticsWithoutSpaces
+  case statisticsWithoutPunctuation
+  case statisticsPunctuation
   case again
   case translationSource
   case noArtDirection

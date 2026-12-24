@@ -1039,8 +1039,18 @@ import UIKit
     let tool2 = AgentToolCall(
       id: "call-2",
       name: "show_ui",
-      input: ["title": .string("Launch Flow Overview"), "presentation": .string("inline")],
+      input: ["title": .string("Launch Flow Overview"), "presentation": .string("inline"),
+              "spec": (try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(spec))) ?? .null],
       result: "{\"rendered\":true}",
+      isError: false,
+      hasCompleteInput: true
+    )
+    let tool3 = AgentToolCall(
+      id: "call-3",
+      name: "mcp__rxagent-tools__ask_user",
+      input: ["header": .string("Platforms"), "question": .string("Which platforms should the launch flow post to?"),
+              "options": .array([.string("X, LinkedIn and YouTube"), .string("X only")])],
+      result: "{\"answered\":true,\"responses\":[{\"question\":\"\",\"answers\":[\"X, LinkedIn and YouTube\"]}]}",
       isError: false,
       hasCompleteInput: true
     )
@@ -1048,6 +1058,7 @@ import UIKit
     let reply = AgentMessage(
       role: .assistant,
       blocks: [
+        .toolCall(tool3),
         .toolCall(tool1),
         .toolCall(tool2),
         .text(id: UUID(), "I created the **Product Launch** flow and prepared your workspace overview above."),

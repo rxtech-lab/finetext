@@ -3,6 +3,7 @@ import AppKit
 #else
 import UIKit
 #endif
+import RxAgentSDK
 import SwiftUI
 
 /// Local interactive state for a single rendered `AgentUISpec` tree.
@@ -204,6 +205,167 @@ struct AgentUICardView: View {
       .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.separator.opacity(0.65)))
     }
+  }
+}
+
+/// A conversation that moves each prompt to the top when it's sent, with its reply below.
+struct AgentTranscript<Row: View, Live: View>: View {
+  let messages: [AgentMessage]
+  let spacing: CGFloat
+  let insets: EdgeInsets
+  @ViewBuilder let row: (AgentMessage) -> Row
+  /// The reply being written, after the latest prompt.
+  @ViewBuilder let live: Live
+  @State private var viewport: CGFloat = 0
+  @State private var position = ScrollPosition(idType: UUID.self)
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  /// A prompt and everything until the next one.
+  private struct Exchange: Identifiable {
+    let id: UUID
+    var messages: [AgentMessage]
+  }
+
+  private var exchanges: [Exchange] {
+    messages.reduce(into: []) { result, message in
+      if message.role == .user || result.isEmpty {
+        result.append(Exchange(id: message.id, messages: [message]))
+      } else {
+        result[result.count - 1].messages.append(message)
+      }
+    }
+  }
+
+  var body: some View {
+    let exchanges = exchanges
+    let latest = exchanges.last?.id
+    ScrollView {
+      // Not lazy: estimated heights leave a new prompt short of the top after a long reply.
+      VStack(alignment: .leading, spacing: 0) {
+        ForEach(exchanges) { exchange in
+          VStack(alignment: .leading, spacing: spacing) {
+            ForEach(exchange.messages) { row($0) }
+            if exchange.id == latest { live }
+          }
+          .padding(.top, insets.top)
+          // The latest exchange fills the view, so its prompt can reach the top.
+          .frame(minHeight: exchange.id == latest ? max(0, viewport - insets.bottom) : nil, alignment: .top)
+        }
+      }
+      .scrollTargetLayout()
+      .padding(EdgeInsets(top: 0, leading: insets.leading, bottom: insets.bottom, trailing: insets.trailing))
+      // A wide card must not push the rest of the conversation past the edge.
+      .containerRelativeFrame(.horizontal)
+    }
+    .scrollPosition($position)
+    .scrollDismissesKeyboard(.interactively)
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+    .onChange(of: latest, initial: true) { old, id in
+      guard let id else { return }
+      let animated = old != nil && old != id && !reduceMotion
+      Task { withAnimation(animated ? .snappy : nil) { position.scrollTo(id: id, anchor: .top) } }
+    }
+  }
+}
+
+/// An assistant message. Its questions and `show_ui` views open in a sheet; other tools use the standard rows.
+struct AgentReplyView: View {
+  let message: AgentMessage
+  let onOpen: (AgentUICard) -> Void
+
+  private enum Part: Identifiable {
+    case message(id: String, AgentMessage)
+    case view(AgentToolCall, AgentUICard)
+
+    var id: String {
+      switch self {
+      case .message(let id, _): id
+      case .view(let call, _): "view-\(call.id)"
+      }
+    }
+  }
+
+  private var parts: [Part] {
+    var parts: [Part] = []
+    var blocks: [AgentBlock] = []
+    func flush(last: Bool) {
+      defer { blocks = [] }
+      let hasContent = blocks.contains { $0.text?.trimmed.isEmpty != true }
+      guard let first = blocks.first?.id ?? (last && message.error != nil ? "error" : nil), hasContent || last && message.error != nil else { return }
+      var part = message.withToolTitles(blocks)
+      if !last {
+        part.isStreaming = false
+        part.error = nil
+      }
+      parts.append(.message(id: first, part))
+    }
+    for block in message.blocks {
+      if let call = block.toolCall, let card = call.uiCard {
+        flush(last: false)
+        parts.append(.view(call, card))
+      } else {
+        blocks.append(block)
+      }
+    }
+    flush(last: true)
+    return parts
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      ForEach(parts) { part in
+        switch part {
+        case .message(_, let message): AgentMessageRow(item: .message(message))
+        case .view(let call, let card): AgentViewToolRow(call: call, card: card) { onOpen(card) }
+        }
+      }
+    }
+  }
+}
+
+/// Matches the standard tool row, but opens what the user saw instead of the tool's JSON.
+private struct AgentViewToolRow: View {
+  let call: AgentToolCall
+  let card: AgentUICard
+  let onOpen: () -> Void
+  @Environment(\.agentTheme) private var theme
+
+  var body: some View {
+    let isQuestion = MCPToolName.bare(call.name) == "ask_user"
+    let shape = RoundedRectangle(cornerRadius: theme.cornerRadius)
+    Button(action: onOpen) {
+      HStack(spacing: 8) {
+        Image(systemName: isQuestion ? "questionmark.bubble" : "rectangle.on.rectangle")
+          .foregroundStyle(theme.accent)
+          .frame(width: 16)
+        Text(AgentToolTitle.title(call.name))
+          .fontWeight(.medium)
+          .foregroundStyle(theme.assistantText)
+          .fixedSize()
+        if let detail = isQuestion ? card.summary : card.title {
+          Text(detail).truncationMode(.tail)
+        }
+        Spacer(minLength: 0)
+        if call.isError {
+          Image(systemName: "xmark.circle.fill").foregroundStyle(theme.danger).accessibilityLabel("Failed")
+        } else if call.isComplete {
+          Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityLabel("Completed")
+        } else {
+          ProgressView().controlSize(.small)
+        }
+        Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+      }
+      .font(.system(size: 12))
+      .foregroundStyle(theme.secondaryText)
+      .lineLimit(1)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
+      .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .background(theme.toolChrome, in: shape)
+    .overlay { shape.strokeBorder(theme.toolBorder, lineWidth: 1) }
+    .accessibilityIdentifier("tool-view-\(MCPToolName.bare(call.name))")
   }
 }
 

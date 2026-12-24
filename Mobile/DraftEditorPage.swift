@@ -180,7 +180,7 @@ private struct DraftHeader: View {
       HStack(spacing: 6) {
         Text(draft.updatedAt, format: .dateTime.month().day().hour().minute())
         Text("·")
-        Text(LocalizableKey.characterCount.format(draft.plainText.count)).monospacedDigit()
+        Text(LocalizableKey.characterCount.format(draft.statistics.characters)).monospacedDigit()
       }
       .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
       Divider().padding(.top, 8)

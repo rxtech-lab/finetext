@@ -101,7 +101,8 @@ struct MediaLibraryView: View {
     ) {
       Button("Delete", role: .destructive) {
         if let asset = pendingDeleteAsset {
-          if asset.kind.isVideoCompatible { try? FileManager.default.removeItem(at: asset.captionURL()) }
+          try? FileManager.default.removeItem(at: asset.captionURL())
+          try? FileManager.default.removeItem(at: asset.trackURL())
           try? FileManager.default.removeItem(at: asset.localURL())
           studio.context.delete(asset)
           try? studio.context.save()
@@ -109,6 +110,11 @@ struct MediaLibraryView: View {
           studio.showOverlay("Media removed from library", symbol: "trash")
         }
         pendingDeleteAsset = nil
+      }
+    } message: {
+      if let asset = pendingDeleteAsset, asset.kind.isVideoCompatible,
+         studio.drafts.contains(where: { $0.originalText.contains(DraftVideoReference.marker(asset.id)) }) {
+        Text("This video is used in a draft. Deleting its library file will make those video blocks unavailable.")
       }
     }
   }
@@ -314,24 +320,7 @@ struct VideoThumbnail: View {
   let style: Style
   let preview: () -> Void
 
-  private final class Poster {
-    let image: CGImage
-    let duration: Double?
-
-    init(image: CGImage, duration: Double?) {
-      self.image = image
-      self.duration = duration
-    }
-  }
-
-  // Managed copies have unique URLs. Share decoded frames across the grid and inspector.
-  private static let cache: NSCache<NSURL, Poster> = {
-    let cache = NSCache<NSURL, Poster>()
-    cache.totalCostLimit = 32 * 1024 * 1024
-    return cache
-  }()
-
-  @State private var poster: Poster?
+  @State private var poster: MediaVideoPoster?
 
   var body: some View {
     let url = asset.localURL()
@@ -375,27 +364,9 @@ struct VideoThumbnail: View {
         }
       }
       .task(id: url) {
-        poster = Self.cache.object(forKey: url as NSURL)
-        guard poster == nil else { return }
-        let video = AVURLAsset(url: url)
-        let duration = try? await video.load(.duration).seconds
-        guard !Task.isCancelled else { return }
-        let generator = AVAssetImageGenerator(asset: video)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 720, height: 720)
-        // Move past opening fades, with a first-frame fallback for very short clips.
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
-        let offset = min(1, max(0, (duration ?? 0) * 0.1))
-        for time in [CMTime(seconds: offset, preferredTimescale: 600), .zero] {
-          guard !Task.isCancelled else { return }
-          guard let frame = try? await generator.image(at: time).image else { continue }
-          guard !Task.isCancelled else { return }
-          let result = Poster(image: frame, duration: duration)
-          Self.cache.setObject(result, forKey: url as NSURL, cost: frame.bytesPerRow * frame.height)
-          poster = result
-          break
-        }
+        poster = nil
+        let frame = await MediaVideoPoster.load(url)
+        if !Task.isCancelled { poster = frame }
       }
     } else {
       Label("Missing file", systemImage: "film")
@@ -419,7 +390,11 @@ struct VideoPreviewSheet: View {
           .keyboardShortcut(.cancelAction)
       }
       .padding()
-      VideoPlayback(url: url)
+      if let motion = LiveMotion(contentsOf: url) {
+        FilmPreviewView(film: motion.film).frame(minHeight: 400)
+      } else {
+        VideoPlayback(url: url)
+      }
     }
     .frame(minWidth: 540, idealWidth: 800, maxWidth: .infinity,
            minHeight: 360, idealHeight: 506, maxHeight: .infinity)
@@ -495,10 +470,27 @@ struct ComposeVideoSheet: View {
   @State private var script = ""
   @State private var isRendering = false
   @State private var renderError: String?
+  /// Recordings that belong to a longer track, loaded once from disk.
+  @State private var tracks: [UUID: [FilmTrackPart]] = [:]
 
-  private var videos: [MediaAsset] { assets.filter { $0.kind.isVideoCompatible } }
-  private var narrations: [MediaAsset] { assets.filter { $0.kind == .narration || $0.kind == .audio } }
-  private var musicTracks: [MediaAsset] { assets.filter { $0.kind == .music || $0.kind == .audio } }
+  private var videos: [MediaAsset] { assets.filter { $0.kind.isVideoCompatible && !$0.isLiveMotion } }
+  private var narrations: [MediaAsset] { choices(.narration) }
+  private var musicTracks: [MediaAsset] { choices(.music) }
+
+  /// List a track once, however many recordings it has.
+  private func choices(_ kind: MediaAssetKind) -> [MediaAsset] {
+    var seen = Set<[FilmTrackPart]>()
+    return assets.filter { asset in
+      guard asset.kind == kind || asset.kind == .audio else { return false }
+      guard let parts = tracks[asset.id] else { return true }
+      return seen.insert(parts).inserted
+    }
+  }
+
+  private func label(_ asset: MediaAsset) -> String {
+    guard let parts = tracks[asset.id], parts.count > 1 else { return asset.title }
+    return "\(asset.title) (full track, \(parts.count) parts)"
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -562,7 +554,7 @@ struct ComposeVideoSheet: View {
               Text("Narration").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
               Picker("Narration Track", selection: $selectedNarrationID) {
                 Text("None").tag(Optional<UUID>.none)
-                ForEach(narrations) { a in Text(a.title).tag(Optional(a.id)) }
+                ForEach(narrations) { a in Text(label(a)).tag(Optional(a.id)) }
               }
               .labelsHidden()
               Slider(value: $narrationVolume, in: 0...1).frame(width: 110)
@@ -573,7 +565,7 @@ struct ComposeVideoSheet: View {
               Text("Music").frame(width: 76, alignment: .leading).font(.callout.weight(.medium))
               Picker("Music Track", selection: $selectedMusicID) {
                 Text("None").tag(Optional<UUID>.none)
-                ForEach(musicTracks) { m in Text(m.title).tag(Optional(m.id)) }
+                ForEach(musicTracks) { m in Text(label(m)).tag(Optional(m.id)) }
               }
               .labelsHidden()
               Slider(value: $musicVolume, in: 0...1).frame(width: 110)
@@ -638,6 +630,10 @@ struct ComposeVideoSheet: View {
       Button("OK") { renderError = nil }
     } message: { Text(renderError ?? "") }
     .onAppear {
+      tracks = Dictionary(uniqueKeysWithValues: assets.compactMap { asset in
+        let parts = asset.trackParts(among: assets)
+        return parts.isEmpty ? nil : (asset.id, parts)
+      })
       selectedVideoID = videos.first?.id
       selectedNarrationID = narrations.first?.id
       selectedMusicID = musicTracks.first?.id
@@ -652,6 +648,7 @@ struct ComposeVideoSheet: View {
 
     let narration = narrations.first(where: { $0.id == selectedNarrationID })
     let music = musicTracks.first(where: { $0.id == selectedMusicID })
+    let voiceParts = narration.flatMap { tracks[$0.id] } ?? []
     let filename = "\(UUID().uuidString)-Rendered-Export.mov"
     let outputURL = ManagedMediaStore.defaultDirectory.appending(path: filename)
 
@@ -661,6 +658,8 @@ struct ComposeVideoSheet: View {
         videoURL: video.localURL(),
         narrationURL: narration?.localURL(),
         musicURL: music?.localURL(),
+        narrationParts: voiceParts,
+        musicParts: music.flatMap { tracks[$0.id] } ?? [],
         narrationVolume: Float(narrationVolume),
         musicVolume: Float(musicVolume),
         trimEndSeconds: trimEndSeconds,
@@ -670,7 +669,9 @@ struct ComposeVideoSheet: View {
       let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
       if settings.exportCaptions == true {
         var length = duration
-        if let narration {
+        if let last = voiceParts.last {
+          length = last.start + last.duration
+        } else if let narration {
           length = try await AVURLAsset(url: narration.localURL()).load(.duration).seconds
         }
         let srt = try FilmCaptions.srt(script: script, duration: length, trim: duration)

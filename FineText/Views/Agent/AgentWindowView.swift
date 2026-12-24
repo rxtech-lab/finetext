@@ -15,11 +15,6 @@ struct AgentWindowView: View {
   @State private var showSessions = false
   @State private var discoverClients = false
   @State private var viewport: CGFloat = 0
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  private static let latestID = "agent-latest"
-  private static let streamingID = "agent-streaming"
-  private static let transcriptPadding: CGFloat = 16
 
   /// A video's chat continues its Create chat, so it uses the same cards and the app's accent.
   private var accent: Color { chat.video == nil ? agentAccent : .accentColor }
@@ -243,13 +238,24 @@ struct AgentWindowView: View {
 
   /// The step's Create chat, then every change made since.
   private var cards: some View {
-    AgentCardList(latest: lastPromptID) {
+    // The latest prompt starts at the top, with the space below it for the reply.
+    let messages = chat.messages
+    let split = messages.lastIndex { $0.role == .user } ?? messages.endIndex
+    return AgentCardList(latest: messages[split...].first?.id) {
       ForEach(created) { AgentEntryCard(entry: $0) }
-      ForEach(chat.messages) { AgentMessageCards(message: $0, model: chat.modelName) }
-      if chat.busy, let live = chat.streamingMessage {
-        AgentMessageCards(message: live, model: chat.modelName, running: true)
+      ForEach(messages[..<split]) { AgentMessageCards(message: $0, model: chat.modelName) }
+      if let prompt = messages[split...].first {
+        VStack(alignment: .leading, spacing: AgentCardLayout.spacing) {
+          ForEach(messages[split...]) { AgentMessageCards(message: $0, model: chat.modelName) }
+          if chat.busy, let live = chat.streamingMessage {
+            AgentMessageCards(message: live, model: chat.modelName, running: true)
+          }
+        }
+        .frame(minHeight: max(0, viewport - AgentCardLayout.padding * 2), alignment: .top)
+        .id(prompt.id)
       }
     }
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
   }
 
   private var waiting: some View {
@@ -262,10 +268,6 @@ struct AgentWindowView: View {
       .background(.bar)
   }
 
-  private var lastPromptID: UUID? {
-    chat.messages.last { $0.role == .user }?.id
-  }
-
   @ViewBuilder
   private func messageRow(_ message: AgentMessage, cards: [AgentUICard]) -> some View {
     let changes = chat.changesByMessageID[message.id] ?? []
@@ -274,7 +276,7 @@ struct AgentWindowView: View {
     } else {
       FineTextAssistantRow {
         if !message.blocks.isEmpty {
-          AgentMessageRow(item: .message(message))
+          AgentReplyView(message: message) { chat.presentedDialogUI = $0 }
         }
         ForEach(cards) { card in
           AgentUICardView(card: card) { selected in
@@ -287,55 +289,25 @@ struct AgentWindowView: View {
   }
 
   private var transcript: some View {
-    let split = chat.messages.lastIndex { $0.role == .user } ?? chat.messages.endIndex
-    return ScrollViewReader { proxy in
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 16) {
-          ForEach(chat.messages[..<split]) { msg in
-            messageRow(msg, cards: chat.uiCardsByMessageID[msg.id] ?? [])
+    AgentTranscript(messages: chat.messages, spacing: 16, insets: EdgeInsets(top: 16, leading: 14, bottom: 16, trailing: 14)) { message in
+      messageRow(message, cards: chat.uiCardsByMessageID[message.id] ?? [])
+    } live: {
+      if chat.busy {
+        FineTextAssistantRow {
+          if let live = chat.streamingMessage, !live.blocks.isEmpty {
+            AgentReplyView(message: live) { chat.presentedDialogUI = $0 }
           }
-
-          VStack(alignment: .leading, spacing: 16) {
-            ForEach(chat.messages[split...]) { msg in
-              messageRow(msg, cards: chat.uiCardsByMessageID[msg.id] ?? [])
-            }
-
-            if chat.busy {
-              FineTextAssistantRow {
-                if let live = chat.streamingMessage, !live.blocks.isEmpty {
-                  AgentMessageRow(item: .message(live))
-                }
-                ForEach(chat.pendingUICards) { card in
-                  AgentUICardView(card: card) { selected in
-                    chat.presentedDialogUI = selected
-                  }
-                }
-                ForEach(chat.pendingChanges) { DraftChangeCard(change: $0) }
-                if chat.pendingQuestion == nil {
-                  AgentStreamingIndicator(isStreaming: true)
-                }
-              }
-              .id(Self.streamingID)
-              .transition(.opacity.combined(with: .move(edge: .bottom)))
+          ForEach(chat.pendingUICards) { card in
+            AgentUICardView(card: card) { selected in
+              chat.presentedDialogUI = selected
             }
           }
-          .frame(minHeight: max(0, viewport - Self.transcriptPadding * 2), alignment: .top)
-          .id(Self.latestID)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, Self.transcriptPadding)
-      }
-      .scrollDismissesKeyboard(.interactively)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
-      .onChange(of: lastPromptID, initial: true) { old, id in
-        guard id != nil else { return }
-        if old == nil || reduceMotion {
-          proxy.scrollTo(Self.latestID, anchor: .top)
-        } else {
-          Task { @MainActor in
-            withAnimation(.snappy) { proxy.scrollTo(Self.latestID, anchor: .top) }
+          ForEach(chat.pendingChanges) { DraftChangeCard(change: $0) }
+          if chat.pendingQuestion == nil {
+            AgentStreamingIndicator(isStreaming: true)
           }
         }
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
       }
     }
   }

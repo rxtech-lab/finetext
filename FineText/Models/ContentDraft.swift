@@ -190,28 +190,60 @@ import UniformTypeIdentifiers
   }
 }
 
+/// A movie stays in the device's Media Library. Never copy its bytes into synced text or undo.
+enum DraftVideoReference {
+  static let pattern = try! NSRegularExpression(pattern: #"!\[Video\]\[finetext-([0-9A-F-]{36})\]"#)
+  static func marker(_ id: UUID) -> String { "![Video][finetext-\(id.uuidString)]" }
+}
+
+/// A picture or video shown in a draft, and the text it follows.
+struct DraftMediaReference: Hashable, Sendable {
+  let assetID: UUID
+  let kind: MediaAssetKind
+  let title: String
+  var context = ""
+}
+
 /// Reference-style Markdown keeps edits small even for large screenshots.
 enum DraftImageReference {
   static let pattern = try! NSRegularExpression(pattern: #"!\[Image\]\[finetext-([0-9A-F-]{36})\]"#)
+  static let mediaPattern = try! NSRegularExpression(pattern: #"!\[(Image|Video)\]\[finetext-([0-9A-F-]{36})\]"#)
 
   static func marker(_ id: String) -> String { "![Image][finetext-\(id)]" }
 
-  static func removingImages(from markdown: String) -> String {
-    guard markdown.contains("![Image][finetext-") else { return markdown }
-    return pattern.stringByReplacingMatches(in: markdown, range: NSRange(markdown.startIndex..., in: markdown), withTemplate: "")
+  /// The draft's media in reading order, each once, with the end of the paragraph before it.
+  static func media(in markdown: String) -> [(kind: MediaAssetKind, id: String, context: String)] {
+    let text = markdown as NSString
+    var seen = Set<String>()
+    return mediaPattern.matches(in: markdown, range: NSRange(location: 0, length: text.length)).compactMap { match in
+      let id = text.substring(with: match.range(at: 2))
+      guard seen.insert(id).inserted else { return nil }
+      let before = DraftReferenceLinks.removingInternal(from: removingImages(from: text.substring(to: match.range.location)))
+      let paragraph = before.split(whereSeparator: \.isNewline).last { !$0.allSatisfy(\.isWhitespace) } ?? ""
+      return (text.substring(with: match.range(at: 1)) == "Video" ? .video : .image, id, String(paragraph.suffix(160)).trimmed)
+    }
   }
 
-  /// Flows work on text alone. Keep the images of the draft they write back to.
+  static func removingImages(from markdown: String) -> String {
+    guard markdown.contains("][finetext-") else { return markdown }
+    return mediaPattern.stringByReplacingMatches(in: markdown, range: NSRange(markdown.startIndex..., in: markdown), withTemplate: "")
+  }
+
+  /// Flows work on text alone. Keep the media of the draft they write back to.
   static func keepingImages(of previous: String, in text: String) -> String {
-    guard previous.contains("![Image][finetext-") else { return text }
-    let markers = pattern.matches(in: previous, range: NSRange(previous.startIndex..., in: previous))
+    guard previous.contains("][finetext-") else { return text }
+    let markers = mediaPattern.matches(in: previous, range: NSRange(previous.startIndex..., in: previous))
       .compactMap { Range($0.range, in: previous).map { String(previous[$0]) } }
       .filter { !text.contains($0) }
     return ([text] + markers).joined(separator: "\n\n")
   }
 
   static func export(_ markdown: String, images: [String: Data]) -> String {
-    var result = markdown
+    // A Markdown export can leave this Mac. Don't expose local paths or internal movie identifiers.
+    var result = DraftVideoReference.pattern.stringByReplacingMatches(
+      in: markdown, range: NSRange(markdown.startIndex..., in: markdown),
+      withTemplate: "[Video in FineText Media Library]"
+    )
     for (id, data) in images where markdown.contains(marker(id)) {
       guard let source = CGImageSourceCreateWithData(data as CFData, nil),
             let type = CGImageSourceGetType(source),
