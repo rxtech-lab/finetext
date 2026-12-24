@@ -152,15 +152,18 @@ struct Language: Hashable, Codable, Identifiable, Sendable {
 
   /// Localized display name; `name` stays stable for Codable and model prompts.
   var localizedName: String {
+    localizedName(in: Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en"))
+  }
+
+  func localizedName(in locale: Locale) -> String {
     if code == "zh-HK" {
-      switch Bundle.main.preferredLocalizations.first ?? "en" {
-      case "zh-CN": return "粤语（香港）"
-      case "zh-HK", "zh-TW": return "廣東話（香港）"
+      switch locale.language.script?.identifier {
+      case "Hans": return "粤语（香港）"
+      case "Hant": return "廣東話（香港）"
       default: return "Cantonese (Hong Kong)"
       }
     }
-    return Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en")
-      .localizedString(forIdentifier: code) ?? name
+    return locale.localizedString(forIdentifier: code) ?? name
   }
 
   static func outputInstruction(for language: Language?) -> String {

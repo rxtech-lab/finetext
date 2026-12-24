@@ -294,7 +294,7 @@
 "claudeCodeError" = "Claude Code：%@";
 "startingClaudeCode" = "正在啟動 Claude Code…";
 "claudeCodeCheckLogin" = "Claude Code 執行失敗。請在「終端機」執行 `claude auth login`，然後重試。";
-"claudeCodeSetup" = "安裝 Claude Code（`brew install --cask claude-code`），並在終端機執行 `claude auth login`。在 Claude Code 子選單中選擇模型，使用現有登入進行改寫和翻譯。「CLI 預設模型」使用 Claude Code 設定。不支援圖片生成。";
+"claudeCodeSetup" = "安裝 Claude Code（`brew install --cask claude-code`），並在終端機執行 `claude auth login`。在 Claude Code 子選單中選擇模型，使用現有登入進行改寫和翻譯。「CLI 預設模型」使用 Claude Code 設定。可在草稿編輯器的「生成」頁籤選擇圖片模型。";
 
 "cliDefaultModel" = "CLI 預設模型";
 
@@ -451,6 +451,36 @@
 "mcpProgress" = "進度";
 "mcpRequest" = "請求";
 "mcpResponse" = "回應";
+"summaryOriginalLanguage" = "原文語言";
+"summaryAnotherLanguage" = "另一種語言";
+"summaryInLanguage" = "用%2$@%1$@";
+"summarySources" = "尋找資料";
+"summaryFacts" = "查核事實";
+"summaryGrammar" = "修正拼字和文法";
+"summaryWeb" = "上網查核事實";
+"summaryPages" = "核對連結內容";
+"summaryNews" = "核對新聞報導";
+"summaryReferences" = "核對引用";
+"summaryTranslate" = "將文字譯成%@";
+"summaryPost" = "改寫貼文";
+"summaryPostPart" = "撰寫部分文案";
+"summaryEmail" = "撰寫郵件";
+"summaryNatural" = "潤飾文字";
+"summaryImage" = "產生配圖";
+"summaryVideo" = "製作影片";
+"summaryTranslateVideo" = "將影片譯成%@";
+"summaryMusic" = "製作配樂";
+"summaryNarration" = "加入旁白";
+"summaryScript" = "撰寫腳本";
+"summaryCompose" = "整合文案和素材";
+"summaryRender" = "合成最終影片";
+"summaryNarratedVideo" = "合成附旁白的影片";
+"summaryReview" = "等待審核";
+"summarySend" = "傳送郵件";
+"summaryNewDraft" = "另存為新草稿";
+"summaryUpdate" = "更新草稿";
+"summaryOtherDraft" = "更新另一份草稿";
+"summaryLoop" = "最多潤飾 %lld 輪";
 "targetLanguage" = "目標語言";
 "sameAsOriginal" = "與原文相同";
 
@@ -482,7 +512,7 @@
 "flowcySignedInAs" = "已登入：%@";
 "flowcySignInTitle" = "登入 Flowcy";
 "flowcySignInSubtitle" = "使用 rxlab 帳戶，透過 Flowcy 模型改寫和翻譯。";
-"flowcyDescription" = "Flowcy 模型在雲端執行，費用計入你的 Flowcy 方案。在文字模型選單的 Flowcy 子選單中選擇模型。不支援圖片生成。";
+"flowcyDescription" = "Flowcy 模型在雲端執行，費用計入你的 Flowcy 方案。在文字模型選單的 Flowcy 子選單中選擇模型。可在草稿編輯器的「生成」頁籤選擇圖片模型。";
 "flowcyNotConfigured" = "此版本未設定 Flowcy OAuth 用戶端。請在建置設定中設定 FLOWCY_OAUTH_CLIENT_ID。";
 "flowcyAccount" = "帳戶";
 "flowcyName" = "名稱";

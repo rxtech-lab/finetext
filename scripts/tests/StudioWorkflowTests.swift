@@ -226,18 +226,29 @@ actor AgentFilmTransport: FilmStudioTransport {
   var volume: Double?
   var compositions: [String: [String: String]] = [:]
   var checkedFrames: [ClosedRange<Int>] = []
+  /// With separate IDs for every take, so a test can tell new music from a repeat.
+  private var numbersTakes = false
+  private var failTake: String?
+  var scripts: [String] = []
+  var musicPrompts: [String] = []
+  var quieted: Set<String> = []
+  var placed: [(source: String, start: Double, duration: Double)] = []
+  private var musicSeconds = "30"
   private var failRender = false
   private var rejectSource = false
   private var rejectFrame = true
   private var ends: [String: Double] = [:]
   init(film: URL) { self.film = film }
   func setFailRender(_ value: Bool) { failRender = value }
+  func setNumbersTakes(_ value: Bool) { numbersTakes = value }
+  func setFailTake(_ value: String?) { failTake = value }
   func setRejectSource(_ value: Bool) { rejectSource = value }
   func setRejectFrame(_ value: Bool) { rejectFrame = value }
   nonisolated func isInstalled() -> Bool { true }
   func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel] { [] }
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {
-    precondition(sourceID == "music:take")
+    precondition(sourceID.hasPrefix("music:take"))
+    quieted.insert(sourceID)
     self.volume = volume
   }
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String] {
@@ -250,6 +261,11 @@ actor AgentFilmTransport: FilmStudioTransport {
       if item == "spanish" && kind == "remotion" { copies += 1 }
       return kind == "remotion" ? ["id": item, "sourceId": "remotion:" + item] : ["id": kind]
     case "footage_update":
+      if let fields = arguments["fields"] as? [String: any Sendable] {
+        if let line = (fields["paragraphs"] as? [[String: String]])?.first?["content"] { scripts.append(line) }
+        if let prompt = fields["promptText"] as? String { musicPrompts.append(prompt) }
+        if let length = fields["musicLength"] as? String { musicSeconds = length == "1:00" ? "60" : "30" }
+      }
       if id == "narration", let fields = arguments["fields"] as? [String: any Sendable] {
         narrator = (fields["speakers"] as? [[String: String]])?.first
         return fields.compactMapValues { $0 as? String }
@@ -266,9 +282,11 @@ actor AgentFilmTransport: FilmStudioTransport {
       if let folder = arguments["output_dir"] as? String { try MotionDesignTests.writeFrames(arguments["count"] as! Int, to: folder) }
       return [:]
     case "narration_generate", "music_generate":
-      generated.append(name)
       let kind = name.replacingOccurrences(of: "_generate", with: "")
-      return ["sourceId": kind + ":take", "audioPath": "audio.wav", "durationSeconds": kind == "music" ? "30" : "40"]
+      let source = kind + ":take" + (numbersTakes ? "-\(generated.count { $0 == name } + 1)" : "")
+      if source == failTake { throw FilmStudioError.toolError("Out of credits") }
+      generated.append(name)
+      return ["sourceId": source, "audioPath": "audio.wav", "durationSeconds": kind == "music" ? musicSeconds : numbersTakes ? "15" : "40"]
     case "sequence_create":
       ends = [:]
       return ["id": "sequence"]
@@ -278,13 +296,14 @@ actor AgentFilmTransport: FilmStudioTransport {
       let snapped = (start * 30).rounded() / 30
       if snapped < ends[track, default: 0] - 0.0000001 { throw FilmStudioError.toolError("Invalid clip: overlap") }
       ends[track] = snapped + (arguments["duration"] as! Double)
+      placed.append((arguments["source_id"] as! String, start, arguments["duration"] as! Double))
       clips.append("\(arguments["source_id"]!) \(Int(start))-\(Int(start + (arguments["duration"] as! Double)))")
       return [:]
     case "sequence_render":
       if failRender { throw FilmStudioError.toolError("Disk full") }
       // The test frames passed, but one frame of the full export fails.
       if rejectFrame { rejectFrame = false; throw FilmStudioError.toolError("Unsupported clip-path geometry") }
-      return ["path": film.appending(path: "video.mp4").path, "duration": "41"]
+      return ["path": film.appending(path: "video.mp4").path, "duration": numbersTakes ? "\(ends["V1", default: 0])" : "41"]
     default: preconditionFailure("Unexpected \(name)")
     }
   }
@@ -695,7 +714,7 @@ actor SendCounter {
     print("PASS: Gmail & Outlook OAuth PKCE, multi-account routing, MIME/Graph delivery and Send Email workflow step")
   }
 
-  private static func readRequestBody(_ request: URLRequest) -> Data {
+  static func readRequestBody(_ request: URLRequest) -> Data {
     if let body = request.httpBody { return body }
     guard let stream = request.httpBodyStream else { return Data() }
     stream.open()
@@ -1304,6 +1323,7 @@ actor SendCounter {
     try await verifyAgentFilm(tempDir: tempDir, text: text)
     try await MotionDesignTests.verify(tempDir: tempDir, text: text)
     try await VideoTranslationTests.verify()
+    try await SoundtrackTests.verify(tempDir: tempDir, text: text)
     try await verifyVideoTranslation(tempDir: tempDir, text: text)
   }
 
@@ -1587,9 +1607,9 @@ actor SendCounter {
     precondition(kinds == [.narration, .music, .video] && result.outputText == "Draft")
     let preview = result.inspectorMedia(from: assets)
     precondition(preview.mainVideo?.id == result.outputMediaAssetIDs.last && preview.other.isEmpty)
-    // 40s of speech extends the 20s target, and the 30s score repeats underneath.
+    // 40s of speech extends the 20s target, and one minute-long take covers it.
     let clips = await transport.clips
-    precondition(clips.suffix(4) == ["remotion:item 0-41", "narration:take 0-40", "music:take 0-30", "music:take 30-41"])
+    precondition(clips.suffix(3) == ["remotion:item 0-41", "narration:take 0-40", "music:take 0-41"])
     let volume = await transport.volume
     precondition(volume == 0.2)
     let final = assets.first { $0.kind == .renderedVideo }!
@@ -1625,7 +1645,7 @@ actor SendCounter {
     try JSONSerialization.data(withJSONObject: ["id": id.uuidString]).write(to: package.appending(path: "Document.json"))
     precondition(FilmStudioClient.savedProject(id.uuidString.lowercased(), in: tempDir)?.lastPathComponent == package.lastPathComponent)
     precondition(FilmStudioClient.savedProject(UUID().uuidString, in: tempDir) == nil)
-    print("PASS: agent film script, score, self-correction, paid audio reuse, looping mix, refinement and saved project lookup")
+    print("PASS: agent film script, score, self-correction, paid audio reuse, full-length mix, refinement and saved project lookup")
   }
 
   @MainActor static func verifyVideoTranslation(tempDir: URL, text: ModelRef) async throws {
@@ -1693,7 +1713,7 @@ actor SendCounter {
     let generated = await transport.generated
     precondition(generated == ["narration_generate", "music_generate", "narration_generate"])
     let clips = await transport.clips
-    precondition(clips.suffix(4) == ["remotion:spanish 0-41", "narration:take 0-40", "music:take 0-30", "music:take 30-41"])
+    precondition(clips.suffix(3) == ["remotion:spanish 0-41", "narration:take 0-40", "music:take 0-41"])
     var subset = translation
     subset.translationParts = []
     let empty = [video, subset]
@@ -2770,6 +2790,7 @@ actor SendCounter {
     try await verifyAliasReplacement(in: tempDir)
     try await verifyRewriteDestinations(in: tempDir)
     try await PostContentTests.run(in: tempDir)
+    await FlowExplainerTests.run()
     try await DraftImprovementTests.run(in: tempDir)
     try DraftSyncTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)
@@ -3037,6 +3058,7 @@ actor SendCounter {
     let imgFile = mediaDir.appending(path: "clipboard-test.png")
     try pngBytes.write(to: imgFile)
     try verifyDraftImages(pngBytes, file: imgFile, directory: tempDir)
+    try await DraftBlockTests.run(png: pngBytes, file: imgFile, directory: tempDir)
     let imgAsset = MediaAsset(kind: .image, title: "Test PNG", relativeFilePath: "clipboard-test.png", mimeType: "image/png", source: .imported)
     precondition(MediaClipboard.copyAsset(imgAsset, in: mediaDir, to: testPasteboard))
     precondition(testPasteboard.data(forType: .png) != nil, "Copying an image must supply PNG bytes for web composers")

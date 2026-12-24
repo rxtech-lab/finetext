@@ -43,9 +43,10 @@ extension StepKind {
     }
   }
 
-  /// Posts can attach pictures and video. Voice and music reach a post through a rendered video.
+  /// Posts can attach pictures and video, including those already in the draft.
+  /// Voice and music reach a post through a rendered video.
   var makesPostMedia: Bool {
-    self == .generateImage || self == .compose || outputType == .video
+    self == .originalText || self == .generateImage || self == .compose || outputType == .video
   }
 }
 
@@ -187,7 +188,7 @@ struct RunOutputs {
       // Compose without a renderable video passes its input to the post.
       files = result.outputMediaAssetIDs.filter { kinds[$0] == .image || kinds[$0]?.isVideoCompatible == true }
     }
-    if step.kind != .generateImage, let video = files.last(where: { kinds[$0]?.isVideoCompatible == true }) { return [video] }
+    if step.kind != .generateImage, step.kind != .originalText, let video = files.last(where: { kinds[$0]?.isVideoCompatible == true }) { return [video] }
     return files
   }
 }

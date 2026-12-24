@@ -68,7 +68,7 @@ struct FlowPanel: View {
         }
         Section("Platforms") {
           ForEach(platforms(flow)) { platform in
-            row(platform, steps: steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex })
+            row(platform, steps: steps)
           }
           Button("Add Branch", systemImage: "plus") { branch = available.first.map { TemporaryBranchOverride(platform: $0) } }
             .disabled(available.isEmpty)
@@ -143,6 +143,7 @@ struct FlowPanel: View {
   }
 
   private func row(_ platform: PublishingPlatform, steps: [WorkflowStepDefinition]) -> some View {
+    let plan = FlowExplainer.Plan(platform: platform, steps: steps)
     let temporary = draft.temporaryBranches.first { $0.platform == platform }
     return Toggle(isOn: Binding(get: { draft.enabledPlatforms.contains(platform) }, set: { on in
       Haptics.select()
@@ -150,12 +151,12 @@ struct FlowPanel: View {
       studio.autosave()
     })) {
       HStack(alignment: .top, spacing: 10) {
-        Image(systemName: steps.first(where: \.startsPost)?.customPlatform?.icon ?? platform.symbolName)
+        Image(systemName: plan.symbolName)
           .foregroundStyle(.secondary).frame(width: 22)
         VStack(alignment: .leading, spacing: 3) {
           Text(platform == .custom ? "Custom platforms" : platform.displayName)
-          if !steps.isEmpty {
-            Text(steps.map { $0.customChoice?.name ?? $0.displayLabel }.joined(separator: " → ")).font(.caption).foregroundStyle(Color.secondary)
+          if !plan.steps.isEmpty {
+            FlowExplanationText(plan: plan)
           }
           if let temporary {
             Button("Edit draft-only branch") { branch = temporary }.font(.caption).buttonStyle(.borderless)

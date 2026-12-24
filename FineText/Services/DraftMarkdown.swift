@@ -658,13 +658,8 @@ enum DraftMarkdown {
       case .blockquote: "> "
       }
 
-      if inlineMarkdown.isEmpty && segment.block == .body {
-        outputLines.append("")
-      } else if inlineMarkdown.isEmpty {
-        outputLines.append(prefix.trimmingCharacters(in: .whitespaces))
-      } else {
-        outputLines.append(prefix + inlineMarkdown)
-      }
+      // The trailing space distinguishes an empty heading/list item from literal punctuation.
+      outputLines.append(prefix + inlineMarkdown)
       index += 1
     }
 

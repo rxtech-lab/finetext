@@ -74,6 +74,92 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
   func attachDraftChange(_ change: DraftChange)
 }
 
+// MARK: - Tool Titles
+
+/// Readable names for tool calls in a chat. Saved messages keep the original names.
+enum AgentToolTitle {
+  private static let titles = [
+    "list_workspace_state": "Check workspace",
+    "add_composition": "Add post",
+    "update_composition": "Update post",
+    "delete_composition": "Delete post",
+    "show_ui": "Show summary",
+    "ask_user": "Question for you",
+  ]
+
+  /// `mcp__rxagent-tools__list_flows` → `List flows`. Agents' built-in tools, such as `Read`, are unchanged.
+  static func title(_ name: String) -> String {
+    // The transcript draws diffs for these by name.
+    guard name.contains("_"), !["apply_patch", "multi_edit"].contains(name.lowercased()) else { return name }
+    var bare = MCPToolName.bare(name)
+    if bare.hasPrefix(MCPToolName.prefix) { bare.removeFirst(MCPToolName.prefix.count) }
+    if let title = titles[bare] { return title }
+    let words = bare.split { $0 == "_" || $0 == "-" }.joined(separator: " ")
+    return words.prefix(1).uppercased() + words.dropFirst()
+  }
+}
+
+extension AgentMessage {
+  /// A copy to display with only these blocks, and readable tool names.
+  func withToolTitles(_ blocks: [AgentBlock]) -> AgentMessage {
+    var copy = self
+    copy.blocks = blocks.map { block in
+      guard var call = block.toolCall else { return block }
+      call.name = AgentToolTitle.title(call.name)
+      return .toolCall(call)
+    }
+    return copy
+  }
+}
+
+extension AgentToolCall {
+  /// What the user saw for this call: the view from `show_ui`, or the question and answer from `ask_user`.
+  var uiCard: AgentUICard? {
+    switch MCPToolName.bare(name) {
+    case "show_ui": try? StudioAgentTools.uiCard(.object(input))
+    case "ask_user": questionCard
+    default: nil
+    }
+  }
+
+  private var questionCard: AgentUICard? {
+    let questions = StudioAgentTools.parseQuestionItems(.object(input))
+    guard !questions.isEmpty else { return nil }
+    let answers = questionAnswers
+    var elements: [String: AgentUIElement] = [:]
+    for (index, item) in questions.enumerated() {
+      let id = "question-\(index)"
+      var children = ["\(id)-text"]
+      elements["\(id)-text"] = AgentUIElement(type: .text, props: ["text": .string(item.question), "size": .string("large"), "weight": .string("semibold")])
+      if !item.options.isEmpty {
+        children.append("\(id)-options")
+        elements["\(id)-options"] = AgentUIElement(type: .list, props: ["items": .array(item.options.map { option in
+          .string([option.label, option.description ?? ""].filter { !$0.isEmpty }.joined(separator: " — "))
+        })])
+      }
+      children.append("\(id)-answer")
+      let answer = answers.indices.contains(index) ? answers[index].joined(separator: ", ") : ""
+      elements["\(id)-answer"] = AgentUIElement(type: .callout, props: answer.isEmpty
+        ? ["text": .string(isComplete ? "Not answered" : "Waiting for your answer")]
+        : ["title": .string("Your answer"), "text": .string(answer), "tone": .string("success")])
+      elements[id] = AgentUIElement(type: .card, props: item.header.map { ["title": .string($0)] } ?? [:], children: children)
+    }
+    elements["root"] = AgentUIElement(type: .stack, props: ["gap": .string("medium")], children: questions.indices.map { "question-\($0)" })
+    return AgentUICard(title: AgentToolTitle.title("ask_user"), summary: questions.map(\.question).joined(separator: " · "),
+                       presentation: .dialog, spec: AgentUISpec(root: "root", elements: elements))
+  }
+
+  /// The chosen answers for each question. Some agents wrap a tool's text in MCP `content`.
+  private var questionAnswers: [[String]] {
+    func decode(_ text: String?) -> JSONValue? {
+      text.flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }
+    }
+    let output = decode(result)
+    let responses = output?["responses"] ?? decode((output?["content"] ?? output)?[0]?["text"]?.stringValue)?["responses"]
+    return responses?.arrayValue?.map { $0["answers"]?.arrayValue?.compactMap(\.stringValue) ?? [] } ?? []
+  }
+}
+
 // MARK: - Tool Surface
 
 @MainActor enum StudioAgentTools {
@@ -1174,31 +1260,33 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "required": .array([.string("spec")]),
       ])
     ) { args, _ in
-      guard let rawSpec = args["spec"] else {
+      guard args["spec"] != nil else {
         return .error("`spec` object with `root` and `elements` is required.")
       }
       do {
-        let data = try JSONEncoder().encode(rawSpec)
-        let spec = try JSONDecoder().decode(AgentUISpec.self, from: data)
-        try spec.validate()
-        let presentation = args["presentation"]?.stringValue.flatMap(AgentUIPresentation.init(rawValue:)) ?? .inline
-        let card = AgentUICard(
-          title: args["title"]?.stringValue?.trimmed,
-          summary: args["summary"]?.stringValue?.trimmed,
-          presentation: presentation,
-          spec: spec
-        )
+        let card = try uiCard(args)
         await host.attachUICard(card)
         return .text(encodeJSON([
           "rendered": true,
-          "presentation": presentation.rawValue,
-          "element_count": spec.elements.count,
+          "presentation": card.presentation.rawValue,
+          "element_count": card.spec.elements.count,
           "note": "UI rendered to the user. Reply with only a brief takeaway.",
         ]))
       } catch {
         return .error("Invalid UI spec: \(error.localizedDescription)")
       }
     }
+  }
+
+  nonisolated static func uiCard(_ args: JSONValue) throws -> AgentUICard {
+    let spec = try JSONDecoder().decode(AgentUISpec.self, from: JSONEncoder().encode(args["spec"] ?? .null))
+    try spec.validate()
+    return AgentUICard(
+      title: args["title"]?.stringValue?.trimmed,
+      summary: args["summary"]?.stringValue?.trimmed,
+      presentation: args["presentation"]?.stringValue.flatMap(AgentUIPresentation.init(rawValue:)) ?? .inline,
+      spec: spec
+    )
   }
 
   // MARK: - Question Tool
@@ -1288,7 +1376,7 @@ struct AgentAddAccountPrompt: Identifiable, Sendable {
         "tone": .object(["type": .string("string"), "enum": .array(Tone.allCases.map { .string($0.rawValue) })]),
         "agent_motion": .object(["type": .string("boolean"), "description": .string("Design original motion graphics with the rewrite agent. Omit video_model_id and film_studio_mode.")]),
         "include_narration": .object(["type": .string("boolean"), "description": .string("agent_motion only. Write and speak a script for the film. Uses Film Studio credits.")]),
-        "include_music": .object(["type": .string("boolean"), "description": .string("agent_motion only. Compose an instrumental score. Uses Film Studio credits.")]),
+        "include_music": .object(["type": .string("boolean"), "description": .string("agent_motion only. Compose an instrumental score with new music for each chapter. Longer films use more credits. Uses Film Studio credits.")]),
         "include_3d": .object(["type": .string("boolean"), "description": .string("agent_motion only. Build and animate 3D models.")]),
         "film_studio_image": .object(["type": .string("boolean")]),
         "audio_is_music": .object(["type": .string("boolean"), "description": .string("generateAudio only. Defaults to narration.")]),

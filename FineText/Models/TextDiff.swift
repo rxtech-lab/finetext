@@ -66,8 +66,8 @@ struct TextDiff: Sendable {
   }
 
   private static func paragraphs(_ text: String) -> [String] {
-    DraftImageReference.pattern.stringByReplacingMatches(
-      in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "[Image]"
+    DraftImageReference.mediaPattern.stringByReplacingMatches(
+      in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "[$1]"
     ).components(separatedBy: .newlines).filter { !$0.trimmed.isEmpty }
   }
 

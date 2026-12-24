@@ -285,6 +285,8 @@ struct PostMediaSheet: View {
   @State private var selection: [UUID]
   @State private var scope: Scope
   @State private var previewing: MediaAsset?
+  @State private var preparing = false
+  @State private var failure: String?
 
   private enum Scope: String, CaseIterable {
     case run = "This Run"
@@ -343,12 +345,22 @@ struct PostMediaSheet: View {
           .foregroundStyle(.secondary)
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-        Button("Done") { save() }
+        Button("Done") { Task { await save() } }
           .keyboardShortcut(.defaultAction)
       }
       .padding()
     }
-    .frame(width: 720, height: 560)
+    .frame(minWidth: 620, idealWidth: 720, maxWidth: .infinity, minHeight: 480, idealHeight: 560, maxHeight: .infinity)
+    .disabled(preparing)
+    .interactiveDismissDisabled(preparing)
+    .overlay {
+      if preparing {
+        ProgressView("Preparing media…").padding(22).background(.regularMaterial, in: .rect(cornerRadius: 12))
+      }
+    }
+    .alert("Couldn’t prepare media", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+      Button("OK", role: .cancel) {}
+    } message: { Text(failure ?? "") }
     .navigationTitle("Choose Media")
     .sheet(item: $previewing) { VideoPreviewSheet(title: $0.title, url: $0.localURL()) }
   }
@@ -400,11 +412,17 @@ struct PostMediaSheet: View {
     if selection.contains(asset.id) { selection.removeAll { $0 == asset.id } } else { selection.append(asset.id) }
   }
 
-  private func save() {
+  private func save() async {
+    guard !preparing else { return }
+    preparing = true
+    defer { preparing = false }
     if selection != composition.mediaAssetIDs {
-      composition.prepareForEdit()
-      composition.mediaAssetIDs = selection
-      try? studio.context.save()
+      do {
+        let files = try await studio.workflowEngine.postFiles(selection, runID: composition.runID, storageHealth: studio.storageHealth)
+        composition.prepareForEdit()
+        composition.mediaAssetIDs = files
+        try studio.context.save()
+      } catch { failure = error.localizedDescription; return }
       studio.reloadAll()
       studio.showOverlay("Updated \(composition.destinationName) media", symbol: "checkmark.circle")
     }

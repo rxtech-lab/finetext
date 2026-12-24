@@ -19,23 +19,28 @@ struct FilmStudioMediaResponse: Sendable {
   var modelID: String?
   var width: Int?
   var height: Int?
+  /// An encoded `LiveMotion`, for a composition that isn't rendered yet.
+  var liveMotion: Data?
 }
 
 struct FilmStudioClip: Sendable {
   let kind: MediaAssetKind
   let filmID: String
-  let sourceID: String
-  let duration: Double?
+  var sourceID: String
+  var duration: Double?
   var width: Int?
   var height: Int?
   var script: String?
   var settings: FilmRenderSettings?
   var brief: String?
-  /// Generated scores are 30 or 60 seconds long. Repeat them under a longer agent film.
+  /// Films saved before scores followed their chapters have one short take. Repeat it so they still play music throughout.
   var loops = false
+  /// The recordings that make up this track. Empty for a single one that plays from the start.
+  var parts: [FilmTrackPart] = []
   /// Timed SRT for this audio or localized picture.
   var captions: String?
-  var assetID: UUID?
+  /// Saved files for this clip, one for each recording.
+  var assetIDs: [UUID] = []
   /// The local media file, for previews.
   var fileURL: URL?
   var isCutaway: Bool { kind == .image || (kind == .video && sourceID.hasPrefix("video:")) }
@@ -484,20 +489,23 @@ final class FilmStudioClient: Sendable {
       let track = clip.kind == .video ? baseTrack : clip.kind == .music ? "A2" : "A1"
       var args: [String: any Sendable] = ["film": film.id, "sequence_id": id, "source_id": clip.sourceID,
                                           "track": track, "start": 0]
-      if let duration = video.duration { args["duration"] = min(duration, clip.duration ?? duration) }
-      let repeats = clip.loops ? grid.loops(of: clip.duration ?? 0, through: video.duration ?? 0) : []
-      if let first = repeats.first { args["duration"] = first.duration }
-      _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
-      for span in repeats.dropFirst() {
+      guard let total = video.duration ?? clip.parts.last.map({ $0.start + $0.duration }) else {
+        _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
+        continue
+      }
+      for part in clip.placements(through: total, fps: fps) {
         try Task.checkCancellation()
-        args["start"] = span.start
-        args["duration"] = span.duration
+        args["source_id"] = part.source
+        if part.start > 0 { args["start"] = part.start }
+        args["duration"] = part.duration
         _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
       }
     }
     // Keep the score under the voice. A mix at full volume is still better than losing the render.
     if let music = audio.first(where: { $0.kind == .music }), audio.contains(where: { $0.kind == .narration }) {
-      try? await transport.setVolume(0.2, of: music.sourceID, sequence: id, film: film.id)
+      for source in Set(music.parts.map(\.source) + [music.sourceID]) {
+        try? await transport.setVolume(0.2, of: source, sequence: id, film: film.id)
+      }
     }
     for cut in cuts {
       try Task.checkCancellation()
@@ -602,13 +610,14 @@ final class FilmStudioClient: Sendable {
     return response
   }
 
-  func generateMusic(filmID: String?, prompt: String, durationSeconds: Int, modelID: String? = nil) async throws -> FilmStudioMediaResponse {
+  func generateMusic(filmID: String?, prompt: String, durationSeconds: Int, modelID: String? = nil,
+                     canCreateFilm: Bool = true) async throws -> FilmStudioMediaResponse {
     var fields: [String: any Sendable] = [
       "inputMode": "Prompt", "promptText": prompt, "generationType": "Instrumental",
       "musicLength": durationSeconds > 30 ? "1:00" : "0:30"
     ]
     fields["subscriptionModel"] = modelID
-    var response = try await generateAsset("music", filmID: filmID, fields: fields)
+    var response = try await generateAsset("music", filmID: filmID, canCreateFilm: canCreateFilm, fields: fields)
     response.modelID = response.modelID ?? modelID
     return response
   }
@@ -618,6 +627,8 @@ final class FilmStudioClient: Sendable {
     videoURL: URL,
     narrationURL: URL?,
     musicURL: URL?,
+    narrationParts: [FilmTrackPart] = [],
+    musicParts: [FilmTrackPart] = [],
     narrationVolume: Float = 1.0,
     musicVolume: Float = 0.2,
     trimEndSeconds: Double? = nil,
@@ -664,8 +675,21 @@ final class FilmStudioClient: Sendable {
       try compAudio.insertTimeRange(range, of: sourceAudio, at: .zero)
     }
 
-    for (url, volume, loops) in [(narrationURL, narrationVolume, false), (musicURL, musicVolume, true)] {
-      guard let url else { continue }
+    // A single music file repeats under a longer video. A track with parts already covers its film.
+    func recordings(_ parts: [FilmTrackPart], or url: URL?) throws -> [(url: URL, part: FilmTrackPart?)] {
+      guard !parts.isEmpty else { return url.map { [($0, nil)] } ?? [] }
+      return try parts.map { part in
+        guard let file = part.fileURL else {
+          throw FilmStudioError.toolError("Part of this track is missing from the library. Rerun the step that made it.")
+        }
+        return (file, part)
+      }
+    }
+    let voices = try recordings(narrationParts, or: narrationURL).map { ($0.url, $0.part, narrationVolume, false) }
+    let scores = try recordings(musicParts, or: musicURL).map { ($0.url, $0.part, musicVolume, $0.part == nil) }
+    for (url, part, volume, loops) in voices + scores {
+      let offset = CMTime(seconds: part?.start ?? 0, preferredTimescale: 600)
+      guard offset < targetDuration else { continue }
       let asset = AVURLAsset(url: url)
       guard let track = try await asset.loadTracks(withMediaType: .audio).first,
             let compTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -675,10 +699,11 @@ final class FilmStudioClient: Sendable {
       guard source.duration.isNumeric, source.duration > .zero else {
         throw FilmStudioError.toolError("The audio in \(url.lastPathComponent) has no playable duration.")
       }
-      var start = CMTime.zero
+      let length = part.map { CMTimeMinimum(source.duration, CMTime(seconds: $0.duration, preferredTimescale: 600)) } ?? source.duration
+      var start = offset
       repeat {
         try Task.checkCancellation()
-        let duration = CMTimeMinimum(source.duration, targetDuration - start)
+        let duration = CMTimeMinimum(length, targetDuration - start)
         try compTrack.insertTimeRange(CMTimeRange(start: source.start, duration: duration), of: track, at: start)
         start = start + duration
       } while loops && start < targetDuration

@@ -102,10 +102,10 @@ private struct MediaDetail: View {
     .quickLookPreview($preview)
     .confirmationDialog("Delete the local copy?", isPresented: $deleting, titleVisibility: .visible) {
       Button("Delete Media", role: .destructive) {
-        let file = asset.localURL()
+        let files = [asset.localURL(), asset.captionURL(), asset.trackURL()]
         context.delete(asset)
         if feedback.save(context, "Media deleted") {
-          try? FileManager.default.removeItem(at: file)
+          for file in files { try? FileManager.default.removeItem(at: file) }
           dismiss()
         }
       }

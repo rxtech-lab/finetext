@@ -376,6 +376,9 @@ struct PublishingConnectorRegistry: Sendable {
     account: PublishingAccount?,
     forBrowserShare: Bool = false
   ) -> [CompositionValidationIssue] {
+    if mediaAssets.contains(where: \.isLiveMotion) {
+      return [.init(severity: .blocker, code: "liveMotion", message: "Render the motion video before publishing.", suggestedAction: "Choose Media")]
+    }
     if composition.publishURL != nil || composition.platform == .custom {
       if composition.platform == .custom && account != nil {
         return [.init(severity: .blocker, code: "manual", message: "Custom platforms use manual posting.", suggestedAction: "Review in Composer")]

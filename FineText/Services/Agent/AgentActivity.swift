@@ -61,6 +61,12 @@ import Observation
     live.insert(key)
   }
 
+  func discard(_ key: Key) {
+    live.remove(key)
+    logs[key] = nil
+    previews[key] = nil
+  }
+
   func end(_ key: Key) {
     live.remove(key)
     guard var entries = logs[key] else { return }

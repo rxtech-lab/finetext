@@ -141,10 +141,10 @@ struct VideoTranslator: Sendable {
   }
 
   /// Split long text at paragraphs, then sentences. Joining the pieces gives the original text.
-  static func pieces(_ text: String) -> [String] {
+  static func pieces(_ text: String, limit: Int = pieceBytes) -> [String] {
     var pieces = [""]
     func add(_ part: String) {
-      if !pieces[pieces.count - 1].isEmpty, pieces[pieces.count - 1].utf8.count + part.utf8.count > pieceBytes { pieces.append("") }
+      if !pieces[pieces.count - 1].isEmpty, pieces[pieces.count - 1].utf8.count + part.utf8.count > limit { pieces.append("") }
       pieces[pieces.count - 1] += part
     }
     func split(_ text: String, after isEnd: (Character) -> Bool) -> [String] {
@@ -156,11 +156,11 @@ struct VideoTranslator: Sendable {
       return parts.filter { !$0.isEmpty }
     }
     for paragraph in split(text, after: \.isNewline) {
-      guard paragraph.utf8.count > pieceBytes else { add(paragraph); continue }
+      guard paragraph.utf8.count > limit else { add(paragraph); continue }
       for sentence in split(paragraph, after: { ".!?。！？；;".contains($0) }) {
         var rest = Substring(sentence)
-        while rest.utf8.count > pieceBytes {
-          let head = rest.prefix(pieceBytes / 4)
+        while rest.utf8.count > limit {
+          let head = rest.prefix(limit / 4)
           // Keep words whole when there are spaces.
           let cut = head.lastIndex(where: \.isWhitespace).map { rest.index(after: $0) } ?? head.endIndex
           add(String(rest[..<cut]))

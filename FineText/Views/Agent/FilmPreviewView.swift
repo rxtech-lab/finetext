@@ -9,15 +9,25 @@ import VideoEditorUI
 /// New drafts replace the picture in place and keep the playhead.
 struct FilmPreviewView: View {
   let film: FilmPreview
+  var inline = false
   @State private var model = FilmPreviewModel()
 
   var body: some View {
-    VSplitView {
-      SequenceViewerView(controller: model.transport, fps: film.fps, stage: AnyView(stage))
-        .frame(minHeight: 260, maxHeight: .infinity)
-      FilmTimeline(model: model, seconds: film.seconds)
-        // The toolbar, the ruler and a lane per track. More height would only be empty.
-        .frame(minHeight: 120, maxHeight: 60 + 53 * CGFloat(max(1, model.timeline.tracks.count)))
+    Group {
+      if inline {
+        SequenceViewerView(controller: model.transport, fps: film.fps, stage: AnyView(stage), showsScrubber: true)
+          .onChange(of: model.transport.duration > 0 && !model.transport.isLoading, initial: true) {
+            if model.transport.duration > 0 && !model.transport.isLoading { model.transport.play() }
+          }
+      } else {
+        VSplitView {
+          SequenceViewerView(controller: model.transport, fps: film.fps, stage: AnyView(stage))
+            .frame(minHeight: 260, maxHeight: .infinity)
+          FilmTimeline(model: model, seconds: film.seconds)
+            // The toolbar, the ruler and a lane per track. More height would only be empty.
+            .frame(minHeight: 120, maxHeight: 60 + 53 * CGFloat(max(1, model.timeline.tracks.count)))
+        }
+      }
     }
     .onChange(of: film, initial: true) { model.show(film) }
     .onDisappear { model.close() }

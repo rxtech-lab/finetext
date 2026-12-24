@@ -44,6 +44,29 @@ final class MobileWorkspaceTests: XCTestCase {
     return editor
   }
 
+  func testPlatformSummaries() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    _ = openDraft()
+    element("panel.flow").tap()
+    XCTAssertTrue(element("flowPicker").waitForExistence(timeout: 5))
+    if !isPad {
+      // Center the three platform rows without flinging the list into Posts.
+      app.staticTexts["Split by platform"].press(forDuration: 0.1, thenDragTo: app.staticTexts["Original text"],
+                                                withVelocity: .slow, thenHoldForDuration: 0.3)
+    }
+    for platform in ["X", "LinkedIn", "YouTube"] {
+      let row = app.switches.matching(NSPredicate(format: "label BEGINSWITH %@", platform)).firstMatch
+      XCTAssertTrue(row.waitForExistence(timeout: 5))
+      XCTAssertTrue(row.label.contains("Japanese"), row.label)
+      XCTAssertNil(row.label.range(of: #"(?i)\bwe\b"#, options: .regularExpression), row.label)
+      if platform == "YouTube" {
+        XCTAssertTrue(row.label.contains("narrated video"), row.label)
+        XCTAssertFalse(row.label.contains("Rewrites"), row.label)
+      }
+    }
+    capture("Platform summaries")
+  }
+
   func testFlow() throws {
     try launch()
     open("flows")
@@ -105,6 +128,10 @@ final class MobileWorkspaceTests: XCTestCase {
     element("panel.assistant").tap()
     XCTAssertTrue(app.buttons["Undo"].firstMatch.waitForExistence(timeout: 5) || app.staticTexts["2 queued edits"].exists)
     capture("Assistant")
+    element("tool-view-ask_user").tap()
+    XCTAssertTrue(app.staticTexts["Your answer"].waitForExistence(timeout: 5))
+    capture("Answered question")
+    app.buttons["Done"].tap()
     app.buttons["Flowcy Account"].firstMatch.tap()
     XCTAssertTrue(app.navigationBars["Flowcy"].waitForExistence(timeout: 5))
     capture("Flowcy account")

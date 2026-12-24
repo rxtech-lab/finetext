@@ -69,6 +69,21 @@ enum MediaAssetSource: String, CaseIterable, Codable, Sendable {
   }
 }
 
+/// One recording placed on a film's timeline. A narration or score can have several.
+struct FilmTrackPart: Codable, Hashable, Sendable {
+  /// Film Studio timeline source.
+  let source: String
+  var start, duration: Double
+  /// The whole recording, which can be longer than the part that plays.
+  var length: Double
+  /// The words spoken, or the music direction.
+  var text: String
+  /// Resolved when loaded, because the media folder can move.
+  var fileURL: URL?
+
+  private enum CodingKeys: String, CodingKey { case source, start, duration, length, text }
+}
+
 /// Managed local copy of generated or imported media, retaining Film Studio identifiers for later round-trip editing.
 @Model final class MediaAsset {
   var id = UUID()
@@ -128,12 +143,33 @@ enum MediaAssetSource: String, CaseIterable, Codable, Sendable {
     set { sourceRaw = newValue.rawValue }
   }
 
+  /// Motion videos in drafts play from their composition. The file holds that instead of a rendered movie.
+  static let liveMotionExtension = "motion"
+  var isLiveMotion: Bool { relativeFilePath.hasSuffix("." + Self.liveMotionExtension) }
+
   func localURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> URL {
     baseDirectory.appending(path: relativeFilePath)
   }
 
   func captionURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> URL {
     localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension("srt")
+  }
+
+  /// Every recording of a multi-part track keeps the whole arrangement, so removing one from the library doesn't lose it.
+  func trackURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> URL {
+    localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension("track.json")
+  }
+
+  /// The arrangement this recording belongs to, with files found among `assets`. Empty for a single recording.
+  func trackParts(among assets: [MediaAsset], in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> [FilmTrackPart] {
+    guard kind.isAudioCompatible, let data = try? Data(contentsOf: trackURL(in: baseDirectory)),
+          var parts = try? JSONDecoder().decode([FilmTrackPart].self, from: data) else { return [] }
+    for index in parts.indices {
+      parts[index].fileURL = assets.first {
+        $0.filmStudioAssetID == parts[index].source && $0.filmStudioDocumentID == filmStudioDocumentID
+      }?.localURL(in: baseDirectory)
+    }
+    return parts
   }
 
   func fileExists(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> Bool {
