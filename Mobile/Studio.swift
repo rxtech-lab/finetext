@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 typealias StudioController = MobileStudio
 
 @MainActor @Observable final class ProviderStore {
-  let flowcy = FlowcyAccount()
+  let flowcy = FlowcyAccount.shared
 }
 
 /// What the editor, the flow panel and the assistant share on iPhone and iPad.
@@ -369,7 +369,9 @@ typealias StudioController = MobileStudio
   func refreshPublishedAnalytics() async {
     showOverlay("Refreshing analytics…", symbol: "arrow.clockwise", isWorking: true)
     let posts = publishedPosts, paused = posts.count(where: \.isTrackingPaused)
-    let count = await PerformanceTrackingService(context: context).refreshDuePosts(posts: posts, accounts: accounts, manual: true)
+    let service = PerformanceTrackingService(context: context)
+    let count = await service.refreshDuePosts(posts: posts, accounts: accounts, manual: true)
+    if let error = service.lastError { showOverlay(error, symbol: "exclamationmark.triangle", isError: true); return }
     showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")", symbol: "checkmark.circle")
   }
 
@@ -377,6 +379,7 @@ typealias StudioController = MobileStudio
     showOverlay("Publishing \(selected.count) post\(selected.count == 1 ? "" : "s")…", symbol: "paperplane.fill", isWorking: true)
     let run = activeRun, flow = selectedWorkflow, accounts = accounts, assets = mediaAssets
     var published = 0
+    var processing = 0
     var failures: [String] = []
     for (post, accountID) in selected {
       guard let account = accounts.publishingAccount(for: post.platform, id: accountID) else {
@@ -389,9 +392,11 @@ typealias StudioController = MobileStudio
           composition: post, mediaAssets: media, account: account, workflowName: run?.workflowName ?? flow?.name ?? "Manual",
           workflowVersionNumber: run?.workflowVersionNumber ?? flow?.currentVersionNumber ?? 1, storageHealth: storageHealth)
         if result != nil || attempt.state == .published { published += 1 }
+        else if attempt.state == .processing { processing += 1 }
         else if let message = attempt.errorMessage { failures.append("\(post.destinationName): \(message)") }
       } catch { failures.append("\(post.destinationName): \(error.localizedDescription)") }
     }
+    if failures.isEmpty && processing > 0 { return feedback.show("Published \(published), processing \(processing)", symbol: "clock") }
     feedback.show(failures.isEmpty ? "Published \(published) post\(published == 1 ? "" : "s")" : failures.joined(separator: "\n"),
                   error: !failures.isEmpty)
   }

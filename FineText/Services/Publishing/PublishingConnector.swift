@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import SwiftData
 
@@ -9,12 +8,10 @@ struct ConnectorCapabilities: Sendable {
   let requiresHostedMedia: Bool
   let isMetered: Bool
   let availabilityNote: String
-  let oauthAuthorizeURL: String
-  let officialDocsURL: String
   let nativeMetrics: [MetricKey]
 }
 
-struct PublishOutcome: Sendable {
+struct PublishOutcome: Sendable, Decodable {
   let state: PublicationState
   let remotePostID: String?
   let remotePostURL: String?
@@ -234,6 +231,7 @@ struct AnalyticsFetchOutcome: Sendable {
   let analyticsState: PostAnalyticsState
   let isProcessing: Bool
   let errorMessage: String?
+  var capturedAt: Date? = nil
 }
 
 enum PublishingError: LocalizedError, Sendable {
@@ -288,6 +286,7 @@ protocol PublishingConnector: Sendable {
   ) async throws -> PublishOutcome
 
   func fetchAnalytics(
+    postID: UUID,
     remotePostID: String,
     hoursSincePublish: Double,
     account: PublishingAccountSnapshot
@@ -357,9 +356,6 @@ struct PublishingAccountSnapshot: Sendable {
   let publishingPermission: AccountPublishingPermission
   let analyticsPermission: AccountAnalyticsPermission
   let isSimulated: Bool
-  let accessTokenKey: String
-  let refreshTokenKey: String
-  let tokenExpiresAt: Date?
 
   @MainActor init(_ model: PublishingAccount) {
     self.id = model.id
@@ -372,54 +368,6 @@ struct PublishingAccountSnapshot: Sendable {
     self.publishingPermission = model.publishingPermission
     self.analyticsPermission = model.analyticsPermission
     self.isSimulated = model.isSimulated
-    self.accessTokenKey = model.keychainAccessTokenKey
-    self.refreshTokenKey = model.keychainRefreshTokenKey
-    self.tokenExpiresAt = model.tokenExpiresAt
-  }
-}
-
-/// Generates PKCE verifier/challenge pairs and persists OAuth credentials in macOS Keychain.
-enum OAuthPKCEHelper {
-  struct PKCEPair: Sendable {
-    let verifier: String
-    let challenge: String
-    let state: String
-  }
-
-  static func generatePKCE() -> PKCEPair {
-    let bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
-    let verifier = Data(bytes).base64EncodedString()
-      .replacingOccurrences(of: "+", with: "-")
-      .replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "=", with: "")
-    let digest = SHA256.hash(data: Data(verifier.utf8))
-    let challenge = Data(digest).base64EncodedString()
-      .replacingOccurrences(of: "+", with: "-")
-      .replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "=", with: "")
-    return PKCEPair(verifier: verifier, challenge: challenge, state: UUID().uuidString)
-  }
-
-  static func storeTokens(for account: PublishingAccount, accessToken: String, refreshToken: String? = nil) {
-    Keychain.set(accessToken, account: account.keychainAccessTokenKey)
-    if let refreshToken, !refreshToken.isEmpty {
-      Keychain.set(refreshToken, account: account.keychainRefreshTokenKey)
-    }
-  }
-
-  static func accessToken(for key: String) -> String? {
-    let val = Keychain.get(account: key)
-    return val.isEmpty ? nil : val
-  }
-
-  static func refreshToken(for key: String) -> String? {
-    let val = Keychain.get(account: key)
-    return val.isEmpty ? nil : val
-  }
-
-  static func clearTokens(for account: PublishingAccountSnapshot) {
-    Keychain.delete(account: account.accessTokenKey)
-    Keychain.delete(account: account.refreshTokenKey)
   }
 }
 
@@ -532,6 +480,7 @@ struct PublishingConnectorRegistry: Sendable {
     // Check existing attempts for this composition to enforce duplicate prevention & re-auth guard.
     let existingAttempts = fetchAttempts(for: composition.id)
     if let latest = existingAttempts.first(where: { $0.accountID == account.id }) {
+      if [.uploading, .processing].contains(latest.state) { throw PublishingError.ambiguousAttemptRequiresVerification }
       if latest.state == .needsVerification && !confirmedManualResubmissionAfterAmbiguity {
         throw PublishingError.ambiguousAttemptRequiresVerification
       }
@@ -563,11 +512,8 @@ struct PublishingConnectorRegistry: Sendable {
     attempt.state = .uploading
     attempt.uploadProgress = 0.25
     context.insert(attempt)
-    try? context.save()
+    try context.save()
 
-    if !account.isSimulated {
-      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
-    }
     let compSnap = PlatformCompositionSnapshot(composition)
     let mediaSnaps = mediaAssets.map { MediaAssetSnapshot($0, directory: mediaDirectory) }
     let accountSnap = PublishingAccountSnapshot(account)
@@ -609,12 +555,14 @@ struct PublishingConnectorRegistry: Sendable {
     guard attempt.accountID == account.id, attempt.platform == account.platform,
           attempt.compositionID == composition.id else { throw PublishingError.missingAccount }
     guard let connector = registry.connector(for: attempt.platform) else { throw PublishingError.missingAccount }
+    if let saved = fetchPosts().first(where: { $0.attemptID == attempt.id }) { return saved }
     let outcome = try await connector.checkStatus(
       attemptID: attempt.id,
       idempotencyKey: attempt.idempotencyKey,
       remotePostID: attempt.remotePostID,
       account: PublishingAccountSnapshot(account)
     )
+    if let saved = fetchPosts().first(where: { $0.attemptID == attempt.id }) { return saved }
     let (_, post) = finalize(
       attempt: attempt,
       outcome: outcome,
@@ -749,11 +697,10 @@ struct PublishingConnectorRegistry: Sendable {
     return post
   }
 
-  func recordAudience(_ count: Int, for post: PublishedPost) throws {
+  func recordAudience(_ count: Int, for post: PublishedPost, capturedAt now: Date = .now) throws {
     guard let metric = post.manualAudienceMetric, count >= 0, post.modelContext === context else {
       throw PublishedLinkError.invalidCount
     }
-    let now = Date.now
     let snapshot = MetricSnapshot(postID: post.id, capturedAt: now,
                                   hoursSincePublish: max(0, now.timeIntervalSince(post.publishedAt) / 3600),
                                   metrics: [metric: count])

@@ -211,7 +211,23 @@ struct PostDetail: View {
           ForEach(issues) { issue in Text(issue.message) }
           if account.isSimulated {
             Text("Demo account").foregroundStyle(.secondary)
+          } else if let attempt = service.fetchAttempts(for: post.id).first(where: { $0.accountID == account.id }),
+                    [.processing, .needsVerification, .uploading].contains(attempt.state) {
+            Text(attempt.errorMessage ?? attempt.state.displayName)
+            Button("Check Status", systemImage: "arrow.clockwise") {
+              Haptics.select()
+              publishing = true
+              Task {
+                defer { publishing = false }
+                do {
+                  _ = try await service.verifyAttempt(attempt, composition: post, mediaAssets: media, account: account,
+                    workflowName: run?.workflowName ?? "Manual", workflowVersionNumber: run?.workflowVersionNumber ?? 1)
+                  feedback.show(attempt.errorMessage ?? attempt.state.displayName, error: attempt.state == .rejected)
+                } catch { feedback.show(error.localizedDescription, error: true) }
+              }
+            }
           } else if !post.isLockedAfterPublish && account.publishingPermission.canDirectPublish {
+            PublishingRate(media: media)
             Button("Publish", systemImage: "paperplane") { confirming = true }
               .disabled(!health.isPersistent || missing || issues.contains { $0.severity == .blocker })
               .confirmationDialog("Publish to \(account.accountLabel) now?", isPresented: $confirming, titleVisibility: .visible) {
@@ -255,7 +271,7 @@ struct PostDetail: View {
         let result = try await PublishingService(context: context).publish(
           composition: post, mediaAssets: media, account: account, workflowName: run?.workflowName ?? "Manual",
           workflowVersionNumber: run?.workflowVersionNumber ?? 1, storageHealth: health)
-        feedback.show(result.attempt.errorMessage ?? result.attempt.state.displayName, error: result.post == nil)
+        feedback.show(result.attempt.errorMessage ?? result.attempt.state.displayName, error: result.post == nil && result.attempt.state != .processing)
       } catch { feedback.show(error.localizedDescription, error: true) }
     }
   }

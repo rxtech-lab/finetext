@@ -1,29 +1,25 @@
-import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { isBrokerPlatform } from "@/lib/oauth-platforms";
+import { receiveCallback } from "@/lib/posts/accounts";
 
-export const dynamic = "force-dynamic";
-
-/**
- * Stateless OAuth callback bounce: receives HTTPS redirect from Meta, LinkedIn, or TikTok
- * and immediately forwards `code` + `state` (never tokens) to the macOS app custom URL scheme.
- */
-export async function GET(
-  request: NextRequest,
-  context: { params: Promise<{ platform: string }> },
-) {
+export async function GET(request: Request, context: { params: Promise<{ platform: string }> }) {
   const { platform } = await context.params;
-  if (!isBrokerPlatform(platform)) {
-    return NextResponse.json({ error: `Unsupported OAuth broker platform: ${platform}` }, { status: 400 });
-  }
-
-  const sp = request.nextUrl.searchParams;
-  const appRedirect = new URL("finetext://oauth-callback");
-  appRedirect.searchParams.set("platform", platform);
-
-  for (const key of ["code", "state", "error", "error_description"]) {
-    const val = sp.get(key);
-    if (val) appRedirect.searchParams.set(key, val);
-  }
-
-  return NextResponse.redirect(appRedirect.toString());
+  const query = new URL(request.url).searchParams;
+  const state = query.get("state");
+  if (!isBrokerPlatform(platform) || !state || !z.uuid().safeParse(state).success)
+    return new Response(null, { status: 400 });
+  const app = new URL("finetext://account-connected");
+  app.searchParams.set("platform", platform);
+  app.searchParams.set("state", state);
+  const code = query.get("code");
+  const ticket =
+    code && code.length <= 16384 && !query.has("error")
+      ? await receiveCallback(platform, state, code).catch(() => null)
+      : null;
+  if (ticket) app.searchParams.set("ticket", ticket);
+  else app.searchParams.set("error", query.get("error") === "access_denied" ? "cancelled" : "failed");
+  return new Response(null, {
+    status: 302,
+    headers: { Location: app.href, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+  });
 }

@@ -590,19 +590,26 @@ struct ComposerView: View {
         Text(err).font(.caption).foregroundStyle(.secondary)
       }
       HStack(spacing: 8) {
-        if account != nil && (attempt.state == .processing || attempt.state == .needsVerification) {
+        if account != nil && [.processing, .needsVerification, .uploading].contains(attempt.state) {
           Button("Check \(attempt.platform.displayName) Status") {
             guard let account else { return }
             Task {
               let attached = studio.attachedMedia(for: composition)
-              _ = try? await studio.publishingService.verifyAttempt(
-                attempt,
-                composition: composition,
-                mediaAssets: attached,
-                account: account,
-                workflowName: studio.activeRun?.workflowName ?? "Flow",
-                workflowVersionNumber: studio.activeRun?.workflowVersionNumber ?? 1
-              )
+              studio.showOverlay("Checking publication…", symbol: "arrow.clockwise", isWorking: true)
+              do {
+                _ = try await studio.publishingService.verifyAttempt(
+                  attempt,
+                  composition: composition,
+                  mediaAssets: attached,
+                  account: account,
+                  workflowName: studio.activeRun?.workflowName ?? "Flow",
+                  workflowVersionNumber: studio.activeRun?.workflowVersionNumber ?? 1
+                )
+                studio.showOverlay(attempt.errorMessage ?? attempt.state.displayName, symbol: attempt.state.symbolName,
+                                   isError: attempt.state == .rejected)
+              } catch {
+                studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+              }
               studio.reloadAll()
             }
           }
@@ -1139,7 +1146,10 @@ struct PublishConfirmationSheet: View {
               Label("Excluded · \(reason)", systemImage: "exclamationmark.triangle")
                 .foregroundStyle(.orange)
             } else {
-              Text("\(comp.visibility.displayName) · \(comp.mediaAssetIDs.count) media\(comp.platform == .x ? " · Metered API" : "")")
+              Text("\(comp.visibility.displayName) · \(comp.mediaAssetIDs.count) media")
+              if row.account?.isSimulated == false {
+                PublishingRate(media: mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) })
+              }
             }
           }
         }

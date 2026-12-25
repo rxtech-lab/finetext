@@ -110,7 +110,7 @@ Run `xcodegen generate`, open `FineText.xcodeproj` and select **FineTextMobile**
 
 ### iCloud sync
 
-Drafts, their version history and inline images, and flows live in `FineText/Drafts.store`, which SwiftData mirrors to the private database of `iCloud.app.rxlab.finetext`. Media Library, publishing accounts, flow runs, posts, insights and Quick Edit history stay in the local store. Sync needs the same Apple Account on each device. Without one, everything keeps working on the device. If two devices edit the same draft while offline, the last change to reach iCloud wins. Versions saved on both are kept and renumbered.
+Drafts, their version history and inline images, and flows live in `FineText/Drafts.store`, which SwiftData mirrors to the private database of `iCloud.app.rxlab.finetext`. Media Library, publishing accounts, flow runs, post receipts, insights and Quick Edit history use the local store. Direct social posts, scheduled tracking and analytics use the [FineText server](website/README.md#publishing-and-analytics). It also stores request receipts and new observations. Sync needs the same Apple Account on each device. Without one, everything keeps working on the device. If two devices edit the same draft while offline, the last change to reach iCloud wins. Versions saved on both are kept and renumbered.
 
 The first launch copies existing drafts and flows into the new store and keeps the original files in `FineText/Drafts.before-icloud`. Demo, empty and unsigned Mac sessions never connect to iCloud.
 
@@ -129,7 +129,9 @@ The assistant uses the same tools as the Mac agent window and runs on Flowcy. Si
 
 To prepare posts offline, create a flow in **Flows** with translation and rewriting off. Open the draft, choose **Flow → Run Flow** and review the posts there or in **Composer**. Import attachments from Files in **Media Library**. Share a post with the system share sheet or confirm publishing to a supported connected account.
 
-Quick Edit, translations, checks and platform rewrites also use Flowcy. To use another provider for them, add an OpenAI-compatible endpoint under **Settings → Text Model**. The text then goes to that provider. Desktop agents, local Mac models, Film Studio CLI, Google desktop OAuth and email delivery are unavailable on mobile. Debug builds use localhost for the OAuth broker, so a physical device needs a reachable broker to connect broker-backed platforms.
+Quick Edit, translations, checks and platform rewrites also use Flowcy. To use another provider for them, add an OpenAI-compatible endpoint under **Settings → Text Model**. The text then goes to that provider. Desktop agents, local Mac models, Film Studio CLI and email delivery are unavailable on mobile.
+
+For publishing and analytics, sign in to Flowcy and open **Accounts → Connect Account**. Choose a platform and approve access in the system sign-in window. FineText stores provider credentials encrypted on the server. On upgrading, use **Renew** on Mac or **Renew Access** on iOS once for each existing account, then re-enable any scheduled tracking. Disconnect removes the server connection across devices. Debug builds use localhost port 3000 and Release uses finetext.app. See [server setup](website/README.md#connected-accounts).
 
 Run the workspace smoke test on a disposable simulator with a distinct bundle identifier. The test launches with `-FineTextDemo`, checks the sidebar badge and exercises draft editing and offline post preparation.
 

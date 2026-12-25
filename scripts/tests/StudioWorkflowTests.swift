@@ -416,7 +416,7 @@ struct FailingNetworkConnector: PublishingConnector {
     PublishOutcome(state: .needsVerification, remotePostID: nil, remotePostURL: nil, errorMessage: "Still unconfirmed")
   }
 
-  func fetchAnalytics(remotePostID: String, hoursSincePublish: Double, account: PublishingAccountSnapshot) async throws -> AnalyticsFetchOutcome {
+  func fetchAnalytics(postID: UUID, remotePostID: String, hoursSincePublish: Double, account: PublishingAccountSnapshot) async throws -> AnalyticsFetchOutcome {
     AnalyticsFetchOutcome(metrics: [:], periodKind: .cumulative, remoteStatus: .live, analyticsState: .unavailable, isProcessing: false, errorMessage: nil)
   }
 }
@@ -450,80 +450,21 @@ actor SendCounter {
 // MARK: - Main Test Runner
 
 @main struct StudioWorkflowTests {
-  @MainActor static func verifyGoogleLoopback() async throws {
-    let server = LoopbackOAuthServer()
-    defer { server.stop() }
-    let redirect = try await server.start()
-    precondition(redirect.scheme == "http" && redirect.host == "127.0.0.1")
-    precondition((redirect.port ?? 0) > 0 && redirect.path == "/callback")
-
-    let session = URLSession(configuration: .ephemeral)
-    defer { session.invalidateAndCancel() }
-    let unrelated = redirect.deletingLastPathComponent().appending(path: "callback-other")
-    let (_, missing) = try await session.data(for: URLRequest(url: unrelated, timeoutInterval: 3))
-    precondition((missing as? HTTPURLResponse)?.statusCode == 404)
-
-    // The browser can redirect before the app reaches waitForCallback().
-    let expected = redirect.appending(queryItems: [
-      URLQueryItem(name: "state", value: "test-state"),
-      URLQueryItem(name: "code", value: "test-code")
-    ])
-    let (page, response) = try await session.data(for: URLRequest(url: expected, timeoutInterval: 3))
-    precondition((response as? HTTPURLResponse)?.statusCode == 200 && !page.isEmpty)
-    let callback = try await server.waitForCallback(timeoutSeconds: 3)
-    precondition(callback == expected)
-
-    let idle = LoopbackOAuthServer()
-    defer { idle.stop() }
-    _ = try await idle.start()
-    do {
-      _ = try await idle.waitForCallback(timeoutSeconds: 0.05)
-      preconditionFailure("A missing OAuth callback must time out")
-    } catch SocialOAuthError.userCancelled {}
-    print("PASS: Gmail and YouTube loopback startup, callback delivery, unrelated requests and timeout")
-  }
-
   @MainActor static func verifyEmailStepAndOAuth(in directory: URL) async throws {
-    // 1. OAuth authorize URLs & PKCE parameters for Gmail and Outlook
-    let pkce = OAuthPKCEHelper.generatePKCE()
-    let gmailURL = try SocialOAuthService.gmailAuthorizeURL(
-      clientID: "google-desktop-client",
-      redirectURI: "http://127.0.0.1:43210/callback",
-      pkce: pkce,
-      grantSending: true
-    )
-    let gmailParts = URLComponents(url: gmailURL, resolvingAgainstBaseURL: false)!
-    let gmailItems = Dictionary(uniqueKeysWithValues: (gmailParts.queryItems ?? []).map { ($0.name, $0.value ?? "") })
-    precondition(gmailParts.host == "accounts.google.com" && gmailItems["client_id"] == "google-desktop-client")
-    precondition(gmailItems["access_type"] == "offline" && gmailItems["prompt"] == "select_account consent")
-    precondition(gmailItems["code_challenge"] == pkce.challenge && gmailItems["code_challenge_method"] == "S256")
-    precondition(gmailItems["scope"]?.contains("https://www.googleapis.com/auth/gmail.send") == true)
-
-    let outlookURL = try SocialOAuthService.outlookAuthorizeURL(
-      clientID: "ms-entra-client",
-      tenantID: "",
-      pkce: pkce,
-      grantSending: true
-    )
-    let outlookParts = URLComponents(url: outlookURL, resolvingAgainstBaseURL: false)!
-    let outlookItems = Dictionary(uniqueKeysWithValues: (outlookParts.queryItems ?? []).map { ($0.name, $0.value ?? "") })
-    precondition(outlookParts.host == "login.microsoftonline.com" && outlookParts.path == "/common/oauth2/v2.0/authorize")
-    precondition(outlookItems["redirect_uri"] == OAuthAppConfig.callbackURI)
-    precondition(outlookItems["prompt"] == "select_account" && outlookItems["code_challenge_method"] == "S256")
-    precondition(outlookItems["scope"]?.contains("Mail.Send") == true && outlookItems["scope"]?.contains("offline_access") == true)
-
-    let customTenantURL = try SocialOAuthService.outlookAuthorizeURL(
-      clientID: "ms-entra-client", tenantID: "contoso.onmicrosoft.com", pkce: pkce
-    )
-    precondition(customTenantURL.path == "/contoso.onmicrosoft.com/oauth2/v2.0/authorize")
-    do {
-      _ = try SocialOAuthService.outlookAuthorizeURL(clientID: "ms", tenantID: "bad/tenant", pkce: pkce)
-      preconditionFailure("Invalid tenant path must be rejected")
-    } catch SocialOAuthError.invalidConfiguration {}
-    do {
-      _ = try SocialOAuthService.gmailAuthorizeURL(clientID: " ", redirectURI: "http://127.0.0.1:1/callback", pkce: pkce)
-      preconditionFailure("Blank Gmail client ID must fail")
-    } catch SocialOAuthError.missingClientID(.gmail) {}
+    let ticket = UUID().uuidString
+    let link = "finetext://account-connected?platform=gmail&state=current&ticket=" + ticket
+    let accepted = try SocialOAuthService.ticket(from: URL(string: link)!, platform: .gmail, state: "current")
+    precondition(accepted == ticket)
+    for invalid in [link + "&state=other", link + "&ticket=other",
+                    link.replacingOccurrences(of: "current", with: "stale"),
+                    link.replacingOccurrences(of: "gmail", with: "outlook"),
+                    link.replacingOccurrences(of: "account-connected", with: "oauth-callback"),
+                    link.replacingOccurrences(of: "ticket=", with: "code=")] {
+      do {
+        _ = try SocialOAuthService.ticket(from: URL(string: invalid)!, platform: .gmail, state: "current")
+        preconditionFailure("Must reject a callback for another session")
+      } catch SocialOAuthError.providerError {}
+    }
 
     // 2. Multi-account persistence, identity validation, and selection rules for Gmail & Outlook
     let url = directory.appending(path: "email-accounts.store")
@@ -565,8 +506,8 @@ actor SendCounter {
 
     let dupGmail = OAuthAuthorizationResult(
       platform: .gmail, remoteAccountID: "google-sub-1", handle: "work@gmail.com",
-      displayName: "Alex Work", accountKind: "Gmail", accessToken: "t", refreshToken: "r",
-      expiresAt: nil, grantedScopes: ["https://www.googleapis.com/auth/gmail.send"],
+      displayName: "Alex Work", accountKind: "Gmail",
+      grantedScopes: ["https://www.googleapis.com/auth/gmail.send"],
       publishingPermission: .direct, analyticsPermission: .noAccess
     )
     try dupGmail.validateIdentity(in: [workGmail, personalGmail], renewing: workGmail)
@@ -590,65 +531,11 @@ actor SendCounter {
       subject: "Launch 🚀 発表",
       body: "Hello from FineText!\n日本語テスト"
     )
-    let raw = EmailDeliveryService.buildGmailRawMessage(from: "work@gmail.com", message: message)
-    precondition(!raw.contains("+") && !raw.contains("/") && !raw.contains("="))
-    let padded = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-      + String(repeating: "=", count: (4 - raw.count % 4) % 4)
-    let mime = String(data: Data(base64Encoded: padded)!, encoding: .utf8)!
-    precondition(mime.contains("From: work@gmail.com\r\nTo: alice@example.com\r\nCc: cc@example.com\r\nBcc: bcc@example.com"))
-    precondition(mime.contains("Subject: =?UTF-8?B?"))
-    precondition(mime.contains("Content-Type: text/plain; charset=\"UTF-8\""))
-
-    let graphPayload = EmailDeliveryService.buildOutlookPayload(message: message)
-    let graphMsg = graphPayload["message"] as! [String: Any]
-    precondition(graphPayload["saveToSentItems"] as? Bool == true)
-    precondition(graphMsg["subject"] as? String == "Launch 🚀 発表")
-    precondition((graphMsg["toRecipients"] as? [[String: Any]])?.count == 1)
-    precondition((graphMsg["ccRecipients"] as? [[String: Any]])?.count == 1)
-    precondition((graphMsg["bccRecipients"] as? [[String: Any]])?.count == 1)
-
-    // 4. Live HTTP wire-format tests via URLProtocol for Gmail & Outlook
-    let config = URLSessionConfiguration.ephemeral
-    config.protocolClasses = [EmailAPIProtocol.self]
-    let session = URLSession(configuration: config)
-
-    EmailAPIProtocol.handler = { req in
-      precondition(req.url?.absoluteString == "https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
-      precondition(req.value(forHTTPHeaderField: "Authorization") == "Bearer gmail-token")
-      let bodyData = Self.readRequestBody(req)
-      let json = try JSONSerialization.jsonObject(with: bodyData) as! [String: String]
-      precondition(json["raw"] == raw)
-      return (200, [:], Data(#"{"id":"gmail_msg_42"}"#.utf8))
-    }
-    let gmailReceipt = try await EmailDeliveryService.send(
-      message, account: PublishingAccountSnapshot(workGmail), session: session
-    ) { _ in "gmail-token" }
-    precondition(gmailReceipt.platform == .gmail && gmailReceipt.remoteMessageID == "gmail_msg_42")
-
-    EmailAPIProtocol.handler = { req in
-      precondition(req.url?.absoluteString == "https://graph.microsoft.com/v1.0/me/sendMail")
-      precondition(req.value(forHTTPHeaderField: "Authorization") == "Bearer outlook-token")
-      let bodyData = Self.readRequestBody(req)
-      let json = try JSONSerialization.jsonObject(with: bodyData) as! [String: Any]
-      precondition(json["saveToSentItems"] as? Bool == true)
-      return (202, ["request-id": "ms_req_99"], Data())
-    }
-    let outlookReceipt = try await EmailDeliveryService.send(
-      message, account: PublishingAccountSnapshot(teamOutlook), session: session
-    ) { _ in "outlook-token" }
-    precondition(outlookReceipt.platform == .outlook && outlookReceipt.remoteMessageID == "ms_req_99")
-
-    EmailAPIProtocol.handler = { _ in (401, [:], Data(#"{"error":{"message":"Invalid Credentials"}}"#.utf8)) }
-    do {
-      _ = try await EmailDeliveryService.send(message, account: PublishingAccountSnapshot(workGmail), session: session) { _ in "expired" }
-      preconditionFailure("401 must throw authorizationExpired")
-    } catch EmailDeliveryError.authorizationExpired {}
-
-    EmailAPIProtocol.handler = { _ in throw URLError(.networkConnectionLost) }
-    do {
-      _ = try await EmailDeliveryService.send(message, account: PublishingAccountSnapshot(teamOutlook), session: session) { _ in "ok" }
-      preconditionFailure("Network drop must throw networkAmbiguous")
-    } catch EmailDeliveryError.networkAmbiguous {}
+    let identity = try PostServer.identity(PublishingAccountSnapshot(workGmail))
+    precondition(identity == ["platform": "gmail", "accountID": "google-sub-1"])
+    let simulated = PublishingAccount(platform: .gmail, handle: "demo", displayName: "Demo", isSimulated: true)
+    let receipt = try await EmailDeliveryService.send(message, account: PublishingAccountSnapshot(simulated))
+    precondition(receipt.remoteMessageID.hasPrefix("sim_") && receipt.accountID == simulated.id)
 
     // 5. Workflow Send Email step: immediate send, resume idempotency, pause-before-sending, temporary storage block
     let counter = SendCounter()
@@ -725,7 +612,7 @@ actor SendCounter {
     reviewRun.result(for: emailStep.id)?.state = .needsVerification
     precondition(!reviewRun.canRerunStep(emailStep.id))
 
-    print("PASS: Gmail & Outlook OAuth PKCE, multi-account routing, MIME/Graph delivery and Send Email workflow step")
+    print("PASS: Server OAuth callback, multi-account routing, simulated delivery and Send Email workflow step")
   }
 
   static func readRequestBody(_ request: URLRequest) -> Data {
@@ -3016,7 +2903,7 @@ actor SendCounter {
     precondition([personal].publishingAccount(for: .threads, id: work.id) == nil)
     precondition(accounts.publishingAccount(for: .x, id: personal.id) == nil)
     let auth = OAuthAuthorizationResult(platform: .threads, remoteAccountID: "work", handle: "@renamed",
-      displayName: "New name", accountKind: "Creator", accessToken: "", refreshToken: nil, expiresAt: nil,
+      displayName: "New name", accountKind: "Creator",
       grantedScopes: [], publishingPermission: .direct, analyticsPermission: .active)
     work.isSimulated = false
     try auth.validateIdentity(in: accounts, renewing: work)
@@ -3311,7 +3198,6 @@ actor SendCounter {
     try await verifyTrackingPause(in: tempDir)
     try await verifyPublishedLinks(in: tempDir)
     try await LinkedInPublishingTests.run(in: tempDir)
-    try await verifyGoogleLoopback()
     try await verifyEmailStepAndOAuth(in: tempDir)
     try await verifyRewritePresets()
     try await verifyAgentPlatforms(in: tempDir)

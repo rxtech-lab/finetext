@@ -142,6 +142,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/FilmStudio/FilmStudioClient.swift',
         'FineText/Services/FilmStudio/VideoRenderTurn.swift',
         'FineText/Services/Publishing/PublishingConnector.swift',
+        'FineText/Services/Publishing/PostServer.swift',
         'FineText/Services/Publishing/SocialOAuthService.swift',
         'FineText/Services/Publishing/X/XPublishingConnector.swift',
         'FineText/Services/Publishing/Threads/ThreadsPublishingConnector.swift',

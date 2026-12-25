@@ -236,9 +236,9 @@ private struct PublishedLinkForm: View {
           if needsID {
             Text("This link doesn’t include the analytics ID. Enter the platform’s API post ID or choose Manual.")
           } else if account.isMetered {
-            Text("Refreshing uses your \(platform.displayName) API budget. Saving the link makes no request.")
+            Text("Refreshes use FineText points and your \(platform.displayName) API budget. Adding the link is free.")
           } else {
-            Text("Refresh in Published to collect metrics using this account’s analytics access.")
+            Text("Each refresh uses FineText points. Adding the link is free.")
           }
         } else {
           let metric = (MetricKey.nativeKeys(for: platform).first ?? .views).displayName.lowercased()
@@ -287,7 +287,9 @@ struct RecordAudienceSheet: View {
   @Environment(\.modelContext) private var context
   @Environment(\.dismiss) private var dismiss
   @State private var count = ""
-  @State private var failed = false
+  @State private var failure: String?
+  @State private var saving = false
+  @State private var requestID = UUID()
 
   var body: some View {
     let metric = post.manualAudienceMetric?.displayName ?? "Views"
@@ -301,7 +303,7 @@ struct RecordAudienceSheet: View {
             .keyboardType(.numberPad)
             #endif
         } footer: {
-          Text("Enter the current total shown on \(post.platform.displayName). Each entry adds a point to the chart.")
+          Text("Enter the current total shown on \(post.platform.displayName). Manual entries are saved to FineText for free.")
         }
       }
       .formStyle(.grouped)
@@ -314,11 +316,21 @@ struct RecordAudienceSheet: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
             guard let value = Int(count.trimmed) else { return }
-            do {
-              try PublishingService(context: context).recordAudience(value, for: post)
-              dismiss()
-              onSave()
-            } catch { failed = true }
+            saving = true
+            Task {
+              defer { saving = false }
+              do {
+                var capture = Date.now
+                if FineTextSession.current == .normal {
+                  try PerformanceTrackingService.registerOwner(post)
+                  let observation = try await PostServer.record(postID: post.id, platform: post.platform, value: value, key: requestID)
+                  capture = Date(timeIntervalSince1970: observation.capturedAt)
+                }
+                try PublishingService(context: context).recordAudience(value, for: post, capturedAt: capture)
+                dismiss()
+                onSave()
+              } catch { failure = error.localizedDescription }
+            }
           }
           .disabled((Int(count.trimmed) ?? -1) < 0)
         }
@@ -327,6 +339,12 @@ struct RecordAudienceSheet: View {
     #if os(macOS)
     .frame(width: 440, height: 240)
     #endif
-    .alert("Couldn’t save the count", isPresented: $failed) { Button("OK") {} }
+    .onChange(of: count) { requestID = UUID() }
+    .disabled(saving)
+    .interactiveDismissDisabled(saving)
+    .overlay { if saving { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
+    .alert("Couldn’t save the count", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+      Button("OK") {}
+    } message: { Text(failure ?? "") }
   }
 }

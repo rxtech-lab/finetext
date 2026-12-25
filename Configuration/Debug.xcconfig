@@ -3,8 +3,6 @@ SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEBUG
 SPARKLE_PUBLIC_KEY =
 // Rewrite presets from the local website (`bun run dev` in website/).
 PRESETS_URL = http:/$()/localhost:3000/api/presets
-// Companion OAuth broker for confidential-client platforms (Meta, LinkedIn, TikTok).
-OAUTH_BROKER_BASE_URL = http:/$()/localhost:3000
 #include "../Generated/OAuth.xcconfig"
 // Passkeys need the associated-domains entitlement; automatic Debug signing provides its profile.
 FLOWCY_PASSKEYS_ENABLED = YES

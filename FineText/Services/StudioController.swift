@@ -817,6 +817,7 @@ extension Workspace {
     }
     showOverlay("Publishing \(selected.count) post\(selected.count == 1 ? "" : "s")…", symbol: "paperplane.fill", isWorking: true)
     var successCount = 0
+    var processing = 0
     var failures: [String] = []
     let wfName = activeRun?.workflowName ?? selectedWorkflow?.name ?? "Custom Flow"
     let wfVersion = activeRun?.workflowVersionNumber ?? selectedWorkflow?.currentVersionNumber ?? 1
@@ -839,6 +840,8 @@ extension Workspace {
         )
         if post != nil || attempt.state == .published {
           successCount += 1
+        } else if attempt.state == .processing {
+          processing += 1
         } else if let msg = attempt.errorMessage {
           failures.append("\(comp.destinationName): \(msg)")
         }
@@ -848,7 +851,9 @@ extension Workspace {
     }
 
     reloadAll()
-    if failures.isEmpty {
+    if failures.isEmpty && processing > 0 {
+      showOverlay("Published \(successCount), processing \(processing)", symbol: "clock")
+    } else if failures.isEmpty {
       showOverlay("Published \(successCount) post\(successCount == 1 ? "" : "s")", symbol: "checkmark.seal.fill")
     } else {
       showOverlay("Published \(successCount); \(failures.count) need action", symbol: "exclamationmark.triangle", isError: true)
@@ -997,8 +1002,9 @@ extension Workspace {
     insightReports.filter { $0.draftID == selections.analyticsDraftID }
   }
 
-  func deletePublishedPost(_ post: PublishedPost) -> Bool {
+  func deletePublishedPost(_ post: PublishedPost) async -> Bool {
     do {
+      try await PerformanceTrackingService.stop(post, delete: true)
       // Preserve unrelated edits before starting the deletion transaction.
       try context.save()
       try context.transaction {
@@ -1017,12 +1023,17 @@ extension Workspace {
     showOverlay("Refreshing analytics snapshots…", symbol: "arrow.clockwise", isWorking: true)
     let count = await performanceService.refreshDuePosts(posts: analyticsPosts, accounts: accounts, manual: manual)
     reloadAll()
+    if let error = performanceService.lastError {
+      showOverlay("Refreshed \(count). \(error)", symbol: "exclamationmark.triangle", isError: true)
+      return
+    }
     let paused = analyticsPosts.count(where: \.isTrackingPaused)
     showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")", symbol: "checkmark.circle")
   }
 
-  func setTrackingPaused(_ paused: Bool, for post: PublishedPost) {
+  func setTrackingPaused(_ paused: Bool, for post: PublishedPost) async {
     do {
+      if paused { try await PerformanceTrackingService.stop(post) }
       try performanceService.setTrackingPaused(paused, for: post)
       showOverlay(paused ? "Tracking paused" : "Tracking resumed", symbol: paused ? "pause.circle" : "play.circle")
     } catch {
@@ -1093,9 +1104,6 @@ extension Workspace {
       )
     }
 
-    if !account.isSimulated {
-      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
-    }
     let snapshot = PublishingAccountSnapshot(account)
 
     do {

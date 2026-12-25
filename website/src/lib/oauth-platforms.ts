@@ -1,20 +1,18 @@
-import "server-only";
-
-export type BrokerPlatform =
-  | "threads"
-  | "instagram"
-  | "facebook"
-  | "linkedin"
-  | "tiktok";
+export const platforms = [
+  "x",
+  "youtube",
+  "gmail",
+  "outlook",
+  "threads",
+  "instagram",
+  "facebook",
+  "linkedin",
+  "tiktok",
+] as const;
+export type BrokerPlatform = (typeof platforms)[number];
 
 export function isBrokerPlatform(value: string): value is BrokerPlatform {
-  return (
-    value === "threads" ||
-    value === "instagram" ||
-    value === "facebook" ||
-    value === "linkedin" ||
-    value === "tiktok"
-  );
+  return platforms.some((p) => p === value);
 }
 
 export interface BrokerExchangeResult {
@@ -61,8 +59,31 @@ export function buildAuthorizeURL(params: {
   const redirectURI = getCallbackURL(requestOrigin, platform);
 
   switch (platform) {
+    case "x":
+    case "youtube":
+    case "gmail":
+    case "outlook": {
+      const config = pkceProvider(platform, grantPublishing, grantAnalytics);
+      const url = new URL(config.authorize);
+      url.search = new URLSearchParams({
+        client_id: config.id,
+        redirect_uri: redirectURI,
+        response_type: "code",
+        state,
+        scope: config.scopes.join(" "),
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+      }).toString();
+      if (platform === "gmail" || platform === "youtube") {
+        url.searchParams.set("access_type", "offline");
+        url.searchParams.set("prompt", "select_account consent");
+      }
+      if (platform === "outlook") url.searchParams.set("prompt", "select_account");
+      return url.toString();
+    }
     case "threads": {
       const clientID = getEnv("THREADS_CLIENT_ID");
+      getEnv("THREADS_CLIENT_SECRET");
       const scopes = ["threads_basic"];
       if (grantPublishing) scopes.push("threads_content_publish");
       if (grantAnalytics) scopes.push("threads_manage_insights");
@@ -77,6 +98,7 @@ export function buildAuthorizeURL(params: {
 
     case "instagram": {
       const clientID = getEnv("META_APP_ID");
+      getEnv("META_APP_SECRET");
       const scopes = ["instagram_basic", "pages_show_list", "pages_read_engagement"];
       if (grantPublishing) scopes.push("instagram_content_publish");
       if (grantAnalytics) scopes.push("instagram_manage_insights");
@@ -91,6 +113,7 @@ export function buildAuthorizeURL(params: {
 
     case "facebook": {
       const clientID = getEnv("META_APP_ID");
+      getEnv("META_APP_SECRET");
       const scopes = ["pages_show_list"];
       if (grantPublishing) scopes.push("pages_manage_posts");
       if (grantAnalytics) scopes.push("pages_read_engagement", "read_insights");
@@ -105,6 +128,7 @@ export function buildAuthorizeURL(params: {
 
     case "linkedin": {
       const clientID = getEnv("LINKEDIN_CLIENT_ID");
+      getEnv("LINKEDIN_CLIENT_SECRET");
       const scopes = ["openid", "profile"];
       if (grantPublishing) scopes.push("w_member_social");
       if (grantAnalytics && process.env.LINKEDIN_COMMUNITY_API_ENABLED === "1") {
@@ -121,6 +145,7 @@ export function buildAuthorizeURL(params: {
 
     case "tiktok": {
       const clientKey = getEnv("TIKTOK_CLIENT_KEY");
+      getEnv("TIKTOK_CLIENT_SECRET");
       const scopes = ["user.info.basic"];
       if (grantAnalytics) scopes.push("video.list");
       if (grantPublishing) scopes.push("video.publish", "video.upload");
@@ -149,6 +174,11 @@ export async function exchangeAuthorizationCode(params: {
   const redirectURI = getCallbackURL(requestOrigin, platform);
 
   switch (platform) {
+    case "x":
+    case "youtube":
+    case "gmail":
+    case "outlook":
+      return exchangePKCE(platform, code, redirectURI, codeVerifier, grantPublishing, grantAnalytics);
     case "threads":
       return exchangeThreads(code, redirectURI, grantPublishing, grantAnalytics);
     case "instagram":
@@ -170,6 +200,18 @@ export async function refreshPlatformToken(params: {
   const { platform, refreshToken, accessToken } = params;
 
   switch (platform) {
+    case "x":
+    case "youtube":
+    case "gmail":
+    case "outlook": {
+      if (!refreshToken) throw new Error("Reconnect the account.");
+      const token = await pkceToken(platform, { grant_type: "refresh_token", refresh_token: refreshToken });
+      return {
+        accessToken: token.access_token,
+        refreshToken: token.refresh_token || refreshToken,
+        expiresIn: token.expires_in ?? 3600,
+      };
+    }
     case "threads": {
       if (!accessToken) throw new Error("Missing Threads access token to refresh.");
       const url = new URL("https://graph.threads.net/refresh_access_token");
@@ -417,12 +459,13 @@ async function exchangeLinkedIn(
   });
 
   const grantedScopes = (token.scope || "").split(/[ ,]+/).filter(Boolean);
-  const hasPublish = grantedScopes.includes("w_member_social") || grantedScopes.includes("w_organization_social");
+  const hasPublish =
+    grantedScopes.includes("w_member_social") || grantedScopes.includes("w_organization_social");
   const hasAnalytics =
     grantedScopes.includes("r_member_postAnalytics") || grantedScopes.includes("r_organization_social");
 
   return {
-    remoteAccountID: `urn:li:person:${me.sub}`,
+    remoteAccountID: me.sub ? `urn:li:person:${me.sub}` : "",
     handle: me.name || me.sub,
     displayName: me.name || "LinkedIn Member",
     accountKind: "Member",
@@ -459,7 +502,7 @@ async function exchangeTikTok(
 
   const userResp = await fetchJSON<{
     data?: { user?: { open_id?: string; display_name?: string; username?: string } };
-  }>("https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username", {
+  }>("https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name", {
     headers: { Authorization: `Bearer ${token.access_token}` },
   });
 
@@ -477,7 +520,12 @@ async function exchangeTikTok(
     refreshToken: token.refresh_token ?? null,
     expiresIn: token.expires_in ?? 86400,
     grantedScopes,
-    publishingPermission: grantPublishing ? (audited ? "direct" : "auditPending") : "exportOnly",
+    publishingPermission:
+      grantPublishing && grantedScopes.includes("video.publish")
+        ? audited
+          ? "direct"
+          : "auditPending"
+        : "exportOnly",
     analyticsPermission: grantAnalytics && grantedScopes.includes("video.list") ? "active" : "pending",
   };
 }
@@ -485,10 +533,15 @@ async function exchangeTikTok(
 // MARK: - HTTP Helpers
 
 async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+  });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Upstream HTTP ${res.status}: ${text.slice(0, 400)}`);
+    throw new Error(`Upstream HTTP ${res.status}`);
   }
   return JSON.parse(text) as T;
 }
@@ -500,4 +553,171 @@ async function postFormJSON<T>(url: string, params: Record<string, string>): Pro
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
   });
+}
+
+type PKCEProvider = "x" | "youtube" | "gmail" | "outlook";
+const google = "https://www.googleapis.com/auth/";
+function pkceProvider(platform: PKCEProvider, publishing: boolean, analytics: boolean) {
+  const prefix = platform.toUpperCase() + "_OAUTH_CLIENT_";
+  const id = getEnv(prefix + "ID");
+  const secret = platform === "x" ? process.env.X_OAUTH_CLIENT_SECRET?.trim() : getEnv(prefix + "SECRET");
+  if (platform === "x") {
+    return {
+      id,
+      secret,
+      authorize: "https://x.com/i/oauth2/authorize",
+      token: "https://api.x.com/2/oauth2/token",
+      scopes: [
+        "users.read",
+        "tweet.read",
+        "offline.access",
+        ...(publishing ? ["tweet.write", "media.write"] : []),
+      ],
+    };
+  }
+  if (platform === "outlook") {
+    const tenant = process.env.OUTLOOK_OAUTH_TENANT_ID?.trim() || "common";
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(tenant)) throw new Error("Invalid tenant");
+    const base = "https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/";
+    return {
+      id,
+      secret,
+      authorize: base + "authorize",
+      token: base + "token",
+      scopes: [
+        "openid",
+        "profile",
+        "email",
+        "offline_access",
+        "User.Read",
+        ...(publishing ? ["Mail.Send"] : []),
+      ],
+    };
+  }
+  return {
+    id,
+    secret,
+    authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+    token: "https://oauth2.googleapis.com/token",
+    scopes:
+      platform === "gmail"
+        ? ["openid", "email", "profile", ...(publishing ? [google + "gmail.send"] : [])]
+        : [
+            google + "youtube.readonly",
+            ...(publishing ? [google + "youtube.upload"] : []),
+            ...(analytics ? [google + "yt-analytics.readonly"] : []),
+          ],
+  };
+}
+
+async function pkceToken(platform: PKCEProvider, params: Record<string, string>) {
+  const { id, secret, token } = pkceProvider(platform, false, false);
+  const headers = new Headers();
+  if (platform === "x" && secret) {
+    headers.set("Authorization", "Basic " + Buffer.from(id + ":" + secret).toString("base64"));
+  } else {
+    params.client_id = id;
+    if (secret) params.client_secret = secret;
+  }
+  return fetchJSON<{ access_token: string; refresh_token?: string; expires_in?: number; scope?: string }>(
+    token,
+    {
+      method: "POST",
+      headers,
+      body: new URLSearchParams(params),
+    },
+  );
+}
+async function exchangePKCE(
+  platform: PKCEProvider,
+  code: string,
+  redirect_uri: string,
+  code_verifier: string,
+  publishing: boolean,
+  analytics: boolean,
+): Promise<BrokerExchangeResult> {
+  const token = await pkceToken(platform, {
+    code,
+    redirect_uri,
+    code_verifier,
+    grant_type: "authorization_code",
+  });
+  if (!token.access_token) throw new Error("Authorization failed");
+  const grantedScopes = token.scope?.trim()
+    ? token.scope.trim().split(/[ ,]+/)
+    : pkceProvider(platform, publishing, analytics).scopes;
+  const options = { headers: { Authorization: "Bearer " + token.access_token } };
+  const result = (
+    remoteAccountID: string,
+    handle: string,
+    displayName: string,
+    accountKind: string,
+    canPublish: boolean,
+    canRead = false,
+  ): BrokerExchangeResult => ({
+    remoteAccountID,
+    handle,
+    displayName,
+    accountKind,
+    grantedScopes,
+    accessToken: token.access_token,
+    refreshToken: token.refresh_token ?? null,
+    expiresIn: token.expires_in ?? 3600,
+    publishingPermission: publishing && canPublish ? "direct" : "missingPermission",
+    analyticsPermission: analytics && canRead ? "active" : "noAccess",
+  });
+  if (platform === "x") {
+    const { data } = await fetchJSON<{ data: { id: string; username: string; name: string } }>(
+      "https://api.x.com/2/users/me",
+      options,
+    );
+    return result(
+      data.id,
+      "@" + data.username,
+      data.name || data.username,
+      "X Account",
+      grantedScopes.includes("tweet.write"),
+      grantedScopes.includes("tweet.read"),
+    );
+  }
+  if (platform === "youtube") {
+    const { items } = await fetchJSON<{
+      items: { id: string; snippet: { title: string; customUrl?: string } }[];
+    }>("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true", options);
+    const channel = items[0];
+    return result(
+      channel.id,
+      channel.snippet.customUrl || channel.snippet.title,
+      channel.snippet.title,
+      "Channel",
+      grantedScopes.includes(google + "youtube.upload") || grantedScopes.includes(google + "youtube"),
+      grantedScopes.includes(google + "youtube.readonly") ||
+        grantedScopes.includes(google + "yt-analytics.readonly"),
+    );
+  }
+  if (platform === "gmail") {
+    const me = await fetchJSON<{ sub: string; email: string; name?: string }>(
+      "https://openidconnect.googleapis.com/v1/userinfo",
+      options,
+    );
+    return result(
+      me.sub,
+      me.email,
+      me.name || me.email,
+      "Gmail",
+      grantedScopes.includes(google + "gmail.send"),
+    );
+  }
+  const me = await fetchJSON<{ id: string; mail?: string; userPrincipalName: string; displayName?: string }>(
+    "https://graph.microsoft.com/v1.0/me",
+    options,
+  );
+  const mail = me.mail || me.userPrincipalName;
+  return result(
+    me.id,
+    mail,
+    me.displayName || mail,
+    "Outlook",
+    grantedScopes.some((s) => /(^|\/)mail\.send$/i.test(s)),
+  );
 }

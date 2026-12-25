@@ -1,7 +1,7 @@
 import Foundation
 import SwiftData
 
-/// Manages local timestamped performance snapshots, age-based refresh schedules, metered budgets, and gap preservation.
+/// Mirrors server observations into SwiftData. Demo sessions use simulated connectors.
 @MainActor final class PerformanceTrackingService {
   private let context: ModelContext
   let registry: PublishingConnectorRegistry
@@ -9,6 +9,52 @@ import SwiftData
   init(context: ModelContext, registry: PublishingConnectorRegistry = .live) {
     self.context = context
     self.registry = registry
+  }
+
+  private(set) var lastError: String?
+
+  private static func ownerKey(_ post: PublishedPost) -> String { "serverTracking." + post.id.uuidString }
+
+  private static func owner(_ post: PublishedPost) throws -> String {
+    #if canImport(RxAuthSwift)
+    if let user = FlowcyAccount.shared.user?.id, !user.isEmpty,
+       DefaultsKey.store.string(forKey: ownerKey(post)).map({ $0 == user }) ?? true { return user }
+    #endif
+    throw PostServer.Failure(status: 401, message: "Sign in with the Flowcy account used to schedule this post.")
+  }
+
+  static func registerOwner(_ post: PublishedPost) throws {
+    let user = try owner(post)
+    DefaultsKey.store.set(user, forKey: ownerKey(post))
+  }
+
+  static func stop(_ post: PublishedPost, delete: Bool = false) async throws {
+    guard DefaultsKey.store.string(forKey: ownerKey(post)) != nil else { return }
+    _ = try owner(post)
+    _ = try await PostServer.tracking(delete ? "delete" : "pause", postID: post.id)
+    if delete { DefaultsKey.store.removeObject(forKey: ownerKey(post)) }
+  }
+
+  static func stopSchedules(for account: PublishingAccount, posts: [PublishedPost]) async throws {
+    for post in posts where post.accountID == account.id { try await stop(post) }
+  }
+
+  @discardableResult
+  static func sync(_ post: PublishedPost, force: Bool = false) async throws -> PostServer.History? {
+    guard force || DefaultsKey.store.string(forKey: ownerKey(post)) != nil else { return nil }
+    _ = try owner(post)
+    let history = try await PostServer.tracking("history", postID: post.id)
+    guard let context = post.modelContext, !post.isDeleted else { return nil }
+    for observation in history.snapshots ?? [] {
+      let date = Date(timeIntervalSince1970: observation.capturedAt)
+      guard !post.snapshots.contains(where: { abs($0.capturedAt.timeIntervalSince(date)) < 0.001 }) else { continue }
+      post.snapshots.append(MetricSnapshot(postID: post.id, capturedAt: date,
+        hoursSincePublish: max(0, date.timeIntervalSince(post.publishedAt) / 3600), metrics: observation.values))
+      post.lastRefreshSucceededAt = max(post.lastRefreshSucceededAt ?? .distantPast, date)
+    }
+    if history.remaining > 0 { try registerOwner(post) }
+    try context.save()
+    return history
   }
 
   /// Section 6 refresh schedule based on post age.
@@ -29,6 +75,7 @@ import SwiftData
     manual: Bool = false
   ) async -> MetricSnapshot? {
     guard post.modelContext != nil, post.manualAudienceMetric == nil, !post.isTrackingPaused else { return nil }
+    lastError = nil
     let now = Date.now
     post.lastRefreshAttemptedAt = now
 
@@ -56,6 +103,12 @@ import SwiftData
       return nil
     }
 
+    if !manual && !account.isSimulated {
+      // Only cron is allowed to spend points automatically.
+      do { try await Self.sync(post) } catch { lastError = error.localizedDescription }
+      return nil
+    }
+
     // Metered budget guard: stops automatic requests when configured limit is reached.
     if !manual && !account.canAutoRefreshAnalytics {
       try? context.save()
@@ -66,15 +119,16 @@ import SwiftData
       return nil
     }
 
-    let hoursSincePublish = max(0.1, now.timeIntervalSince(post.publishedAt) / 3600)
+    let hoursSincePublish = max(0, now.timeIntervalSince(post.publishedAt) / 3600)
     if !account.isSimulated {
-      _ = await SocialOAuthService.refreshAccountIfNeeded(account)
+      do { _ = try Self.owner(post) } catch { lastError = error.localizedDescription; return nil }
       guard post.modelContext != nil else { return nil }
     }
     guard let connector = registry.connector(for: post.platform) else { return nil }
 
     do {
       let outcome = try await connector.fetchAnalytics(
+        postID: post.id,
         remotePostID: post.remotePostID,
         hoursSincePublish: hoursSincePublish,
         account: PublishingAccountSnapshot(account)
@@ -88,9 +142,11 @@ import SwiftData
       post.remoteStatus = outcome.remoteStatus
       post.analyticsState = outcome.analyticsState
 
+      let captured = outcome.capturedAt ?? now
+      if !account.isSimulated { try Self.registerOwner(post) }
       let snapshot = MetricSnapshot(
         postID: post.id,
-        capturedAt: now,
+        capturedAt: captured,
         hoursSincePublish: hoursSincePublish,
         periodKind: outcome.periodKind,
         metrics: outcome.metrics,
@@ -98,13 +154,20 @@ import SwiftData
         isProcessing: outcome.isProcessing
       )
       post.snapshots.append(snapshot)
-      post.lastRefreshSucceededAt = now
+      post.lastRefreshSucceededAt = captured
       let interval = Self.defaultRefreshInterval(forPostAge: now.timeIntervalSince(post.publishedAt))
-      post.nextRefreshAt = account.canAutoRefreshAnalytics ? now.addingTimeInterval(interval) : nil
+      post.nextRefreshAt = account.isSimulated && account.canAutoRefreshAnalytics ? now.addingTimeInterval(interval) : nil
       try? context.save()
       return snapshot
     } catch {
       guard post.modelContext != nil else { return nil }
+      lastError = error.localizedDescription
+      if let failure = error as? PostServer.Failure {
+        if failure.status == 403 { post.analyticsState = .reconnectRequired }
+        if failure.status == 404 { post.remoteStatus = .deletedRemotely }
+        try? context.save()
+        return nil
+      }
       // Preserve a gap record if an observation window was missed while attempted timestamp still advances.
       let gap = MetricSnapshot(
         postID: post.id,
@@ -132,16 +195,20 @@ import SwiftData
   func refreshDuePosts(posts: [PublishedPost], accounts: [PublishingAccount], manual: Bool = false) async -> Int {
     let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
     var refreshedCount = 0
+    lastError = nil
+    var firstError: String?
     for post in posts where post.modelContext != nil && !post.isTrackingPaused {
       let account = post.accountID.flatMap { accountByID[$0] }
       if !manual {
         guard let account, account.canAutoRefreshAnalytics else { continue }
         if let next = post.nextRefreshAt, next > .now { continue }
       }
-      if await refresh(post: post, account: account, manual: manual) != nil {
+      if let snapshot = await refresh(post: post, account: account, manual: manual), !snapshot.isGap {
         refreshedCount += 1
       }
+      firstError = firstError ?? lastError
     }
+    lastError = firstError
     return refreshedCount
   }
 

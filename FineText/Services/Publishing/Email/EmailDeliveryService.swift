@@ -64,10 +64,8 @@ enum EmailDeliveryError: LocalizedError, Sendable, Equatable {
   }
 }
 
-/// Shared validation, MIME/Graph encoding, and multi-account email dispatch for Gmail and Outlook.
+/// Shared validation and multi-account email dispatch for Gmail and Outlook.
 enum EmailDeliveryService {
-  typealias TokenProvider = @Sendable (PublishingAccountSnapshot) async throws -> String
-
   static func parseRecipients(_ raw: String?) throws -> [String] {
     guard let raw else { return [] }
     let tokens = raw
@@ -153,92 +151,38 @@ enum EmailDeliveryService {
     throw EmailDeliveryError.ambiguousAccount
   }
 
-  static func send(
-    _ message: EmailMessage,
-    account: PublishingAccountSnapshot,
-    session: URLSession = .shared,
-    tokenProvider: TokenProvider? = nil
-  ) async throws -> EmailSendReceipt {
-    switch account.platform {
-    case .gmail:
-      return try await GmailPublishingConnector.sendEmail(
-        message,
-        account: account,
-        session: session,
-        tokenProvider: tokenProvider
-      )
-    case .outlook:
-      return try await OutlookPublishingConnector.sendEmail(
-        message,
-        account: account,
-        session: session,
-        tokenProvider: tokenProvider
-      )
-    default:
-      throw EmailDeliveryError.unsupportedProvider(account.platform)
+  static func send(_ message: EmailMessage, account: PublishingAccountSnapshot) async throws -> EmailSendReceipt {
+    guard account.platform.isEmail else { throw EmailDeliveryError.unsupportedProvider(account.platform) }
+    guard account.publishingPermission.canDirectPublish else {
+      throw EmailDeliveryError.authorizationExpired("Reconnect this account to send email.")
     }
-  }
-
-  // MARK: - RFC 2822 / MIME (Gmail) & Microsoft Graph (Outlook) Encoders
-
-  static func encodeRFC2047Subject(_ subject: String) -> String {
-    let cleaned = sanitizeHeaderValue(subject)
-    let isPureASCII = cleaned.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value <= 126 }
-    if isPureASCII { return cleaned }
-    return "=?UTF-8?B?\(Data(cleaned.utf8).base64EncodedString())?="
-  }
-
-  /// Builds a Gmail API v1 base64url-encoded RFC 2822 UTF-8 email message.
-  static func buildGmailRawMessage(from: String, message: EmailMessage) -> String {
-    var headers: [String] = []
-    let cleanFrom = sanitizeHeaderValue(from)
-    if !cleanFrom.isEmpty {
-      headers.append("From: \(cleanFrom)")
+    struct Delivery: Decodable {
+      let remoteMessageID: String
+      let fromAddress: String
     }
-    headers.append("To: \(message.to.map(sanitizeHeaderValue).joined(separator: ", "))")
-    if !message.cc.isEmpty {
-      headers.append("Cc: \(message.cc.map(sanitizeHeaderValue).joined(separator: ", "))")
+    let delivery: Delivery
+    if account.isSimulated {
+      delivery = Delivery(remoteMessageID: "sim_\(UUID())", fromAddress: account.handle)
+    } else {
+      var body: [String: Any] = try PostServer.identity(account)
+      body["action"] = "email"
+      body["to"] = message.to
+      body["cc"] = message.cc
+      body["bcc"] = message.bcc
+      body["subject"] = message.subject
+      body["body"] = message.body
+      do {
+        delivery = try await PostServer.request(body)
+      } catch let error as PostServer.Failure where [401, 403].contains(error.status) {
+        throw EmailDeliveryError.authorizationExpired(error.message)
+      } catch let error as PostServer.Failure where error.status < 500 {
+        throw EmailDeliveryError.rejected(error.message)
+      } catch {
+        throw EmailDeliveryError.networkAmbiguous(error.localizedDescription)
+      }
     }
-    if !message.bcc.isEmpty {
-      headers.append("Bcc: \(message.bcc.map(sanitizeHeaderValue).joined(separator: ", "))")
-    }
-    headers.append("Subject: \(encodeRFC2047Subject(message.subject))")
-    headers.append("MIME-Version: 1.0")
-    headers.append("Content-Type: text/plain; charset=\"UTF-8\"")
-    headers.append("Content-Transfer-Encoding: base64")
-
-    let bodyBase64 = Data(message.body.utf8).base64EncodedString(options: [.lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
-    let mime = headers.joined(separator: "\r\n") + "\r\n\r\n" + bodyBase64
-    return Data(mime.utf8)
-      .base64EncodedString()
-      .replacingOccurrences(of: "+", with: "-")
-      .replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "=", with: "")
-  }
-
-  /// Builds the Microsoft Graph `/v1.0/me/sendMail` JSON payload.
-  static func buildOutlookPayload(message: EmailMessage) -> [String: Any] {
-    func recipients(_ list: [String]) -> [[String: Any]] {
-      list.map { ["emailAddress": ["address": $0]] }
-    }
-    var msg: [String: Any] = [
-      "subject": sanitizeHeaderValue(message.subject),
-      "body": [
-        "contentType": "Text",
-        "content": message.body,
-      ],
-      "toRecipients": recipients(message.to),
-    ]
-    if !message.cc.isEmpty {
-      msg["ccRecipients"] = recipients(message.cc)
-    }
-    if !message.bcc.isEmpty {
-      msg["bccRecipients"] = recipients(message.bcc)
-    }
-    return [
-      "message": msg,
-      "saveToSentItems": true,
-    ]
+    return EmailSendReceipt(platform: account.platform, accountID: account.id, fromAddress: delivery.fromAddress,
+                            to: message.to, subject: message.subject, remoteMessageID: delivery.remoteMessageID, sentAt: .now)
   }
 
   static func mailtoURL(to: [String], cc: [String] = [], bcc: [String] = [], subject: String, body: String) -> URL? {

@@ -31,7 +31,7 @@ import RxAgentSDK
   static let claudeCodeTextRef = ModelRef(providerID: claudeCodeProvider.id, modelID: claudeCodeTextModel.id)
 
   /// Flowcy cloud models, available after signing in with an rxlab account.
-  let flowcy = FlowcyAccount()
+  let flowcy = FlowcyAccount.shared
   static let flowcyProvider = Provider(id: UUID(uuidString: "F10C0000-0000-4000-8000-00000000F10C")!, name: "Flowcy", baseURL: "")
 
   static let presets: [Provider] = [
