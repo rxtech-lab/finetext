@@ -5,3 +5,6 @@ node_modules/
 *.tsbuildinfo
 playwright-report/
 test-results/
+.open-next/
+.wrangler/
+.dev.vars*
