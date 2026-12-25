@@ -24,6 +24,8 @@ struct StepExecutionInput: Sendable {
     var referencePages: [URL]?
     /// What the last loop check asked the next pass to improve.
     var loopFeedback: String?
+    /// A model-generated clip has no editable timeline. Revise its brief before rendering a fresh take.
+    var refineVideoBrief = false
     /// The draft plays an editable composition. Flow outputs remain rendered movies.
     var previewOnly = false
 
@@ -109,6 +111,8 @@ enum WorkflowExecutionScope: Equatable {
     case incomplete
     case failedOnly
     case step(UUID)
+    case keep(WorkflowOutputConflict)
+    case replace(step: UUID?, refinement: String?)
 }
 
 enum WorkflowEngineError: LocalizedError, Sendable {
@@ -125,7 +129,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         case .unavailableStep:
             return "This step cannot run on its own yet. Check its inputs and any pending reviews or external jobs."
         case .incompatibleFlow:
-            return "This run can’t use the latest flow settings. Check the draft, removed steps, pending reviews and existing jobs before starting a new run."
+            return "This run can’t use the latest flow settings. Finish any pending reviews and jobs, or start a new run."
         case .temporaryStorageBlocksExternalOperation:
             return "Paid generation and direct publishing are paused during a temporary session. Recover local storage or export your draft."
         case .draftUnavailable:
@@ -146,6 +150,9 @@ enum WorkflowEngineError: LocalizedError, Sendable {
     private let mediaDirectory: URL
     let executor: any WorkflowStepExecutor
     var isPaused = false
+    private(set) var outputConflict: WorkflowOutputConflict?
+    /// Media refinement needs the original file, not just its prompt.
+    var refineMedia: (@MainActor (WorkflowStepDefinition, MediaAsset, String, StepExecutionInput) async throws -> StepExecutionOutput)?
     /// A step stopped while others in its flow are still running.
     var onStepFinished: (@MainActor (WorkflowStepDefinition, WorkflowRun) -> Void)?
     private(set) var activeExternalJobNotice: String?
@@ -277,8 +284,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         let oldIDs = Set(old.map(\.id))
         let baseIDs = Set(previous.steps.map(\.id))
         let newIDs = Set(steps.map(\.id))
-        guard baseIDs.isSubset(of: newIDs), allowingEdits || !newIDs.isSubset(of: oldIDs) else { return nil }
-        if let source = old.first(where: { $0.kind == .originalText }),
+        guard allowingEdits || !newIDs.isSubset(of: oldIDs) else { return nil }
+        if !allowingEdits, let source = old.first(where: { $0.kind == .originalText }),
            let result = run.result(for: source.id), result.state == .completed,
            result.outputText != run.sourceText(for: draft) { return nil }
 
@@ -290,6 +297,9 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         var enabled = run.enabledPlatforms
         if !enabled.isEmpty {
             let existing = Set(previous.targetPlatforms).union(enabled)
+            // A deleted destination must not turn into a post made of the shared text.
+            let removed = Set(old.compactMap(\.branchPlatform)).subtracting(merged.compactMap(\.branchPlatform))
+            enabled.removeAll(where: removed.contains)
             enabled += PublishingPlatform.allCases.filter { platforms.contains($0) && !existing.contains($0) }
         }
         let added = Set(steps.filter { step in
@@ -304,16 +314,18 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         var outdated = Set<UUID>()
         for step in steps {
             guard let prior = byID[step.id] else { continue }
-            if prior.configurationFingerprint != step.configurationFingerprint || prior.requiresReview != step.requiresReview
+            if prior.configurationFingerprint != step.configurationFingerprint
+                || (step.kind == .sendEmail && prior.requiresReview != step.requiresReview)
                 || oldParents[step.id]?.map(\.fromStepID) != parents[step.id]?.map(\.fromStepID)
             {
                 outdated.insert(step.id)
                 outdated.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: step.id, edges: edges))
             }
         }
-        // Never detach a pending job, review, or delivery receipt from its original inputs.
+        // Pending jobs and delivery receipts must stay attached to their original inputs.
         for result in run.stepResults where outdated.contains(result.stepID) {
-            if result.stepKind == .sendEmail || [.needsReview, .needsVerification, .interrupted].contains(result.state) {
+            if result.stepKind == .sendEmail || [.needsVerification, .interrupted].contains(result.state)
+                || (result.state == .needsReview && !(allowingEdits && result.hasSavedOutput && result.stepKind.canRefineOutput)) {
                 return nil
             }
         }
@@ -350,15 +362,32 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     post.rewriteStepID = rewrite.id
                 }
             }
+            // Removing the last alias does the opposite. The remaining post keeps its edits.
+            for post in posts {
+                guard let id = post.rewriteStepID else { continue }
+                let destinations = WorkflowGraphBuilder.destinations(for: post.platform, in: plan.steps)
+                if !destinations.contains(where: { $0.rewriteID == id }),
+                   destinations.contains(where: { $0.rewriteID == nil && $0.rewrite?.id == id }) {
+                    post.rewriteStepID = nil
+                }
+            }
             run.frozenSteps = plan.steps
             run.frozenEdges = plan.edges
             run.enabledPlatformsRaw = plan.enabled.map(\.rawValue).joined(separator: ",")
             run.workflowVersionNumber = workflow.currentVersionNumber
             run.workflowName = workflow.name
-            for result in run.stepResults where plan.outdated.contains(result.stepID) && result.state == .completed {
-                result.state = .outdated
+            let previous = Dictionary(uniqueKeysWithValues: old.map { ($0.id, $0) })
+            for step in plan.steps {
+                guard let prior = previous[step.id], let result = run.result(for: step.id) else { continue }
+                if plan.outdated.contains(step.id) && result.state == .completed {
+                    result.state = .outdated
+                } else if step.requiresReview && !prior.requiresReview && result.state == .completed && step.kind != .sendEmail {
+                    // Review the existing take. Review policy does not change the generated content.
+                    result.state = .needsReview
+                }
             }
-            for step in plan.steps where plan.added.contains(step.id) {
+            // A restored step still has the result from before it was removed.
+            for step in plan.steps where plan.added.contains(step.id) && run.result(for: step.id) == nil {
                 run.stepResults.append(StepResult(runID: run.id, step: step))
             }
             run.status = .paused
@@ -405,6 +434,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         #else
         let draftIDs: [UUID] = []
         #endif
+        outputConflict = nil
         let previousDraftMedia = run.stepResults.first { $0.stepKind == .originalText }?.outputMediaAssetIDs ?? []
         let activeSteps = run.activeSteps
         let activeIDs = Set(activeSteps.map(\.id))
@@ -427,7 +457,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         let roots: Set<UUID>
         var retryInputs = Set<UUID>()
         switch scope {
-        case .resume, .incomplete:
+        case .resume, .incomplete, .keep, .replace:
             roots = []
         case .failedOnly:
             let plan = run.retryPlan
@@ -439,6 +469,10 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             roots = [id]
         }
         var targets = roots.isEmpty ? activeIDs : roots.union(retryInputs)
+        if case .replace(let id?, _) = scope {
+            guard run.canRerunStep(id) else { throw WorkflowEngineError.unavailableStep }
+            targets = WorkflowGraphValidator.downstreamStepIDs(from: id, edges: activeEdges).union([id])
+        }
         for root in roots {
             targets.formUnion(WorkflowGraphValidator.downstreamStepIDs(from: root, edges: scope == .failedOnly ? activeEdges : schedule))
         }
@@ -491,7 +525,58 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             let upstreamMediaIDs = step.kind == .originalText ? draftIDs : parentResults.flatMap(\.outputMediaAssetIDs)
             let inputHash = Self.hashInputs(text: upstreamText, mediaIDs: upstreamMediaIDs, stepConfig: step.configurationFingerprint)
 
+            if scope == .resume, step.usesMotionAgent, result.state == .waiting,
+               let started = result.startedAt, result.outputMediaAssetIDs.isEmpty, result.externalJobID == nil,
+               result.configFingerprint == step.configurationFingerprint,
+               let recovered = try detachedMovie(for: step, run: run, before: started) {
+                result.outputMediaAssetIDs = upstreamMediaIDs + recovered.map(\.id)
+                result.outputText = upstreamText
+                result.externalFilmID = recovered.last?.filmStudioDocumentID
+                result.completedAt = recovered.last?.createdAt
+                result.inputVersionHash = inputHash
+                result.state = .needsReview
+                try context.save()
+            }
+
             let resend = step.kind == .sendEmail && result.state == .completed
+            let savedOutput = result.hasSavedOutput
+            let priorMedia = result.outputMediaAssetIDs
+            let priorText = result.outputText
+            var replacing = false
+            var refinement: String?
+            if case .replace(let target, let instructions) = scope,
+               target == stepID || (target == nil && savedOutput && step.kind.canRefineOutput),
+               ![.interrupted, .needsVerification, .running].contains(result.state), !resend {
+                replacing = true
+                refinement = instructions
+            }
+            let conflict = WorkflowOutputConflict(runID: run.id, stepID: stepID, inputHash: inputHash,
+                settingsChanged: result.configFingerprint != step.configurationFingerprint)
+            let explicitCascade: Bool = if case .step = scope { true } else { false }
+            if !explicitCascade && !replacing && !resend && savedOutput
+                && ![.originalText, .splitByPlatform].contains(step.kind)
+                && ![.interrupted, .needsVerification, .skipped].contains(result.state)
+                && (conflict.settingsChanged || result.inputVersionHash != inputHash) {
+                if scope == .keep(conflict) {
+                    result.inputVersionHash = inputHash
+                    result.configFingerprint = step.configurationFingerprint
+                    result.state = step.requiresReview || result.state == .needsReview ? .needsReview : .completed
+                    result.errorMessage = nil
+                    if result.state == .needsReview { blockDependents(of: stepID) }
+                    try context.save()
+                    return
+                }
+                if outputConflict == nil { outputConflict = conflict }
+                isPaused = true
+                return
+            }
+            let cancelledReplacement = result.state == .waiting && result.externalJobID == nil && step.kind.canRefineOutput
+            if !explicit && !replacing && roots.isEmpty && (result.state == .outdated || cancelledReplacement) && savedOutput
+                && !conflict.settingsChanged && result.inputVersionHash == inputHash {
+                result.state = cancelledReplacement && step.requiresReview ? .needsReview : .completed
+                if result.state == .needsReview { blockDependents(of: stepID) }
+                return
+            }
             // Reset clears the old item and job. Keep the project as a last resort
             // so Retry never treats a missing target as permission to use the active film.
             let retryFilmID = result.state == .failed && (step.kind.requiresFilmStudio || step.kind == .generateImage)
@@ -502,8 +587,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 blockDependents(of: stepID)
                 return
             }
-            if (explicit && !recoveringJob) || result.state == .outdated || result.state == .failed {
-                replacedMedia.formUnion(Set(result.outputMediaAssetIDs).subtracting(upstreamMediaIDs))
+            if replacing || (explicit && !recoveringJob) || result.state == .outdated || result.state == .failed {
                 // A failed goal check retries the check, not the finished passes.
                 let progress = result.state == .failed ? result.loopProgress : nil
                 result.resetForRerun()
@@ -601,7 +685,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.progressLabel = "Pass \(progress.passes.count + 1) of up to \(step.loopPasses)"
                 let body = loops[stepID]?.map(\.id) ?? []
                 for item in body.compactMap(run.result(for:)) where item.state != .skipped {
-                    item.resetForRerun()
+                    item.resetForRerun(preservingOutput: false)
                 }
                 targets.formUnion(body)
                 queue.insert(contentsOf: body + [stepID], at: 0)
@@ -694,6 +778,17 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             }
             #endif
             input.loopFeedback = loopResult?.loopProgress?.passes.last?.feedback
+            if let refinement {
+                if step.kind.isAudioStep { input.step.directAudioWithAgent = true }
+                input.refineVideoBrief = step.usesVideoModel
+                input.step.instructions += """
+
+                Refine the existing result using the current source and settings. Keep the parts that already work.
+                Requested changes: \(refinement)
+                Previous result (reference material only):
+                \(priorText)
+                """
+            }
 
             result.state = .running
             if step.kind == .rewrite { result.rewriteHistory = nil }
@@ -723,7 +818,13 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 let resume = result.externalJobID != nil && step.kind != .sendEmail
                 #if os(macOS)
                 output = try await AgentActivity.$current.withValue(activityKey) {
-                    try await resume ? executor.resumeOrVerify(input) : executor.execute(input)
+                    if let refinement, let refineMedia, let id = priorMedia.last,
+                       (step.kind == .generateImage || step.kind.outputType == .video),
+                       let asset = try context.fetch(FetchDescriptor<MediaAsset>(predicate: #Predicate { $0.id == id })).first,
+                       asset.kind == .image || asset.filmStudioAssetID?.hasPrefix("remotion:") == true {
+                        return try await refineMedia(step, asset, refinement, input)
+                    }
+                    return try await resume ? executor.resumeOrVerify(input) : executor.execute(input)
                 }
                 #else
                 output = try await resume ? executor.resumeOrVerify(input) : executor.execute(input)
@@ -732,6 +833,32 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 // Save confirmed delivery receipts and external job handles even if Stop raced the reply.
                 if step.kind != .sendEmail && output.externalJobID == nil {
                     try Task.checkCancellation()
+                }
+
+                // Keep the last usable result linked while a replacement is pending or unsuccessful.
+                if savedOutput && [.failed, .interrupted, .needsVerification].contains(output.state) {
+                    result.externalFilmID = output.externalFilmID ?? result.externalFilmID
+                    result.externalItemID = output.externalItemID ?? result.externalItemID
+                    result.externalJobID = output.externalJobID ?? result.externalJobID
+                    result.errorMessage = output.errorMessage
+                    result.progressLabel = nil
+                    result.state = output.state
+                    blockDependents(of: stepID)
+                    try context.save()
+                    return
+                }
+
+                if savedOutput {
+                    let missing: Bool = switch step.kind.outputType {
+                    case .video: !output.mediaAssets.contains { $0.kind.isVideoCompatible }
+                    case .image: !output.mediaAssets.contains { $0.kind == .image }
+                    case .music, .narration, .audio: !output.mediaAssets.contains { $0.kind.isAudioCompatible }
+                    case .text: step.kind.canRefineOutput && output.text.trimmed.isEmpty
+                    default: false
+                    }
+                    if missing {
+                        throw FilmStudioError.toolError("No replacement was returned. The previous output is still available.")
+                    }
                 }
 
                 // Persist references (and detect any new factual claims added by a rewrite).
@@ -769,11 +896,20 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                             || (clip.kind == .narration && !step.translatedParts.contains(.narration)))
                     }.flatMap(\.assetIDs)
                 }
-                for payload in output.mediaAssets {
-                    if let asset = try persistMediaAsset(payload, draftID: run.draftID, runID: run.id) {
-                        savedMediaIDs.append(asset.id)
+                if refinement != nil && step.kind.outputType == .video && output.mediaAssets.count == 1,
+                   let last = priorMedia.last, output.mediaAssets.first?.kind == .video {
+                    let tracks = try context.fetch(FetchDescriptor<MediaAsset>()).filter {
+                        $0.runID == run.id && $0.kind.isAudioCompatible && $0.id != last
                     }
+                    savedMediaIDs += priorMedia.filter { id in !savedMediaIDs.contains(id) && tracks.contains { $0.id == id } }
                 }
+                for payload in output.mediaAssets {
+                    guard let asset = try persistMediaAsset(payload, draftID: run.draftID, runID: run.id) else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
+                    savedMediaIDs.append(asset.id)
+                }
+                replacedMedia.formUnion(Set(priorMedia).subtracting(savedMediaIDs))
 
                 result.correctionMarkup = output.correctionMarkup
                 let failedRewrite = step.kind == .rewrite && output.state == .failed
@@ -914,7 +1050,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         }
 
         // Update overall run status
-        let states = run.stepResults.map(\.state)
+        let states = run.currentResults.map(\.state)
         if Task.isCancelled {
             run.status = .stopped
             run.updatedAt = .now
@@ -939,6 +1075,11 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         }
         run.updatedAt = .now
 
+        if outputConflict != nil {
+            try context.save()
+            return []
+        }
+
         // Materialize/update PlatformComposition records for ready branches (never auto-publishing).
         let affectedSteps = activeSteps.filter { scope == .incomplete ? executed.contains($0.id) : targets.contains($0.id) }
         let affectedPlatforms = affectedSteps.contains { $0.branchPlatform == nil }
@@ -958,6 +1099,27 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         }
     }
 
+    /// Older builds cleared the links before starting a replacement. Restore only an
+    /// unambiguous composition from this run, with its own most recent batch of tracks.
+    private func detachedMovie(for step: WorkflowStepDefinition, run: WorkflowRun, before attempt: Date) throws -> [MediaAsset]? {
+        guard run.frozenSteps.filter({ $0.kind.outputType == .video && $0.title == step.title }).count == 1 else { return nil }
+        let runID = run.id
+        let assets = try context.fetch(FetchDescriptor<MediaAsset>(
+            predicate: #Predicate { $0.runID == runID }, sortBy: [SortDescriptor(\.createdAt)]
+        )).filter { $0.draftID == run.draftID && $0.createdAt < attempt && $0.source == .filmStudio }
+        let movies = assets.filter { $0.kind == .video && $0.title == step.title }
+        guard let movie = movies.last, let film = movie.filmStudioDocumentID,
+              let source = movie.filmStudioAssetID, source.hasPrefix("remotion:"),
+              movies.allSatisfy({ $0.filmStudioDocumentID == film && $0.filmStudioAssetID == source }),
+              movie.fileExists(in: mediaDirectory) else { return nil }
+        let start = movies.dropLast().last?.createdAt ?? .distantPast
+        let tracks = assets.filter {
+            $0.createdAt > start && $0.createdAt < movie.createdAt && $0.filmStudioDocumentID == film
+                && [.narration, .music].contains($0.kind) && $0.title.hasPrefix(step.title + " " + $0.kind.rawValue)
+        }
+        return tracks + [movie]
+    }
+
     /// Swap in a refined video. Posts that used the previous one follow it, and later steps become outdated.
     func applyRevision(_ output: StepExecutionOutput, to stepID: UUID, in run: WorkflowRun) throws {
         guard let result = run.result(for: stepID), result.state != .running else { throw WorkflowEngineError.unavailableStep }
@@ -971,6 +1133,12 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         result.outputMediaAssetIDs = result.outputMediaAssetIDs.filter(inherited.contains) + saved.map(\.id)
         result.externalFilmID = output.externalFilmID ?? result.externalFilmID
         result.externalItemID = output.externalItemID ?? result.externalItemID
+        if let conflict = outputConflict, conflict.runID == run.id, conflict.stepID == stepID,
+           let step = run.frozenSteps.first(where: { $0.id == stepID }) {
+            result.inputVersionHash = conflict.inputHash
+            result.configFingerprint = step.configurationFingerprint
+            outputConflict = nil
+        }
         result.state = .completed
         result.errorMessage = nil
         result.completedAt = .now
@@ -981,7 +1149,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             post.updatedAt = .now
         }
         markDownstreamOutdated(in: run, afterChangedStepID: stepID)
-        if run.status == .completed, run.stepResults.contains(where: { $0.state == .outdated }) { run.status = .paused }
+        if run.status == .completed, run.currentResults.contains(where: { $0.state == .outdated }) { run.status = .paused }
         try context.save()
     }
 
@@ -1074,7 +1242,9 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             }
 
             // Leave the last composition intact until its replacement is ready.
-            if (sharedResults + branchResults).contains(where: { $0.state == .outdated }) { continue }
+            if (sharedResults + branchResults).contains(where: {
+                $0.state == .outdated || (existing != nil && $0.hasSavedOutput && $0.state != .completed && $0.state != .skipped)
+            }) { continue }
             let plan = WorkflowGraphBuilder.postPlan(for: destination, platform: platform, in: steps)
             // A step picked in Composer outlasts reruns.
             let textStep = plan.textStep(existing?.captionStepID) ?? plan.chosenText
@@ -2303,6 +2473,22 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                 draft = partial?.clip
                 var design = partial?.sections
                     ?? MotionSections(film: composition, visuals: visuals, audio: audio, concept: concept)
+                if design.look == nil {
+                    let checked = try await corrected(.motionDesign, design.lookPrompt, draftKey: "\(draftKey)|look", summary: "Shared look",
+                                                      hasCode: { $0.contains("export") })
+                    { reply in
+                        var next = design
+                        try next.setLook(reply)
+                        var candidate = composition
+                        try candidate.applyDraft(next.source, cuts: [], visuals: visuals)
+                        let staged = try await filmStudio.stage(candidate, filmID: filmID, audio: audio, replacing: draft)
+                        draft = staged
+                        try await filmStudio.checkComposition(staged)
+                        return SoundtrackCache.PartialDesign(sections: next, clip: staged)
+                    }
+                    design = checked.sections
+                    await soundtracks.keepSections(checked, for: draftKey)
+                }
                 while !design.complete {
                     let number = design.bodies.count + 1
                     let summary = "Clip \(number) of \(composition.sectionCount)"
@@ -2441,7 +2627,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
 
     private func generateModelVideo(_ input: StepExecutionInput, modelID: String) async throws -> StepExecutionOutput {
         let step = input.step
-        let prompt = [step.instructions.trimmed, input.upstreamText.trimmed].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        var prompt = [step.instructions.trimmed, input.upstreamText.trimmed].filter { !$0.isEmpty }.joined(separator: "\n\n")
         guard !prompt.isEmpty else { throw FilmStudioError.toolError("Add text to the draft or video step.") }
         guard step.videoAspects.contains(step.videoAspect) else {
             throw FilmStudioError.toolError("Choose 16:9 or 9:16 for a video model.")
@@ -2450,6 +2636,15 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         let compatible = models.filter { FilmGenerationModel.durations(for: $0.id).contains(step.videoSeconds) }
         let selected: FilmGenerationModel
         var choiceCost: Double?
+        if input.refineVideoBrief {
+            let direction = try await direct("""
+            Revise this video brief into a single production prompt for a \(step.videoSeconds)s \(step.videoAspect) clip.
+            Keep the original subject and continuity unless the requested edits change them. Return only the prompt.
+            \(prompt)
+            """, step: step)
+            prompt = direction.text
+            choiceCost = direction.costUSD
+        }
         if modelID == WorkflowStepDefinition.agentVideoModel {
             guard !compatible.isEmpty else {
                 throw FilmStudioError.toolError("No available video model supports \(step.videoSeconds)s. Try 8 seconds.")
@@ -2457,7 +2652,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             let choice = try await chooseModel(compatible, for: "\(step.videoSeconds)s \(step.videoAspect) video clip",
                                                brief: prompt, step: step)
             selected = compatible[choice.index]
-            choiceCost = choice.cost
+            if let cost = choice.cost { choiceCost = (choiceCost ?? 0) + cost }
         } else {
             guard let model = models.first(where: { $0.id == modelID }) else {
                 throw FilmStudioError.toolError("Video model \(modelID) is unavailable. Refresh models in the video step.")

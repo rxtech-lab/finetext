@@ -37,7 +37,7 @@ struct GenerationNotice: Equatable, Sendable {
     case .failed: title = "Flow failed"
     case .idle, .running, .stopped: return nil
     }
-    let failure = run.stepResults.first { [.failed, .interrupted, .needsVerification].contains($0.state) }?.errorMessage
+    let failure = run.currentResults.first { [.failed, .interrupted, .needsVerification].contains($0.state) }?.errorMessage
     self.init(id: run.id, draftID: run.draftID, title: title, body: Self.lines(
       "\(run.workflowName) · \(run.completedStepCount) of \(run.totalActiveStepCount) steps complete",
       error?.localizedDescription ?? failure))

@@ -1130,7 +1130,7 @@ extension AgentToolCall {
         let payload: [String: Any] = [
           "completed": run?.status == .completed,
           "status": run?.status.rawValue ?? "unavailable",
-          "video_steps": run?.stepResults.filter { $0.stepKind.outputType == .video }.map { result in
+          "video_steps": run?.currentResults.filter { $0.stepKind.outputType == .video }.map { result in
             ["step_id": result.stepID.uuidString, "platform": result.branchPlatformRaw ?? "shared",
              "state": result.state.rawValue, "model": result.modelID ?? "", "error": result.errorMessage ?? ""]
           } ?? [],
@@ -1140,7 +1140,7 @@ extension AgentToolCall {
           "total_steps": run?.totalActiveStepCount ?? 0,
           "compositions": comps.map { compositionSummary($0, studio: studio) },
           "updated_drafts": changes.map { ["draft_id": $0.draftID.uuidString, "title": $0.draftTitle, "version": $0.version ?? 0] },
-          "failed_steps": run?.stepResults.filter { $0.state == .failed }.map {
+          "failed_steps": run?.currentResults.filter { $0.state == .failed }.map {
             ["kind": $0.stepKindRaw, "error": $0.errorMessage ?? ""]
           } ?? [],
         ]
@@ -1478,7 +1478,7 @@ extension AgentToolCall {
     "items": .object([
       "type": .string("object"),
       "properties": .object([
-        "id": .object(["type": .string("string"), "description": .string("Keep the id from list_flows when updating an existing step to preserve its selected text or image model.")]),
+        "id": .object(["type": .string("string"), "description": .string("Always send the id from list_flows for a step that already exists. Its settings, results and videos from earlier runs stay attached to that id. Omit it only for a new step.")]),
         "kind": .object(["type": .string("string"), "enum": stepKindEnum]),
         "title": .object(["type": .string("string")]),
         "branch_platform": .object(["type": .string("string"), "enum": flowPlatformEnum]),
@@ -1544,7 +1544,7 @@ extension AgentToolCall {
     var sharedOrder = 0
     var branchOrders: [PublishingPlatform: Int] = [:]
     var parsed: [WorkflowStepDefinition] = []
-    var edited: [UUID: UUID] = [:]
+    var claimed = Set<UUID>()
     var loopCounts: [UUID: Int] = [:]
     var assignments: [UUID: String] = [:]
 
@@ -1573,7 +1573,7 @@ extension AgentToolCall {
       let duration = item["duration_seconds"]?.numberValue.flatMap { Int(exactly: $0) }
       if item["duration_seconds"] != nil && duration == nil { throw ToolMessageError("Use whole seconds.") }
       let previousID = item["id"]?.stringValue.flatMap(UUID.init(uuidString:))
-      let existing = previous.first { $0.id == previousID && $0.kind == kind }
+      let (existing, stepID) = previous.identity(for: previousID, kind: kind, claimed: &claimed)
       let motion = item["agent_motion"]?.boolValue == true
       if motion && (kind != .generateVideo || videoModel != nil || item["film_studio_mode"] != nil) {
         throw ToolMessageError("Use agent_motion only for a video without a template or video model.")
@@ -1590,6 +1590,7 @@ extension AgentToolCall {
       let preserveModel = kind != .generateVideo || (length == .auto && existing?.videoLength == .auto) || (motion && existing?.usesMotionAgent == true)
         || (videoModel == WorkflowStepDefinition.agentVideoModel && existing?.videoModelID == videoModel)
       var step = WorkflowStepDefinition(
+        id: stepID,
         kind: kind,
         title: item["title"]?.stringValue,
         branchPlatform: branch,
@@ -1724,7 +1725,6 @@ extension AgentToolCall {
         step.loopLimit = item["loop_max_passes"]?.numberValue.flatMap { Int(exactly: $0) } ?? existing?.loopLimit
         step.loopGoal = item["loop_goal"]?.stringValue?.trimmed ?? existing?.loopGoal
       }
-      if let existing { edited[existing.id] = step.id }
       if let count = item["loop_steps"] {
         guard kind == .loop, let count = count.numberValue.flatMap({ Int(exactly: $0) }), count > 0 else {
           throw ToolMessageError("Set loop_steps on a loop to the number of steps directly before it that repeat.")
@@ -1733,7 +1733,6 @@ extension AgentToolCall {
       }
       parsed.append(step)
     }
-    parsed.replacePostSources(edited)
     try FlowPlatform.route(assignments, in: &parsed)
     for index in parsed.indices {
       guard let count = loopCounts[parsed[index].id] else { continue }
@@ -1746,7 +1745,9 @@ extension AgentToolCall {
       for idx in parsed.indices where parsed[idx].branchPlatform == nil {
         parsed[idx].orderIndex += 1
       }
-      parsed.insert(WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0), at: 0)
+      let source = previous.first { $0.kind == .originalText && $0.branchPlatform == nil }
+      let (_, id) = previous.identity(for: source?.id, kind: .originalText, claimed: &claimed)
+      parsed.insert(WorkflowStepDefinition(id: id, kind: .originalText, title: "Original text", orderIndex: 0), at: 0)
     }
     if let split = parsed.firstIndex(where: { $0.kind == .splitByPlatform }) {
       for platform in parsed.compactMap(\.branchPlatform) where !parsed[split].splitPlatforms.contains(platform) {

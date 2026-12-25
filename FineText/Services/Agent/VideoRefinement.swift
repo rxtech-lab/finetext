@@ -406,7 +406,7 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
         studio.reloadAll()
         studio.showOverlay("Updated \(step.title)", symbol: "checkmark.circle")
         notify(.video)
-        let outdated = run.stepResults.filter { $0.state == .outdated }.map(\.stepKind.title)
+        let outdated = run.currentResults.filter { $0.state == .outdated }.map(\.stepKind.title)
         let duration = VideoLength.formatted(film.seconds)
         return "Rendered the updated video (\(duration))." + (outdated.isEmpty ? "" : " Rerun \(outdated.joined(separator: ", ")).")
       } catch {

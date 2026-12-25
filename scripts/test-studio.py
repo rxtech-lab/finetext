@@ -163,6 +163,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'scripts/tests/VideoTranslationTests.swift',
         'scripts/tests/MotionDesignTests.swift',
         'scripts/tests/SoundtrackTests.swift',
+        'scripts/tests/FilmLockTests.swift',
         'scripts/tests/PostContentTests.swift',
         'scripts/tests/FlowExplainerTests.swift',
         'scripts/tests/GenerationNoticeTests.swift',

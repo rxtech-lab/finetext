@@ -6,6 +6,7 @@ extension StudioWorkflowTests {
     precondition(FineTextSession.current == .empty)
     try verifyAgentBranchRouting()
     try verifyLocalizedPostParts()
+    try await verifyAgentEditKeepsVideos(in: directory)
     let preferences = Preferences()
     let platform = CustomPlatform(name: "Bulletin", instruction: "Keep the date", folder: " Work / News ",
                                   tone: .friendly, characterLimit: 300, variants: [.init(name: "Digest")])
@@ -64,6 +65,57 @@ extension StudioWorkflowTests {
       } catch is FlowPlatform.InvalidDestination {}
     }
     print("PASS: agent flow aliases, per-post translation, saved custom presets and independent compositions")
+  }
+
+  /// An agent edit used to give every step a new ID, so finished videos disappeared from the flow.
+  @MainActor static func verifyAgentEditKeepsVideos(in directory: URL) async throws {
+    @MainActor final class Executor: WorkflowStepExecutor {
+      var calls = 0
+      func execute(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
+        calls += 1
+        let movie = GeneratedMediaPayload(kind: .video, title: input.step.title, sourceURL: nil, rawData: Data("movie".utf8),
+          fileExtension: "mp4", mimeType: "video/mp4", source: .filmStudio, durationSeconds: 10,
+          filmStudioDocumentID: "film", filmStudioAssetID: "remotion:take")
+        return StepExecutionOutput(text: input.upstreamText, mediaAssets: [movie], externalFilmID: "film")
+      }
+      func resumeOrVerify(_ input: StepExecutionInput) async throws -> StepExecutionOutput { preconditionFailure("No job") }
+    }
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "agent-edit.store"))
+    defer { withExtendedLifetime(store) {} }
+    let context = store.container.mainContext
+    let executor = Executor()
+    let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: directory)
+    let steps = [WorkflowStepDefinition(kind: .originalText), WorkflowStepDefinition(kind: .generateVideo, title: "Film", orderIndex: 1)]
+    let flow = Workflow(name: "Agent edit")
+    let draft = ContentDraft(originalText: "Article", workflowID: flow.id)
+    context.insert(flow)
+    context.insert(draft)
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, steps: steps))
+    flow.currentVersionNumber = 1
+    let run = try engine.createRun(for: draft, workflow: flow, baseSteps: steps)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let videos = run.result(for: steps[1].id)!.outputMediaAssetIDs
+    precondition(videos.count == 1 && executor.calls == 1)
+
+    var claimed = Set<UUID>()
+    var edited = steps.map { step in
+      let match = steps.identity(for: step.id, kind: step.kind, claimed: &claimed)
+      precondition(match.existing == step && match.id == step.id)
+      return WorkflowStepDefinition(id: match.id, kind: step.kind, title: step.title, orderIndex: step.orderIndex)
+    }
+    let copy = steps.identity(for: steps[1].id, kind: .generateVideo, claimed: &claimed)
+    precondition(copy.existing == steps[1] && copy.id != steps[1].id, "A repeated ID is a new step with the same settings")
+    let changed = steps.identity(for: steps[1].id, kind: .rewrite, claimed: &claimed)
+    precondition(changed.existing == nil && changed.id != steps[1].id, "A video result cannot belong to a rewrite")
+    precondition(steps.identity(for: nil, kind: .generateVideo, claimed: &claimed).existing == nil)
+
+    edited.append(WorkflowStepDefinition(kind: .generateVideo, title: "Second film", orderIndex: 2))
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 2, steps: edited))
+    flow.currentVersionNumber = 2
+    try engine.extendRun(run, draft: draft, workflow: flow)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .incomplete)
+    precondition(executor.calls == 2 && run.result(for: edited[1].id)?.outputMediaAssetIDs == videos)
+    print("PASS: agent flow edits keep step IDs, finished videos and run results")
   }
 
   static func verifyAgentBranchRouting() throws {

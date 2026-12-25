@@ -160,6 +160,19 @@ enum MotionDesignTests {
     let frames = film.reviewFrames(in: files)
     precondition(frames.contains(3 * 1260 + 1230) && frames == Set(frames).sorted() && frames.count == 60)
     precondition(frames.allSatisfy { (0..<12600).contains($0) })
+    // Every join is reviewed from both sides, also in the longest films with the fewest samples per clip.
+    step.durationSeconds = 1800
+    let long = try FilmStudioComposition(step: step, text: "Two people and a laptop")
+    precondition(long.sectionCount == 24)
+    for film in [film, long] {
+      let frames = film.reviewFrames(in: files)
+      precondition(frames == Set(frames).sorted() && frames.count <= 72)
+      for index in 1..<film.sectionCount {
+        let join = film.sectionSeconds(index).lowerBound * film.fps
+        precondition(frames.contains(join - 1) && frames.contains(join))
+      }
+    }
+    precondition(film.joinChecks.contains("They join at 42s, 84s,"))
     print("PASS: SVG depth guidance and bounded local-to-global frame sampling")
   }
 
@@ -352,13 +365,33 @@ enum MotionDesignTests {
     step.renderSettings = FilmRenderSettings(shortEdge: 720, fps: 24)
     var film = try FilmStudioComposition(step: step, text: "Seven minute export")
     var design = MotionSections(film: film, visuals: [], audio: [], concept: nil)
+    try design.setLook(look)
+    // The shared components render on their own before there is a clip.
+    try film.applyDraft(design.source, cuts: [], visuals: [])
+    var clip = try await client.stage(film, filmID: nil)
+    try await client.checkComposition(clip)
     for number in 1...film.sectionCount {
       let color = String(format: "#%02x3456", 20 * number)
-      try design.append(clipBody(number).replacingOccurrences(of: "#123456", with: color))
+      try design.append(sharedBody(number, corner: color))
     }
     try film.applyDraft(design.source, cuts: [], visuals: [])
-    let clip = try await client.stage(film, filmID: nil)
+    clip = try await client.stage(film, filmID: nil, replacing: clip)
     try await client.checkComposition(clip, frames: 9072..<10080)
+    // The subject and backdrop carry on across a join, while the clip itself changes.
+    let join = film.sectionSeconds(1).lowerBound * film.fps
+    let sides = try await client.frames(of: clip, fps: film.fps, count: 2, numbers: [join - 1, join])
+    precondition(sides.count == 2)
+    func color(_ frame: FilmFrame, _ x: Double, _ y: Double) -> [Double] {
+      let image = NSBitmapImageRep(cgImage: frame.image)
+      let pixel = image.colorAt(x: Int(x * Double(frame.image.width)), y: Int(y * Double(frame.image.height)))!.usingColorSpace(.sRGB)!
+      return [pixel.redComponent, pixel.greenComponent, pixel.blueComponent]
+    }
+    func distance(_ x: Double, _ y: Double) -> Double {
+      zip(color(sides[0], x, y), color(sides[1], x, y)).map { abs($0 - $1) }.max()!
+    }
+    precondition(distance(0.5, 0.5) < 0.02 && distance(0.9, 0.9) < 0.02, "The subject or backdrop jumps at a join")
+    precondition(distance(0.03, 0.05) > 0.05, "Both frames show the same clip")
+    precondition(color(sides[1], 0.5, 0.5)[0] > 0.9 && color(sides[1], 0.9, 0.9)[0] < 0.5, "The shared subject is missing")
     let turn = VideoRenderTurn()
     try turn.submit {
       let output = try await client.renderSequence(video: clip, audio: [], title: "Long export test")
@@ -388,6 +421,76 @@ enum MotionDesignTests {
     """
   }
 
+  /// The file every clip of a long film imports.
+  static let look = """
+    ```tsx
+    export const palette = {background: '#101828', ink: '#ffffff', courier: '#ff8844'};
+    export const fonts = {title: {fontFamily: "'Helvetica Neue', sans-serif", fontSize: 64, fontWeight: 700}};
+    export const Backdrop = () => {
+      const frame = useCurrentFrame();
+      const drift = interpolate(frame, [0, 10080], [0, 200], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'});
+      return <AbsoluteFill style={{backgroundColor: palette.background}}>
+        <div style={{position: 'absolute', left: drift, top: 300, width: 40, height: 40, backgroundColor: palette.ink}} />
+      </AbsoluteFill>;
+    };
+    // Courier: 200 x 200 at scale 1.
+    export const Courier = ({x = 640, y = 360, scale = 1}: {x?: number; y?: number; scale?: number}) =>
+      <div style={{position: 'absolute', left: x - 100 * scale, top: y - 100 * scale, width: 200 * scale, height: 200 * scale, backgroundColor: palette.courier}} />;
+    ```
+    """
+
+  static func sharedBody(_ number: Int, corner: String = "#123456") -> String {
+    """
+    // Chapter \(number)
+    const frame = useCurrentFrame();
+    return <AbsoluteFill><div style={{position:'absolute',left:0,top:0,width:80,height:80,backgroundColor:'\(corner)'}}>Chapter \(number)</div><Courier /><div style={{position:'absolute',left:100,top:frame%2,color:palette.ink}}>\(number)</div></AbsoluteFill>;
+    """
+  }
+
+  /// Clips are drawn in separate requests, so each one gets the shared file and the clip before it.
+  private static func verifyContinuity(_ film: FilmStudioComposition) throws {
+    var design = MotionSections(film: film, visuals: [], audio: [], concept: "Paper city")
+    precondition(design.lookPrompt.contains("Topic 01") && design.lookPrompt.contains("Topic 10") && design.lookPrompt.contains("Paper city"))
+    func rejects(_ reason: String, _ change: (inout MotionSections) throws -> Void) {
+      var copy = design
+      do {
+        try change(&copy)
+        preconditionFailure("Accepted: \(reason)")
+      } catch FilmStudioError.invalidComposition(let problem) {
+        precondition(problem.contains(reason), problem)
+        precondition(copy.look == design.look && copy.bodies == design.bodies)
+      } catch { preconditionFailure("\(error)") }
+    }
+    rejects("Backdrop") { try $0.setLook(look.replacingOccurrences(of: "const Backdrop", with: "const Sky")) }
+    rejects("Sequence is already in use") { try $0.setLook(look.replacingOccurrences(of: "const Courier", with: "const Sequence")) }
+    rejects("without imports") { try $0.setLook("import React from 'react';\n" + look.replacingOccurrences(of: "```tsx\n", with: "```tsx\nimport React from 'react';\n")) }
+
+    try design.setLook(look)
+    let sheet = MotionFiles(design.source)
+    precondition(sheet.paths == [MotionFiles.entry, MotionSections.lookPath])
+    precondition(sheet.sources[MotionFiles.entry]!.contains("<Backdrop />\n  <Courier />"))
+    precondition(design.prompt.contains("This clip opens the film") && design.prompt.contains("courier: '#ff8844'"))
+
+    rejects("shared palette") { try $0.append(clipBody(1)) }
+    rejects("transparent") { try $0.append(sharedBody(1).replacingOccurrences(of: "<AbsoluteFill>", with: "<AbsoluteFill style={{backgroundColor:palette.ink}}>")) }
+    rejects("transparent") { try $0.append(sharedBody(1).replacingOccurrences(of: "<Courier />", with: "<Backdrop /><Courier />")) }
+    for number in 1...film.sectionCount {
+      try design.append(sharedBody(number))
+      guard !design.complete else { break }
+      // The whole previous clip, not only its first line. Older ones stay a summary.
+      precondition(design.prompt.contains(sharedBody(number)) && design.prompt.contains("final local frame 1259"))
+      precondition(number == 1 || !design.prompt.contains(sharedBody(number - 1)))
+      precondition(design.prompt.contains(number + 1 < film.sectionCount ? "Never fade out" : "This clip ends the film"))
+    }
+    let files = MotionFiles(design.source)
+    let entry = files.sources[MotionFiles.entry]!
+    precondition(entry.components(separatedBy: "<Backdrop />").count == 2 && !entry.contains("<Courier"))
+    precondition(files.sources["src/clips/Clip10.tsx"]!.contains("import {palette, fonts, Backdrop, Courier} from '../theme';"))
+    var combined = film
+    try combined.applyDraft(design.source, cuts: [], visuals: [])
+    print("PASS: shared look, backdrop and closing-pose handoff between clips")
+  }
+
   @MainActor private static func verifySections(_ model: ModelRef) async throws {
     var step = WorkflowStepDefinition(kind: .generateVideo, modelRef: model, durationSeconds: 420, aspectRatio: "16:9")
     step.agentMotion = true
@@ -395,6 +498,7 @@ enum MotionDesignTests {
     let script = (1...10).map { "Topic \(String(format: "%02d", $0))." }.joined(separator: " ")
     let film = try FilmStudioComposition(step: step, text: script)
     precondition(film.sectionCount == 10)
+    try verifyContinuity(film)
     let visuals = ["a", "b", "a"].map { FilmStudioClip(kind: .video, filmID: "film", sourceID: "video:" + $0, duration: 4) }
     var design = MotionSections(film: film, visuals: visuals, audio: [], concept: "Paper city")
     for i in 0..<10 {
@@ -425,14 +529,17 @@ enum MotionDesignTests {
       let calls = Mutex<[Int]>([])
       let reviews = Mutex(0)
       let plans = Mutex(0)
+      let looks = Mutex(0)
       let review: MotionDesigner = { session, turn, _ in
         precondition(turn.sheets.count == 7 && turn.prompt.contains("<Clip10 />"))
+        precondition(turn.prompt.contains("must play as one continuous film") && turn.prompt.contains("// @file src/theme.tsx"))
         let samples = await transport.reviewSamples
         precondition(samples.count == 1 && samples[0].count == 60)
         for i in 0..<10 {
           let span = (i * 412 / 10 * 30)..<((i + 1) * 412 / 10 * 30)
           precondition(samples[0].filter(span.contains).count == 6)
-          precondition(samples[0].contains(span.upperBound - 60), "Review the closing pose in every clip")
+          precondition(i == 0 || samples[0].contains(span.lowerBound), "Review the opening pose after every join")
+          precondition(samples[0].contains(span.upperBound - (i == 9 ? 60 : 1)), "Review the closing pose in every clip")
         }
         reviews.withLock { $0 += 1 }
         return .init(text: "Done")
@@ -443,23 +550,32 @@ enum MotionDesignTests {
           plans.withLock { $0 += 1 }
           return (#"{"concept":"Paper city","durationSeconds":412}"#, "director", nil)
         }
+        if prompt.contains("You are the art director") {
+          // A mistake in the shared file is found before any clip uses it.
+          guard looks.withLock({ $0 += 1; return $0 }) > 1 else {
+            return (look.replacingOccurrences(of: "return <AbsoluteFill", with: "const line = <path pathLength={1} />;\n  return <AbsoluteFill"), "director", nil)
+          }
+          precondition(prompt.contains("unsupported-svg-attribute: pathLength") && calls.withLock { $0.isEmpty })
+          return ("<<<<<<< SEARCH\n  const line = <path pathLength={1} />;\n=======\n>>>>>>> REPLACE", "director", nil)
+        }
+        precondition(prompt.contains("courier: '#ff8844'"), "Every clip gets the shared file")
         guard let match = prompt.firstMatch(of: /Design clip (\d+) of 10/), let number = Int(match.1) else {
           preconditionFailure("Never request a second full-length design")
         }
         let count = calls.withLock { $0.append(number); return $0.count }
         if count == 3 { throw APIError.http(0, "Disconnected") }
-        if count == 2 { return (clipBody(1), "director", nil) }
+        if count == 2 { return (sharedBody(1), "director", nil) }
         if number == 4 {
           // The renderer's error is fixed with an edit to the clip, not another complete clip.
           guard prompt.contains("Problem:") else {
-            return (clipBody(4).replacingOccurrences(of: "<div ", with: "<svg><path pathLength={1} /></svg><div "), "director", nil)
+            return (sharedBody(4).replacingOccurrences(of: "<Courier />", with: "<svg><path pathLength={1} /></svg><Courier />"), "director", nil)
           }
           precondition(prompt.contains("unsupported-svg-attribute: pathLength") && prompt.contains("<path pathLength={1} />"))
           precondition(prompt.contains("<<<<<<< SEARCH") && !prompt.contains("return the complete corrected reply"))
-          let line = "return <AbsoluteFill style={{backgroundColor:'#123456'}}><svg><path"
+          let line = "</div><svg><path"
           return ("<<<<<<< SEARCH\n\(line) pathLength={1}\n=======\n\(line)\n>>>>>>> REPLACE", "director", nil)
         }
-        return (clipBody(number), "director", 0.01)
+        return (sharedBody(number), "director", 0.01)
       }, motionDesigner: withReview ? review : nil, imageGenerator: { _, _, _ in nil })
       let input = StepExecutionInput(runID: UUID(), draftID: UUID(), originalText: script, upstreamText: script,
         step: step, upstreamReferences: [], upstreamMediaIDs: [], existingFilmID: nil, existingItemID: nil, existingJobID: nil)
@@ -473,6 +589,8 @@ enum MotionDesignTests {
       let saved = await transport.compositions["item"]?["compositionSource"]
       precondition(saved?.contains("<svg><path /></svg>") == true && saved?.contains("pathLength") == false)
       precondition(plans.withLock { $0 } == 1 && step.videoSeconds == 420)
+      precondition(looks.withLock { $0 } == 2, "A retry keeps the shared look")
+      precondition(saved?.contains("// @file src/theme.tsx") == true)
       precondition(reviews.withLock { $0 } == (withReview ? 1 : 0))
       let boundaries = (0...10).map { ($0 * 412 / 10) * 30 }
       let expected = (0..<10).map { boundaries[$0]...(boundaries[$0 + 1] - 1) }

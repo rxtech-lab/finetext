@@ -176,3 +176,12 @@ struct FlowPlatform {
     _ = try WorkflowGraphValidator.topologicalOrder(steps: steps, edges: WorkflowGraphBuilder.deriveEdges(from: steps))
   }
 }
+
+extension [WorkflowStepDefinition] {
+  /// The saved step an agent edit refers to, and the ID the edited step must use. Runs find their results and
+  /// videos by step ID, so an edited step keeps it. Sending the same ID again copies the settings to a new step.
+  func identity(for id: UUID?, kind: StepKind, claimed: inout Set<UUID>) -> (existing: WorkflowStepDefinition?, id: UUID) {
+    guard let existing = first(where: { $0.id == id && $0.kind == kind }) else { return (nil, UUID()) }
+    return (existing, claimed.insert(existing.id).inserted ? existing.id : UUID())
+  }
+}

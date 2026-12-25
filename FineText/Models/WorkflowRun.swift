@@ -78,6 +78,12 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     enabledPlatformsRaw.split(separator: ",").compactMap { PublishingPlatform(rawValue: String($0)) }
   }
 
+  /// Results of steps still in the flow. Removed steps keep theirs in case an earlier version is restored.
+  var currentResults: [StepResult] {
+    let ids = Set(activeSteps.map(\.id))
+    return stepResults.filter { ids.contains($0.stepID) }
+  }
+
   func result(for stepID: UUID) -> StepResult? {
     stepResults.first { $0.stepID == stepID }
   }
@@ -124,7 +130,7 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
   }
 
   var completedStepCount: Int {
-    stepResults.filter { $0.state == .completed }.count
+    currentResults.filter { $0.state == .completed }.count
   }
 
   var totalActiveStepCount: Int {
@@ -136,6 +142,31 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     return frozenSteps.filter { step in
       guard let platform = step.branchPlatform else { return true }
       return enabled.isEmpty || enabled.contains(platform)
+    }
+  }
+}
+
+/// A decision about a particular saved result. Keep is valid only for the
+/// inputs shown to the user, even if the flow changes while the sheet is open.
+struct WorkflowOutputConflict: Equatable, Sendable {
+  let runID: UUID
+  let stepID: UUID
+  let inputHash: String
+  let settingsChanged: Bool
+}
+
+struct WorkflowRerunRequest: Identifiable {
+  let id = UUID()
+  let run: WorkflowRun
+  var step: WorkflowStepDefinition?
+  var conflict: WorkflowOutputConflict?
+}
+
+extension StepKind {
+  var canRefineOutput: Bool {
+    switch self {
+    case .originalText, .splitByPlatform, .exportCaptions, .compose, .review, .sendEmail, .updateDraft, .loop: false
+    default: true
     }
   }
 }

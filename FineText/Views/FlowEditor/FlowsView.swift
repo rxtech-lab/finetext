@@ -144,13 +144,9 @@ struct FlowsView: View {
       set: { if !$0 { pendingSavedRerun = nil } }
     ), presenting: pendingSavedRerun) { step in
       Button(hasUnsavedChanges ? "Save & Run Entire Flow" : "Run Entire Flow", action: runEntireFlow)
-      Button("Rerun Without Edits") {
-        guard let run = editorRun else { return }
-        Task { await studio.resumeRun(run, scope: .step(step.id)) }
-      }
       Button("Cancel", role: .cancel) {}
     } message: { step in
-      Text("The draft or earlier steps changed since version \(editorRun?.workflowVersionNumber ?? 1) ran. Run the entire flow to use your changes, or rerun “\(step.displayLabel)” with its previous settings.")
+      Text("The draft or earlier steps changed since version \(editorRun?.workflowVersionNumber ?? 1) ran. Run the entire flow to use your changes to “\(step.displayLabel)”.")
     }
     .confirmationDialog(
       removalTitle,
@@ -584,7 +580,7 @@ struct FlowsView: View {
           runActions
 
           if let run = editorRun,
-             let pending = run.stepResults.first(where: { $0.state == .needsReview && $0.correctionMarkup != nil }) {
+             let pending = run.currentResults.first(where: { $0.state == .needsReview && $0.correctionMarkup != nil }) {
             Button("Review Suggestions…") { reviewing = pending }
               .buttonStyle(.borderedProminent)
               .disabled(studio.isExecutingFlow)
@@ -633,7 +629,11 @@ struct FlowsView: View {
 
   private func runEntireFlow() {
     guard !hasUnsavedChanges || saveChanges() else { return }
-    Task { await studio.runFlowForActiveDraft() }
+    if let run = editorRun {
+      studio.rerunRequest = WorkflowRerunRequest(run: run)
+    } else {
+      Task { await studio.runFlowForActiveDraft() }
+    }
   }
 
   private var hasSplit: Bool {
@@ -1182,7 +1182,7 @@ struct FlowsView: View {
   @ViewBuilder
   private func stepActionBar(_ step: WorkflowStepDefinition, result: StepResult?) -> some View {
     let chat = agentChatKey(for: step)
-    let canRerun = result.map { [.completed, .failed, .outdated].contains($0.state) } == true
+    let canRerun = result?.offersRerun == true
     if canRerun || step.isEditableVideo || chat != nil {
       Divider()
       ViewThatFits(in: .horizontal) {
@@ -1228,8 +1228,7 @@ struct FlowsView: View {
   }
 
   @ViewBuilder private func runActions(_ step: WorkflowStepDefinition) -> some View {
-    if let run = editorRun, let result = run.result(for: step.id),
-       [.completed, .failed, .outdated].contains(result.state) {
+    if let run = editorRun, let result = run.result(for: step.id), result.offersRerun {
       rerunButton(step: step, result: result, run: run)
         .buttonStyle(.bordered)
     }
@@ -1241,7 +1240,10 @@ struct FlowsView: View {
     let title = recovering ? "Check & Resume Job" : hasUnsavedChanges ? "Save & Rerun from Here" : "Rerun from Here"
     return Button(title, systemImage: "arrow.clockwise") {
       inspect(step)
-      if usingCurrentSettings || recovering {
+      if !recovering && result.hasSavedOutput && step.kind != .sendEmail {
+        guard !hasUnsavedChanges || saveChanges() else { return }
+        studio.rerunRequest = WorkflowRerunRequest(run: run, step: step)
+      } else if usingCurrentSettings || recovering {
         Task { await studio.resumeRun(run, scope: .step(step.id)) }
       } else if canApplyEdits(to: run) {
         guard !hasUnsavedChanges || saveChanges() else { return }
@@ -1251,7 +1253,7 @@ struct FlowsView: View {
       }
     }
     .disabled(studio.isExecutingFlow || !studio.storageHealth.isPersistent || !run.canRerunStep(step.id))
-    .help("Run this step again, then all following steps and dependent branches.")
+    .help("Choose how to update this result and review affected steps.")
   }
 
   private func refineButton(_ step: WorkflowStepDefinition) -> some View {

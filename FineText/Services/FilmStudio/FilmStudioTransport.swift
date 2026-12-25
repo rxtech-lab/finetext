@@ -44,6 +44,8 @@ private final class FilmRPC {
         case -32010: throw FilmStudioError.authenticationRequired
         case -32011: throw FilmStudioError.toolError("Check your Flowcy subscription and available credits.")
         case -32601: throw FilmStudioError.unsupportedGenerator(method)
+        case _ where message == "film.locked":
+          throw FilmStudioError.filmLocked
         case -32603 where method.hasPrefix("generate.") || method == "models.list":
           let operation = switch method {
           case "models.list": "load models"
@@ -236,6 +238,33 @@ private final class FilmRPC {
   }
 }
 
+/// The CLI locks an open project, so steps running in parallel take turns with the same film.
+actor FilmSessions {
+  static let shared = FilmSessions()
+  private var queues: [String: LocalVideoRenderQueue] = [:]
+
+  func queue(for film: String) -> LocalVideoRenderQueue {
+    let key = film.lowercased()
+    if let queue = queues[key] { return queue }
+    let queue = LocalVideoRenderQueue()
+    queues[key] = queue
+    return queue
+  }
+
+  /// Another app can hold the film too. The CLI reports that while opening it, before
+  /// any edit or paid request, so it's safe to wait a moment and try again.
+  nonisolated func run<T: Sendable>(_ film: String, retryingAfter delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)],
+                                    _ operation: @Sendable () async throws -> T) async throws -> T {
+    try await queue(for: film).enqueue(label: film) {
+      for delay in delays {
+        do { return try await operation() }
+        catch FilmStudioError.filmLocked { try await Task.sleep(for: delay) }
+      }
+      return try await operation()
+    }
+  }
+}
+
 struct LiveFilmStudioTransport: FilmStudioTransport {
   // Resolve at use time so installing or moving the CLI doesn't require relaunching FineText.
   var cli: FilmStudioCLI?
@@ -253,6 +282,14 @@ struct LiveFilmStudioTransport: FilmStudioTransport {
   }
 
   private func session<T: Sendable>(film: String? = nil, cloud: Bool = false,
+                                    _ action: @escaping @Sendable (FilmRPC) throws -> T) async throws -> T {
+    guard let film else { return try await connect(film: nil, cloud: cloud, action) }
+    return try await FilmSessions.shared.run(film) {
+      try await connect(film: film, cloud: cloud, action)
+    }
+  }
+
+  private func connect<T: Sendable>(film: String?, cloud: Bool,
                                     _ action: @escaping @Sendable (FilmRPC) throws -> T) async throws -> T {
     let cli = self.cli ?? .current
     try await cli.verify()

@@ -83,7 +83,7 @@ actor MotionDesignSession {
       Check occlusion in every scene. Follow SVG paint order and parent stacking contexts through motion and fades. \
       Look for props hiding faces or gestures, paths crossing subjects or text, unintended solid black shapes and stray transition layers. \
       Compare transformed positions at the closest approach. Reorder, mask or reroute only the offending layers, keeping intentional depth.
-      \(composition.sectionCount > 1 ? "Keep the individual clip components, their timing and their distinct designs. Check for repeated scenes." : "")
+      \(composition.sectionCount > 1 ? composition.joinChecks : "")
       Look for text that is cut off, too small or overlapping, empty or unbalanced frames, weak contrast, and scenes that look alike.
       Check the source between sampled frames. At each Magic Move, verify that the shared object never jumps, disappears or appears twice.
       """

@@ -69,6 +69,7 @@ extension Workspace {
   var selectedPublishedPostID: UUID?
 
   // Overlay status feedback (required by UI design guidelines for all CUD/action updates)
+  var rerunRequest: WorkflowRerunRequest?
   var actionOverlay: ActionStatusOverlay?
   var filmStudioFailure: (step: String, error: FilmStudioError)?
   var showStorageRecoveryError: String?
@@ -149,6 +150,33 @@ extension Workspace {
 
     reloadAll()
 
+    workflowEngine.refineMedia = { [weak self] step, asset, instructions, input in
+      guard let self else { throw CancellationError() }
+      let changes = [step.instructions, instructions].filter { !$0.isEmpty }.joined(separator: "\n")
+      if asset.kind == .image {
+        let data = try Data(contentsOf: asset.localURL())
+        guard let image = try await Self.runImageGeneration(workspace: self.workspace, prompt: changes,
+          aspectRatio: step.aspectRatio ?? "16:9", modelRef: step.modelRef, input: data) else { throw APIError.empty }
+        let payload = GeneratedMediaPayload(kind: .image, title: step.title, sourceURL: nil, rawData: image,
+          fileExtension: "png", mimeType: "image/png", source: .fineTextImage, durationSeconds: nil,
+          filmStudioDocumentID: nil, filmStudioAssetID: nil)
+        return StepExecutionOutput(text: input.upstreamText, mediaAssets: [payload])
+      }
+      guard let model = step.modelRef ?? self.preferences.lastModel(.rewrite) else {
+        throw WorkflowEngineError.modelUnavailable("Video refinement")
+      }
+      let revised = try await self.refineMotion(asset, instructions: changes, model: model)
+      guard let payload = revised.generated, let data = payload.rawData else { throw APIError.empty }
+      let live = try JSONDecoder().decode(LiveMotion.self, from: data)
+      let item = MediaAsset(kind: .video, title: step.title, relativeFilePath: "", mimeType: payload.mimeType,
+        source: .filmStudio, filmStudioDocumentID: payload.filmStudioDocumentID, filmStudioAssetID: payload.filmStudioAssetID)
+      let rendered = try await live.render(item, with: self.filmStudio)
+      var output = LiveWorkflowStepExecutor.mapFilmResponse(rendered, kind: .video, title: step.title, text: input.upstreamText)
+      if !output.mediaAssets.isEmpty, step.exportsVideoCaptions {
+        output.mediaAssets[0].captions = try? String(contentsOf: asset.captionURL(), encoding: .utf8)
+      }
+      return output
+    }
     workflowEngine.onStepFinished = { step, run in
       GenerationNotifier.shared.send(.init(step: step, in: run))
     }
@@ -569,7 +597,7 @@ extension Workspace {
     }
     do {
       switch scope {
-      case .resume, .failedOnly:
+      case .resume, .failedOnly, .replace, .keep:
         let workflow = workflows.first { $0.id == run.workflowID }
         try workflowEngine.applyLatestSettings(to: run, draft: draft, workflow: workflow)
       case .incomplete:
@@ -583,6 +611,8 @@ extension Workspace {
       return
     }
     let message: String = switch scope {
+    case .keep: "Keeping the saved output…"
+    case .replace(_, let refinement): refinement == nil ? "Regenerating…" : "Refining with Agent…"
     case .resume: "Resuming \(run.workflowName)…"
     case .incomplete: "Running incomplete steps…"
     case .failedOnly: "Retrying failed steps…"
@@ -648,6 +678,13 @@ extension Workspace {
         failure = (prefix + step.title, error)
       }
       reloadAll()
+      if let conflict = workflowEngine.outputConflict,
+         let step = run.frozenSteps.first(where: { $0.id == conflict.stepID }) {
+        clearOverlay()
+        selectedStepID = step.id
+        rerunRequest = WorkflowRerunRequest(run: run, step: step, conflict: conflict)
+        return
+      }
       if run.status == .stopped {
         showOverlay("Flow stopped. Submitted external jobs may continue.", symbol: "stop.circle")
         return
@@ -663,7 +700,7 @@ extension Workspace {
         filmStudioFailure = failure
         return
       }
-      let failed = run.stepResults.contains { $0.state == .failed }
+      let failed = run.currentResults.contains { $0.state == .failed }
       showOverlay("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete",
                   symbol: failed ? "exclamationmark.triangle" : "checkmark.circle", isError: failed)
     } catch {

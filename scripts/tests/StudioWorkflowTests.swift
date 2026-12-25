@@ -1347,6 +1347,7 @@ actor SendCounter {
     try await MotionDesignTests.verify(tempDir: tempDir, text: text)
     try await VideoTranslationTests.verify()
     try await SoundtrackTests.verify(tempDir: tempDir, text: text)
+    try await FilmLockTests.verify(tempDir: tempDir)
     try await verifyVideoTranslation(tempDir: tempDir, text: text)
   }
 
@@ -2432,6 +2433,9 @@ actor SendCounter {
     let priorCalls = await executor.executedStepIDs.count
     try engine.extendRun(run, draft: draft, workflow: flow)
     try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .incomplete)
+    precondition(engine.outputConflict?.stepID == sibling.id && run.status == .paused)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent,
+                             scope: .replace(step: sibling.id, refinement: nil))
     let refreshed = await executor.executedStepIDs.dropFirst(priorCalls)
     precondition(Array(refreshed) == [inserted.id, sibling.id] && run.status == .completed)
     // Rerunning an edited step uses its new settings and reuses unrelated work.
@@ -2450,6 +2454,41 @@ actor SendCounter {
     precondition(rerun.first == rewrite.id && !rerun.contains(sibling.id) && run.workflowVersionNumber == 4)
     precondition(run.result(for: rewrite.id)?.configFingerprint == restyled[editedIndex].configurationFingerprint)
     print("PASS: added steps and first alias reuse completed work, preserve edits and respect disabled branches")
+
+    // Deleting other steps must not stop a failed step from being rerun.
+    await executor.setOffline(image.id)
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(image.id))
+    await executor.setOffline(nil)
+    precondition(run.status == .failed && run.result(for: image.id)?.state == .failed)
+    // Removed results no longer count, even when they failed.
+    run.result(for: alias.id)?.state = .failed
+    let trimmed = restyled.filter { $0.id != alias.id && $0.branchPlatform != .linkedin }
+    let removal = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: trimmed, allowingEdits: true)
+    precondition(removal?.added.isEmpty == true && removal?.outdated.isEmpty == true && removal?.enabled.contains(.linkedin) == false)
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 5, steps: trimmed))
+    flow.currentVersionNumber = 5
+    let postIDs = Set(try context.fetch(FetchDescriptor<PlatformComposition>()).map(\.id))
+    let beforeRemoval = await executor.executedStepIDs.count
+    try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+    precondition(run.canRerunStep(image.id) && run.retryableFailures.map(\.stepID) == [image.id])
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: .step(image.id))
+    let remaining = await executor.executedStepIDs.dropFirst(beforeRemoval)
+    precondition(remaining.first == image.id && !remaining.contains(alias.id) && !remaining.contains(sibling.id))
+    precondition(run.status == .completed && run.completedStepCount == run.totalActiveStepCount)
+    let keptIDs = Set(try context.fetch(FetchDescriptor<PlatformComposition>()).map(\.id))
+    precondition(keptIDs == postIDs)
+    precondition(original.rewriteStepID == nil && !untouched.caption.isEmpty)
+    // Restoring the earlier version brings the saved results back without another row or request.
+    let siblingResult = run.result(for: sibling.id)!.id
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 6, steps: restyled))
+    flow.currentVersionNumber = 6
+    let beforeRestore = await executor.executedStepIDs.count
+    try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+    precondition(run.stepResults.filter { $0.stepID == sibling.id }.map(\.id) == [siblingResult])
+    try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let restored = await executor.executedStepIDs.dropFirst(beforeRestore)
+    precondition(!restored.contains(sibling.id) && !restored.contains(rewrite.id) && run.result(for: sibling.id)?.state == .completed)
+    print("PASS: deleted steps leave the run usable, keep existing posts and return with their results")
   }
 
   @MainActor static func verifyParallelSteps(in directory: URL) async throws {
@@ -2514,6 +2553,117 @@ actor SendCounter {
       precondition(run.status == .completed && executor.started == total)
     }
     print("PASS: Flow parallel step default, saved limits, slot refill and branch inputs")
+  }
+
+  @MainActor static func verifySavedOutputs(in directory: URL) async throws {
+    @MainActor final class Executor: WorkflowStepExecutor {
+      var calls: [WorkflowStepDefinition] = []
+      var failure = false
+      var suspend = false
+      func execute(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
+        calls.append(input.step)
+        if suspend { try await Task.sleep(for: .seconds(30)) }
+        if failure { throw FilmStudioError.toolError("Test error") }
+        if input.step.kind == .rewrite { return StepExecutionOutput(text: "Text version \(calls.count)") }
+        let movie = GeneratedMediaPayload(kind: .video, title: input.step.title, sourceURL: nil,
+          rawData: Data("movie \(calls.count)".utf8), fileExtension: "mp4", mimeType: "video/mp4",
+          source: .filmStudio, durationSeconds: 10, filmStudioDocumentID: "film", filmStudioAssetID: "remotion:take")
+        return StepExecutionOutput(text: input.upstreamText, mediaAssets: [movie], externalFilmID: "film")
+      }
+      func resumeOrVerify(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
+        preconditionFailure("No remote job")
+      }
+    }
+    let url = directory.appending(path: "output.store")
+    let store = StudioPersistence.makeContainer(url: url)
+    let context = store.container.mainContext
+    let executor = Executor()
+    let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: directory)
+    let flow = Workflow(name: "Preserve")
+    let draft = ContentDraft(originalText: "Article", workflowID: flow.id, enabledPlatforms: [.youtube])
+    context.insert(draft)
+    context.insert(flow)
+    var video = WorkflowStepDefinition(kind: .generateVideo, title: "Mandarin", orderIndex: 1)
+    video.agentMotion = true
+    let source = WorkflowStepDefinition(kind: .originalText)
+    func save(_ number: Int) {
+      flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: number, steps: [source, video]))
+      flow.currentVersionNumber = number
+    }
+    save(1)
+    let run = try engine.createRun(for: draft, workflow: flow, baseSteps: [source, video])
+    func execute(_ scope: WorkflowExecutionScope) async throws {
+      try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent, scope: scope)
+    }
+    try await execute(.resume)
+    let result = run.result(for: video.id)!
+    let original = result.outputMediaAssetIDs
+    precondition(original.count == 1)
+    video.requiresReview = true
+    save(2)
+    try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+    try await execute(.resume)
+    precondition(executor.calls.count == 1 && result.state == .needsReview && result.outputMediaAssetIDs == original)
+    engine.approveReviewStep(in: run, stepID: video.id)
+    video.instructions = "Different colours"
+    save(3)
+    try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+    try await execute(.resume)
+    precondition(run.status == .paused && engine.outputConflict?.settingsChanged == true && result.outputMediaAssetIDs == original)
+    try await execute(.keep(engine.outputConflict!))
+    precondition(executor.calls.count == 1 && result.outputMediaAssetIDs == original)
+    engine.approveReviewStep(in: run, stepID: video.id)
+    try await execute(.resume)
+    precondition(engine.outputConflict == nil && executor.calls.count == 1)
+    executor.failure = true
+    try await execute(.replace(step: video.id, refinement: nil))
+    precondition(result.state == .failed && result.outputMediaAssetIDs == original)
+    executor.failure = false
+    executor.suspend = true
+    let task = Task { @MainActor in try await execute(.replace(step: video.id, refinement: nil)) }
+    while result.state != .running { await Task.yield() }
+    precondition(result.outputMediaAssetIDs == original)
+    task.cancel()
+    try await task.value
+    precondition(run.status == .stopped && result.outputMediaAssetIDs == original)
+    executor.suspend = false
+    try await execute(.resume)
+    precondition(result.state == .needsReview && result.offersRerun && executor.calls.count == 3)
+    try await execute(.replace(step: video.id, refinement: "Polish"))
+    precondition(result.outputMediaAssetIDs != original && executor.calls.last!.instructions.contains("Polish"))
+    let updated = result.outputMediaAssetIDs
+    let assets = try context.fetch(FetchDescriptor<MediaAsset>())
+    precondition(assets.count == 2 && assets.allSatisfy { $0.fileExists(in: directory) })
+    // Reproduce a stopped attempt from versions that removed the result's links at start.
+    result.outputMediaAssetIDs = []
+    result.completedAt = nil
+    result.startedAt = .now
+    result.state = .waiting
+    result.inputVersionHash = ""
+    result.externalFilmID = nil
+    run.status = .stopped
+    try await execute(.resume)
+    precondition(result.state == .needsReview && result.outputMediaAssetIDs == updated && executor.calls.count == 4)
+    video.instructions = "Change the ending"
+    save(4)
+    try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+    try await execute(.resume)
+    precondition(engine.outputConflict?.stepID == video.id && result.outputMediaAssetIDs == updated)
+    let edit = GeneratedMediaPayload(kind: .video, title: video.title, sourceURL: nil,
+      rawData: Data("edited".utf8), fileExtension: "mp4", mimeType: "video/mp4", source: .filmStudio,
+      durationSeconds: 10, filmStudioDocumentID: "film", filmStudioAssetID: "remotion:edit")
+    try engine.applyRevision(StepExecutionOutput(text: "Article", mediaAssets: [edit]), to: video.id, in: run)
+    try await execute(.resume)
+    precondition(engine.outputConflict == nil && result.outputMediaAssetIDs != updated && executor.calls.count == 4)
+    let other = WorkflowStepDefinition(kind: .rewrite)
+    let textRun = try engine.createRun(for: draft, workflow: nil, baseSteps: [other])
+    try await engine.execute(run: textRun, originalText: "Draft", storageHealth: .persistent)
+    let first = textRun.result(for: other.id)!.outputText
+    try await engine.execute(run: textRun, originalText: "Draft", storageHealth: .persistent,
+                             scope: .replace(step: nil, refinement: "Make it shorter"))
+    let prompt = executor.calls.last!.instructions
+    precondition(prompt.contains(first) && prompt.contains("Make it shorter") && textRun.result(for: other.id)!.outputText != first)
+    print("PASS: video review, mismatches, keep, failed and cancelled replacement, detached video recovery and flow refinement")
   }
 
   @MainActor static func verifyRunControls(in directory: URL) async throws {
@@ -2604,8 +2754,11 @@ actor SendCounter {
     try engine.applyLatestSettings(to: ordered, draft: draft, workflow: flow)
     let resumeStart = await executor.executedStepIDs.count
     try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent, scope: .resume)
+    precondition(engine.outputConflict?.stepID == rewrite.id && ordered.status == .paused)
+    try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent,
+                             scope: .replace(step: rewrite.id, refinement: nil))
     let resumed = await executor.executedStepIDs.dropFirst(resumeStart)
-    precondition(Array(resumed) == [rewrite.id, compose.id])
+    precondition(Array(resumed) == [rewrite.id], "A matching downstream result is still valid")
     precondition(ordered.status == .completed && ordered.workflowVersionNumber == 2)
     precondition(ordered.result(for: rewrite.id)?.id == resultID)
     precondition(ordered.result(for: rewrite.id)?.configFingerprint == latest[index].configurationFingerprint)
@@ -2620,6 +2773,9 @@ actor SendCounter {
     precondition(ordered.result(for: rewrite.id)?.state == .outdated)
     let retryStart = await executor.executedStepIDs.count
     try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent, scope: .failedOnly)
+    precondition(engine.outputConflict?.stepID == rewrite.id && ordered.status == .paused)
+    try await engine.execute(run: ordered, originalText: draft.originalText, storageHealth: .persistent,
+                             scope: .replace(step: rewrite.id, refinement: nil))
     let retried = await executor.executedStepIDs.dropFirst(retryStart)
     precondition(Array(retried) == [rewrite.id, compose.id] && ordered.status == .completed)
     precondition(ordered.result(for: rewrite.id)?.configFingerprint == latest[index].configurationFingerprint)
@@ -3015,6 +3171,7 @@ actor SendCounter {
     try await DraftImprovementTests.run(in: tempDir)
     try DraftSyncTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)
+    try await verifySavedOutputs(in: tempDir)
     try await verifyAddedSteps(in: tempDir)
     try await verifyParallelSteps(in: tempDir)
     try await verifyRunControls(in: tempDir)

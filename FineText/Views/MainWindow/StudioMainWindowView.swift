@@ -11,6 +11,7 @@ struct StudioMainWindowView: View {
   @State private var showFilmCLI = false
 
   var body: some View {
+    @Bindable var studio = studio
     NavigationSplitView(columnVisibility: $columnVisibility) {
       sidebar
         .navigationSplitViewColumnWidth(min: 205, ideal: 224, max: 270)
@@ -70,6 +71,7 @@ struct StudioMainWindowView: View {
       }
     }
     .animation(.snappy(duration: 0.22), value: studio.actionOverlay?.id)
+    .sheet(item: $studio.rerunRequest) { WorkflowRerunSheet(request: $0) }
     .sheet(isPresented: $showFilmCLI) {
       FilmStudioCLISheet()
     }

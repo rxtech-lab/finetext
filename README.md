@@ -80,6 +80,8 @@ For **Remotion video**, the **Length** menu offers **Short** (30 seconds, the de
 
 For agent designs, the agent builds the animation in steps. It saves a skeleton with every scene timed, then draws one scene per edit. FineText checks each step in Film Studio and keeps the last working version if an edit fails, and the preview updates as scenes arrive. Models and agents that accept images then get one look at the rendered frames to fix layout problems. Local models, and models that can’t call tools, write the complete file in one reply instead.
 
+Agent designs longer than 90 seconds are drawn as consecutive clips of about 45 seconds. The agent first writes one shared file with the palette, fonts, backdrop and recurring subjects. Every clip uses it and starts from the closing pose of the clip before. The final review compares the frames on both sides of each join.
+
 **Auto · Agent decides** selects a compatible option at run time. The choosing agent defaults to your last rewrite model. For audio, the directing agent makes the choice when enabled. **Film Studio default** leaves the choice to Film Studio without asking an agent.
 
 Local renders work offline. For cloud generation, sign in under **Settings → Flowcy**. Film Studio uses `https://flowcy.dev` in both Debug and Release. Cloud requests use Flowcy credits.

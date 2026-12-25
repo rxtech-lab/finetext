@@ -439,12 +439,15 @@ enum MotionSource {
     (#"\bclassName\s*="#, "className. Use inline styles"),
   ]
 
-  static func rules(allows3D: Bool, clipBody: Bool = false) -> String {
+  /// What the agent writes: a complete film, the body of one clip, or the file its clips share.
+  enum Part { case film, clip, look }
+
+  static func rules(allows3D: Bool, for part: Part = .film) -> String {
     """
     Scene transitions
     - For new scenes or requested transition edits, use Apple Keynote’s Magic Move unless the user specifies a different style. \
     Carry a recognizable object across each scene boundary. For example, the last dot on a chart glides into place as a marker on a map.
-    - Draw each shared object once in \(clipBody ? "the clip" : "MyComposition"), outside both scene Sequences, at its intended depth. Read useCurrentFrame() there so motion \
+    - Draw each shared object once in \(part == .film ? "MyComposition" : "the clip"), outside both scene Sequences, at its intended depth. Read useCurrentFrame() there so motion \
     never resets. Interpolate position, scale and any rotation between layouts with one clamped progress value per transition.
     - Ease in and out over about 0.5 seconds centered on the boundary. Shorten the move for quick beats and preserve the audio timing. \
     Keep the shared object visible and the background continuous. Fade only unmatched details. Avoid hard cuts, full-frame slides, wipes and crossfades.
@@ -461,8 +464,10 @@ enum MotionSource {
     Set fill="none" explicitly on open paths meant only for strokes.
 
     Technical rules
-    \(clipBody ? """
+    \(part == .clip ? """
     - FineText provides the imports and component. Return only its function body. Use only the supplied bindings below.
+    """ : part == .look ? """
+    - FineText provides the imports. Use only the supplied bindings below.
     """ : """
     - src/Composition.tsx exports the film with `export const MyComposition = () => {...}`. \
     FineText adds the COMPOSITION_WIDTH, COMPOSITION_HEIGHT, COMPOSITION_FPS and COMPOSITION_DURATION_IN_FRAMES exports.

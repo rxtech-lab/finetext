@@ -62,6 +62,8 @@ enum FilmStudioError: LocalizedError, Sendable {
   case noVideoJob
   case cliUnavailable(String)
   case filmUnavailable(String)
+  /// Another process has the project open.
+  case filmLocked
   case unsupportedGenerator(String)
   case cloudTimeout(filmID: String, itemID: String, jobID: String)
   case localRenderInterrupted(filmID: String, itemID: String, reason: String)
@@ -97,6 +99,8 @@ enum FilmStudioError: LocalizedError, Sendable {
       return "Film Studio CLI is unavailable. \(detail)"
     case .filmUnavailable(let id):
       return "Restore the original project (\(id)) to Movies and try again."
+    case .filmLocked:
+      return "This Film Studio project is in use by another app. Close it there, then rerun this step."
     case .unsupportedGenerator(let tool):
       return "Film Studio does not expose '\(tool)' in this version. Import compatible media instead."
     case .cloudTimeout(_, _, let jobID):
@@ -516,10 +520,10 @@ final class FilmStudioClient: Sendable {
         _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
       }
     }
-    // Keep the score under the voice. A mix at full volume is still better than losing the render.
+    // Keep the score under the voice. Never export a mix that drowns it out.
     if let music = audio.first(where: { $0.kind == .music }), audio.contains(where: { $0.kind == .narration }) {
       for source in Set(music.parts.map(\.source) + [music.sourceID]) {
-        try? await transport.setVolume(0.2, of: source, sequence: id, film: film.id)
+        try await transport.setVolume(0.2, of: source, sequence: id, film: film.id)
       }
     }
     for cut in cuts {
