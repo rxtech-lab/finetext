@@ -126,6 +126,8 @@ enum AgentUIElementType: String, Codable, CaseIterable, Hashable, Sendable {
   case steps = "Steps"
   case table = "Table"
   case barChart = "BarChart"
+  case columnChart = "ColumnChart"
+  case lineChart = "LineChart"
   case progress = "Progress"
   case code = "Code"
   case divider = "Divider"
@@ -289,19 +291,23 @@ struct AgentUICard: Codable, Identifiable, Hashable, Sendable {
   let summary: String?
   let presentation: AgentUIPresentation
   let spec: AgentUISpec
+  /// Set when the agent made this for the Insights dashboard. The card then offers to add it.
+  var insightComponentID: String?
 
   init(
     id: UUID = UUID(),
     title: String? = nil,
     summary: String? = nil,
     presentation: AgentUIPresentation = .inline,
-    spec: AgentUISpec
+    spec: AgentUISpec,
+    insightComponentID: String? = nil
   ) {
     self.id = id
     self.title = title
     self.summary = summary
     self.presentation = presentation
     self.spec = spec
+    self.insightComponentID = insightComponentID
   }
 }
 

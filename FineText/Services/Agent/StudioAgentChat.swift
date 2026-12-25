@@ -409,6 +409,16 @@ import UIKit
   /// Passages waiting for this chat. A video's chat never takes them.
   var queue: [DraftEditRequest] { isWorkspaceChat ? studio.agentQueue : [] }
 
+  @ObservationIgnored private var takenPrompt: String?
+
+  /// Moves a prompt from another page into the composer, after anything typed there. An earlier one left as it came is replaced.
+  func takePrompt() {
+    guard isWorkspaceChat, let prompt = studio.agentPrompt else { return }
+    studio.agentPrompt = nil
+    draft = draft.trimmed.isEmpty || draft == takenPrompt ? prompt : draft + "\n\n" + prompt
+    takenPrompt = draft
+  }
+
   func sendQueue() {
     if busy { sendsQueueNext.toggle() } else { send() }
   }

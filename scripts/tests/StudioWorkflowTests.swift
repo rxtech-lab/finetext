@@ -3165,8 +3165,151 @@ actor SendCounter {
     print("PASS: draft image paste, copy, mixed selections, formatting, persistence, export and deletion")
   }
 
+  @MainActor static func verifyPublishedLinks(in directory: URL) async throws {
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "published-links.store")).container
+    let context = store.mainContext
+    let service = PublishingService(context: context)
+    let draft = ContentDraft(title: "Launch")
+    let second = ContentDraft(title: "Launch")
+    context.insert(draft)
+    context.insert(second)
+    let composition = PlatformComposition(draftID: draft.id, runID: UUID(), platform: .x, caption: "Browser test")
+    let video = PlatformComposition(draftID: draft.id, platform: .youtube, title: "Launch film")
+    let sibling = PlatformComposition(draftID: second.id, platform: .x, caption: "Other draft")
+    let email = PlatformComposition(draftID: draft.id, platform: .gmail)
+    let choices = [composition, video, sibling, email]
+    for item in choices { context.insert(item) }
+    let grouped = PublishedLink.postsByDraft(choices)
+    precondition(grouped[draft.id]?.map(\.id) == [composition.id, video.id])
+    precondition(grouped[second.id]?.map(\.id) == [sibling.id])
+    let account = PublishingAccount(platform: .x, handle: "@demo", displayName: "Demo", isSimulated: true)
+    context.insert(account)
+    let link = PublishedLink(" https://x.com/demo/status/123/photo/1?s=20 ", platform: .x)!
+    precondition(link.remoteID == "123")
+    precondition(PublishedLink("https://youtu.be/v-ID", platform: .youtube)?.remoteID == "v-ID")
+    precondition(PublishedLink("https://www.youtube.com/watch?v=abc&t=1", platform: .youtube)?.remoteID == "abc")
+    let instagram = PublishedLink("https://instagram.com/p/abc/", platform: .instagram)!
+    precondition(instagram.remoteID == nil)
+    precondition(PublishedLink("https://www.threads.net/intent/post?text=hello", platform: .threads) == nil)
+    precondition(PublishedLink("https://www.linkedin.com/feed/?shareActive=true", platform: .linkedin) == nil)
+    precondition(PublishedLink("https://www.facebook.com/permalink.php?story_fbid=77_99", platform: .facebook)?.remoteID == "77_99")
+    precondition(PublishedLink("https://www.linkedin.com/feed/update/urn:li:share:42/", platform: .linkedin)?.remoteID == "urn:li:share:42")
+    precondition(PublishedLink("https://www.tiktok.com/@demo/video/123", platform: .tiktok)?.remoteID == "123")
+    precondition(PublishedLink("https://threads.net/@u/post/abc", platform: .threads, apiID: "321")?.remoteID == "321")
+    precondition(PublishedLink("https://threads.net/@u/post/abc", platform: .threads, apiID: "a?b") == nil)
+    for bad in ["", "http://x.com/u/status/1", "https://u@x.com/u/status/1", "https://x.com/compose/post",
+                "https://fakex.com/u/status/1", "https://youtube.com/watch?v=123"] {
+      precondition(PublishedLink(bad, platform: .x) == nil)
+    }
+    let date = Date.now.addingTimeInterval(-7200)
+    let post = try service.attachLivePostURL(link, for: composition, account: nil, workflowName: "Launch",
+                                             workflowVersionNumber: 3, publishedAt: date)
+    precondition(post.draftID == composition.draftID && post.runID == composition.runID && post.compositionID == composition.id)
+    precondition(post.analyticsState == .unavailable && post.manualAudienceMetric == .impressions)
+    precondition(composition.isLockedAfterPublish && !composition.selectedForPublish)
+    precondition(composition.approvedContentHash == composition.contentHash && post.approvedContentHash == composition.approvedContentHash)
+    precondition(post.attemptID == nil && post.publishedAt == date && service.fetchAttempts(for: composition.id).isEmpty)
+    precondition(!video.isLockedAfterPublish && !sibling.isLockedAfterPublish)
+    try service.recordAudience(0, for: post)
+    try service.recordAudience(42, for: post)
+    do {
+      try service.recordAudience(-1, for: post)
+      preconditionFailure("Negative counts must not be saved")
+    } catch PublishedLinkError.invalidCount {}
+    do {
+      _ = try service.attachLivePostURL(PublishedLink("https://twitter.com/demo/status/123", platform: .x)!,
+                                        for: sibling, account: nil, workflowName: "Browser", workflowVersionNumber: 1)
+      preconditionFailure("Duplicate link")
+    } catch PublishedLinkError.duplicate {}
+    do {
+      _ = try service.attachLivePostURL(PublishedLink("https://youtu.be/123", platform: .youtube)!,
+                                        for: video, account: account, workflowName: "Browser", workflowVersionNumber: 1)
+      preconditionFailure("Wrong analytics account")
+    } catch PublishedLinkError.invalidAccount {}
+    do {
+      _ = try service.attachLivePostURL(link, for: video, account: nil, workflowName: "Launch", workflowVersionNumber: 3)
+      preconditionFailure("A link must match the selected post’s platform")
+    } catch PublishedLinkError.invalidSource {}
+    precondition(!sibling.isLockedAfterPublish && sibling.selectedForPublish && sibling.approvedContentHash == nil)
+    precondition(!video.isLockedAfterPublish && video.approvedContentHash == nil)
+    let tracked = try service.attachLivePostURL(PublishedLink("https://x.com/demo/status/456", platform: .x)!,
+                                               for: sibling, account: account, workflowName: "Launch", workflowVersionNumber: 3)
+    precondition(sibling.isLockedAfterPublish && sibling.accountID == nil && !sibling.selectedForPublish)
+    precondition(tracked.manualAudienceMetric == nil && tracked.analyticsState == .active && tracked.accountID == account.id)
+    let performance = PerformanceTrackingService(context: context)
+    let count = await performance.refreshDuePosts(posts: [post, tracked], accounts: [account], manual: true)
+    precondition(count == 1 && tracked.latestSnapshot?.value(for: .impressions) != nil)
+    let reader = ModelContext(store)
+    let receipts = try reader.fetch(FetchDescriptor<PublishedPost>())
+    let manual = receipts.first { $0.id == post.id }!
+    precondition(manual.draftID == draft.id && manual.compositionID == composition.id && manual.caption == composition.outputCaption)
+    precondition(receipts.count == 2 && manual.snapshots.count == 2 && manual.latestSnapshot?.value(for: .impressions) == 42)
+    precondition(manual.sortedSnapshots.first?.value(for: .impressions) == 0 && manual.lastRefreshAttemptedAt == nil)
+    let saved = try reader.fetch(FetchDescriptor<PlatformComposition>()).first { $0.id == composition.id }!
+    precondition(saved.isLockedAfterPublish && saved.approvedContentHash == manual.approvedContentHash && !saved.selectedForPublish)
+    let revision = saved.revisionNumber
+    saved.prepareForEdit()
+    saved.caption = "Next revision"
+    try reader.save()
+    precondition(saved.revisionNumber == revision + 1 && !saved.isLockedAfterPublish && saved.approvedContentHash == nil)
+    precondition(manual.caption == "Browser test" && manual.approvedContentHash != saved.contentHash)
+    print("PASS: browser post links, Composer publication and revision state, manual counts, duplicate protection and authorized analytics")
+  }
+
+  @MainActor static func verifyTrackingPause(in directory: URL) async throws {
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "tracking-pause.store")).container
+    let context = store.mainContext
+    let account = PublishingAccount(platform: .x, handle: "@demo", displayName: "Demo", refreshPolicy: .auto, isSimulated: true)
+    context.insert(account)
+    func post(daysAgo: Double, id: String, account: PublishingAccount?) -> PublishedPost {
+      let post = PublishedPost(platform: .x, accountID: account?.id, accountHandle: "@demo", title: id, caption: "",
+                               publishedURL: "https://x.com/demo/status/" + id, remotePostID: id,
+                               publishedAt: .now.addingTimeInterval(-daysAgo * 86400))
+      context.insert(post)
+      return post
+    }
+    let recent = post(daysAgo: 6.9, id: "1", account: account)
+    let old = post(daysAgo: 7.1, id: "2", account: account)
+    let browser = post(daysAgo: 30, id: "3", account: nil)
+    try context.save()
+    precondition(!recent.isTrackingPaused && old.isTrackingPaused)
+    precondition(!browser.canPauseTracking && !browser.isTrackingPaused)
+
+    let tracking = PerformanceTrackingService(context: context)
+    precondition(account.canAutoRefreshAnalytics)
+    for manual in [true, false] {
+      recent.nextRefreshAt = nil
+      let count = await tracking.refreshDuePosts(posts: [recent, old], accounts: [account], manual: manual)
+      precondition(count == 1 && old.snapshots.isEmpty && old.lastRefreshAttemptedAt == nil)
+    }
+    let skipped = await tracking.refresh(post: old, account: account, manual: true)
+    precondition(skipped == nil)
+
+    try tracking.setTrackingPaused(false, for: old)
+    let resumed = await tracking.refreshDuePosts(posts: [old], accounts: [account])
+    precondition(resumed == 1 && old.snapshots.count == 1 && old.nextRefreshAt != nil)
+    try tracking.setTrackingPaused(true, for: recent)
+    precondition(recent.isTrackingPaused && recent.nextRefreshAt == nil && recent.snapshots.count == 2)
+    try tracking.setTrackingPaused(true, for: browser)
+    precondition(browser.trackingPausedByUser == nil)
+
+    let saved = try ModelContext(store).fetch(FetchDescriptor<PublishedPost>())
+    precondition(saved.first { $0.id == old.id }?.isTrackingPaused == false)
+    precondition(saved.first { $0.id == recent.id }?.isTrackingPaused == true)
+
+    let composition = PlatformComposition(draftID: UUID(), platform: .x, caption: "Older post")
+    context.insert(composition)
+    let linked = try PublishingService(context: context).attachLivePostURL(
+      PublishedLink("https://x.com/demo/status/4", platform: .x)!, for: composition, account: account,
+      workflowName: "Browser", workflowVersionNumber: 1, publishedAt: .now.addingTimeInterval(-20 * 86400))
+    precondition(!linked.isTrackingPaused, "Linking an older post to an account must track it")
+    print("PASS: tracking pauses after 7 days, resumes, and persists the user's choice")
+  }
+
   @MainActor static func main() async throws {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
+    try await verifyTrackingPause(in: tempDir)
+    try await verifyPublishedLinks(in: tempDir)
     try await LinkedInPublishingTests.run(in: tempDir)
     try await verifyGoogleLoopback()
     try await verifyEmailStepAndOAuth(in: tempDir)
@@ -3587,7 +3730,9 @@ actor SendCounter {
     firstXAcct.monthlyRequestBudget = firstXAcct.monthlyRequestsUsed
     precondition(!firstXAcct.canAutoRefreshAnalytics, "Exhausted metered budget must stop automatic refreshes")
 
-    // Insights conversation and flow revision preserving v2
+    try verifyInsightDashboard(posts: allPosts)
+
+    // Post comparisons and flow revision preserving v2
     let insightsService = InsightsAgentService(context: analyticsCtx)
     let conversationID = UUID()
 
@@ -3597,7 +3742,7 @@ actor SendCounter {
       workflows: analyticsWorkflows,
       platformFilter: .x,
       daysWindow: 30,
-      modelMode: .local, conversationID: conversationID, history: ""
+      modelMode: .local, conversationID: conversationID
     )
     precondition(report.conversationID == conversationID)
     precondition(report.comparablePostCount == 12, "Expected 12 comparable X posts, got \(report.comparablePostCount)")
@@ -3608,13 +3753,13 @@ actor SendCounter {
     firstXPost.draftID = draftScope
     let scopedReport = await insightsService.analyze(
       question: report.question, posts: allPosts, workflows: analyticsWorkflows,
-      draftID: draftScope, platformFilter: .x, conversationID: UUID(), history: ""
+      draftID: draftScope, platformFilter: .x, conversationID: UUID()
     )
     precondition(report.draftID == nil && scopedReport.draftID == draftScope)
     precondition(scopedReport.supportingPostIDs == [firstXPost.id] && scopedReport.excludedPostIDs.isEmpty)
     let emptyReport = await insightsService.analyze(
       question: report.question, posts: allPosts, workflows: analyticsWorkflows,
-      draftID: UUID(), conversationID: UUID(), history: ""
+      draftID: UUID(), conversationID: UUID()
     )
     precondition(emptyReport.comparablePostCount == 0 && emptyReport.excludedPostCount == 0)
 

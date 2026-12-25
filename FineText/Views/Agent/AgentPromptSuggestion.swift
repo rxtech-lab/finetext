@@ -17,6 +17,11 @@ struct AgentPromptSuggestion: Identifiable {
     prompt: "Inspect my workspace and render a visual dashboard showing my drafts, flows, and connected accounts.",
     icon: "rectangle.grid.2x2"
   )
+  static let insights = AgentPromptSuggestion(
+    title: "Create an Insights component",
+    prompt: "Look at how my posts performed, then create an Insights component that helps me decide what to post next.",
+    icon: "chart.bar.xaxis"
+  )
   static let publish = AgentPromptSuggestion(
     title: "Review & publish posts",
     prompt: "Check my active draft compositions, summarize what's ready, and open the publish confirmation sheet.",
@@ -58,6 +63,6 @@ struct AgentPromptSuggestion: Identifiable {
     AgentPromptSuggestion(title: "Change the music",
       prompt: "Replace the music with something calmer that leaves more room for the voice.", icon: "music.note"),
   ]
-  static let featured = [improveDraft, references, createFlow, overview, publish]
-  static let all = [improveDraft, references, createFlow, overview, publish, addAccount, draftPost, updateFlow]
+  static let featured = [improveDraft, references, createFlow, insights, publish]
+  static let all = [improveDraft, references, createFlow, insights, overview, publish, addAccount, draftPost, updateFlow]
 }

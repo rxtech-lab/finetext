@@ -11,7 +11,7 @@ struct ComposerView: View {
   @State private var showPublishConfirmSheet = false
   @State private var previewVideo: MediaAsset?
   @State private var showComposeVideoSheet = false
-  @State private var showAttachLiveURLSheet = false
+  @State private var linkTarget: PlatformComposition?
   @State private var showMediaSheet = false
   @State private var choosingText: PostTextField?
   // A saved account or batch checkbox must never opt a draft into metered X publishing.
@@ -122,21 +122,11 @@ struct ComposerView: View {
     .sheet(item: $choosingText) { field in
       if let comp = selectedComposition { PostTextSheet(field: field, composition: comp) }
     }
-    .sheet(isPresented: $showAttachLiveURLSheet) {
-      if let comp = selectedComposition {
-        AttachLivePostSheet(destination: comp.destinationName) { url, remoteID in
-          let account = accountFor(comp)
-          _ = studio.publishingService.attachLivePostURL(
-            url: url,
-            remotePostID: remoteID,
-            for: comp,
-            account: account,
-            workflowName: studio.activeRun?.workflowName ?? "Manual Export",
-            workflowVersionNumber: studio.activeRun?.workflowVersionNumber ?? 1
-          )
-          studio.reloadAll()
-          studio.showOverlay("Attached live post URL to Published history", symbol: "link.badge.plus")
-        }
+    .sheet(item: $linkTarget) { comp in
+      PublishedLinkSheet(source: comp) { post in
+        studio.selectedPublishedPostID = post.id
+        studio.reloadAll()
+        studio.showOverlay("Marked \(comp.destinationName) as published", symbol: "checkmark.seal.fill")
       }
     }
   }
@@ -169,8 +159,7 @@ struct ComposerView: View {
   }
 
   private var headerBar: some View {
-    let summary = batchStatusSummary
-    return HStack(spacing: 12) {
+    HStack(spacing: 12) {
       Text("Compose posts")
         .font(.headline)
       if let run = studio.activeRun {
@@ -189,7 +178,7 @@ struct ComposerView: View {
         addingVariant = step
       }
       .disabled(studio.activeDraft == nil)
-      Text("\(summary.ready) ready · \(summary.needAction) need action")
+      Text(batchStatusSummary)
         .font(.caption.monospacedDigit())
         .foregroundStyle(.secondary)
         .padding(.horizontal, 10)
@@ -272,7 +261,11 @@ struct ComposerView: View {
             if let account {
               Text(account.accountLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            if let attempt = latestAttempt {
+            if comp.isLockedAfterPublish {
+              Label("Published", systemImage: "checkmark.seal.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.green)
+            } else if let attempt = latestAttempt, attempt.state != .published {
               Label(attempt.state.displayName, systemImage: attempt.state.symbolName)
                 .font(.caption2)
                 .foregroundStyle(attemptColor(attempt.state))
@@ -314,6 +307,7 @@ struct ComposerView: View {
       let latestAttempt = studio.publishingService.fetchAttempts(for: comp.id).first { $0.accountID == account?.id }
       let platformAccounts = studio.accounts.filter { $0.platform == comp.platform }
       let sources = studio.postSources(for: comp)
+      let manualURL = manualPostURL(for: comp)
 
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
@@ -336,6 +330,18 @@ struct ComposerView: View {
                 ForEach(PostVisibility.allCases) { v in Text(v.displayName).tag(v) }
               }
               .frame(width: 140)
+            }
+          }
+
+          if comp.isLockedAfterPublish {
+            HStack {
+              Label("Published · Revision \(comp.revisionNumber)", systemImage: "checkmark.seal.fill")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.green)
+              Spacer()
+              if let url = manualURL {
+                Link("Open Post", destination: url)
+              }
             }
           }
 
@@ -389,9 +395,11 @@ struct ComposerView: View {
                 directXAccounts[comp.id] = preferred.id
               }
             }
-            Text(browserShareHelperNote(for: comp))
-              .font(.callout)
-              .foregroundStyle(.secondary)
+            if !comp.isLockedAfterPublish {
+              Text(browserShareHelperNote(for: comp))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
           } else if let account {
             HStack(spacing: 14) {
               Label("Publish: \(account.publishingPermission.displayName)",
@@ -402,17 +410,16 @@ struct ComposerView: View {
                     systemImage: account.analyticsPermission.canCollectAnalytics ? "checkmark.circle.fill" : "minus.circle")
                 .font(.caption)
                 .foregroundStyle(account.analyticsPermission.canCollectAnalytics ? .green : .secondary)
-              if comp.isLockedAfterPublish && latestAttempt?.state == .published {
-                Label("Published rev \(comp.revisionNumber)", systemImage: "lock.fill")
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-              }
             }
           }
 
           // Partial Publication Recovery Banner (matches Section 8 partial publication mockup)
           if let attempt = latestAttempt {
-            attemptStatusCard(attempt: attempt, composition: comp, account: account)
+            let pending = [.uploading, .processing, .needsVerification].contains(attempt.state)
+            let current = attempt.state != .published || comp.isLockedAfterPublish
+            if pending || (current && manualURL == nil) {
+              attemptStatusCard(attempt: attempt, composition: comp, account: account)
+            }
           }
 
           // Validation issues
@@ -659,14 +666,14 @@ struct ComposerView: View {
             .foregroundStyle(.secondary)
 
           ForEach(activeCompositions) { comp in
-            let issues = issuesFor(comp)
-            let blocker = issues.first(where: { $0.severity == .blocker })
+            let blocker = comp.isLockedAfterPublish ? nil : issuesFor(comp).first { $0.severity == .blocker }
+            let status = comp.isLockedAfterPublish ? "published" : "ready"
             HStack(alignment: .top, spacing: 8) {
               Image(systemName: blocker == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(blocker == nil ? .green : .orange)
                 .font(.caption)
               VStack(alignment: .leading, spacing: 2) {
-                Text(blocker == nil ? "\(comp.destinationName) ready" : "\(comp.destinationName): \(blocker!.suggestedAction ?? blocker!.message)")
+                Text(blocker.map { "\(comp.destinationName): \($0.suggestedAction ?? $0.message)" } ?? "\(comp.destinationName) \(status)")
                   .font(.caption.weight(.medium))
                 if let blocker {
                   Text(blocker.message)
@@ -804,6 +811,22 @@ struct ComposerView: View {
 
   // MARK: - Footer
 
+  private func shareInBrowser(_ plan: BrowserSharePlan, for comp: PlatformComposition) {
+    if plan.copiesTextToClipboard && !plan.composedText.isEmpty {
+      NSPasteboard.general.clearContents()
+      guard NSPasteboard.general.setString(plan.composedText, forType: .string) else {
+        studio.showOverlay("Couldn’t copy the caption. Try again.", symbol: "exclamationmark.triangle", isError: true)
+        return
+      }
+    }
+    guard NSWorkspace.shared.open(plan.url) else {
+      studio.showOverlay("Couldn’t open \(comp.destinationName) in your browser", symbol: "exclamationmark.triangle", isError: true)
+      return
+    }
+    linkTarget = comp
+    studio.showOverlay(plan.openedMessage, symbol: "safari")
+  }
+
   private var footerActionBar: some View {
     let selected = directCompositions.filter(\.selectedForPublish)
     return HStack(spacing: 10) {
@@ -814,7 +837,7 @@ struct ComposerView: View {
         .buttonStyle(.bordered)
 
         Button("Attach Live URL…") {
-          showAttachLiveURLSheet = true
+          linkTarget = comp
         }
         .buttonStyle(.borderless)
         .font(.callout)
@@ -826,19 +849,7 @@ struct ComposerView: View {
         let attached = studio.attachedMedia(for: comp)
         let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(comp), hasMedia: !attached.isEmpty)
         Button {
-          guard let plan else { return }
-          if plan.copiesTextToClipboard && !plan.composedText.isEmpty {
-            NSPasteboard.general.clearContents()
-            guard NSPasteboard.general.setString(plan.composedText, forType: .string) else {
-              studio.showOverlay("Couldn’t copy the caption. Try again.", symbol: "exclamationmark.triangle", isError: true)
-              return
-            }
-          }
-          guard NSWorkspace.shared.open(plan.url) else {
-            studio.showOverlay("Couldn’t open \(comp.destinationName) in your browser", symbol: "exclamationmark.triangle", isError: true)
-            return
-          }
-          studio.showOverlay(plan.openedMessage, symbol: "safari")
+          if let plan { shareInBrowser(plan, for: comp) }
         } label: {
           let copyAndOpen = comp.publishURL != nil || (comp.platform == .x && plan?.copiesTextToClipboard == true)
           Label(copyAndOpen ? "Copy & Open \(comp.destinationName)" : "Share to \(comp.destinationName)", systemImage: "arrow.up.right.square")
@@ -918,6 +929,14 @@ struct ComposerView: View {
     }
   }
 
+  private func manualPostURL(for comp: PlatformComposition) -> URL? {
+    guard comp.isLockedAfterPublish, let hash = comp.approvedContentHash else { return nil }
+    let receipt = studio.publishedPosts.first {
+      $0.compositionID == comp.id && $0.attemptID == nil && $0.approvedContentHash == hash
+    }
+    return receipt.flatMap { BrowserSharePlan.browserURL($0.publishedURL) }
+  }
+
   private func accountFor(_ comp: PlatformComposition) -> PublishingAccount? {
     if comp.platform == .custom || comp.publishURL != nil { return nil }
     if comp.platform == .x {
@@ -985,17 +1004,24 @@ struct ComposerView: View {
     )
   }
 
-  private var batchStatusSummary: (ready: Int, needAction: Int) {
+  private var batchStatusSummary: String {
+    var published = 0
     var ready = 0
     var needAction = 0
     for comp in activeCompositions {
-      if issuesFor(comp).contains(where: { $0.severity == .blocker }) {
+      if comp.isLockedAfterPublish {
+        published += 1
+      } else if issuesFor(comp).contains(where: { $0.severity == .blocker }) {
         needAction += 1
       } else {
         ready += 1
       }
     }
-    return (ready, needAction)
+    var parts: [String] = []
+    if published > 0 { parts.append("\(published) published") }
+    if ready > 0 || published == 0 { parts.append("\(ready) ready") }
+    if needAction > 0 || published == 0 { parts.append("\(needAction) need action") }
+    return parts.joined(separator: " · ")
   }
 
   private func attemptColor(_ state: PublicationState) -> Color {
@@ -1136,50 +1162,6 @@ struct PublishConfirmationSheet: View {
       .padding(16)
     }
     .frame(width: 540, height: min(610, 270 + CGFloat(max(0, rows.count - 1)) * 100))
-  }
-}
-
-struct AttachLivePostSheet: View {
-  @Environment(\.dismiss) private var dismiss
-  let destination: String
-  let onAttach: (String, String) -> Void
-  @State private var postURL = ""
-  @State private var remoteID = ""
-
-  var body: some View {
-    VStack(spacing: 0) {
-      HStack {
-        Text("Attach Live \(destination) Post")
-          .font(.headline)
-        Spacer()
-        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-      }
-      .padding(18)
-      Divider()
-
-      Form {
-        TextField("Live Post URL", text: $postURL)
-        TextField("Remote Post ID (optional)", text: $remoteID)
-        Text("Exported posts are not marked as published automatically. Attach the live URL to enable analytics tracking where authorized.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-      }
-      .formStyle(.grouped)
-
-      Divider()
-      HStack {
-        Spacer()
-        Button("Attach & Track") {
-          let resolvedID = remoteID.trimmed.isEmpty ? (URL(string: postURL)?.lastPathComponent ?? UUID().uuidString) : remoteID.trimmed
-          onAttach(postURL.trimmed, resolvedID)
-          dismiss()
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(URL(string: postURL.trimmed) == nil)
-      }
-      .padding(16)
-    }
-    .frame(minWidth: 440, minHeight: 300)
   }
 }
 

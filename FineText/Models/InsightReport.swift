@@ -119,22 +119,8 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
   }
 }
 
-/// Only native, data-bound visualizations may be selected by a provider.
+/// The written answer that earlier versions saved with a report made in the Insights chat.
 struct InsightDashboard: Codable, Sendable {
-  enum Chart: String, Codable { case bars, cards, table }
-  enum Inline: String, Codable { case comparison, sample, none }
   let title: String
   let answer: String
-  let chart: Chart
-  let inline: Inline
-  let followUp: String
-
-  static func parse(_ text: String) throws -> Self {
-    guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else {
-      throw APIError.decoding("Expected a dashboard.")
-    }
-    let result = try JSONDecoder().decode(Self.self, from: Data(text[start...end].utf8))
-    guard !result.title.trimmed.isEmpty, !result.answer.trimmed.isEmpty else { throw APIError.empty }
-    return result
-  }
 }

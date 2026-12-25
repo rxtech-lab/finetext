@@ -8,7 +8,7 @@ import SwiftUI
 
 /// Local interactive state for a single rendered `AgentUISpec` tree.
 @MainActor @Observable final class AgentUIState {
-  let spec: AgentUISpec
+  private(set) var spec: AgentUISpec
   var values: [String: AgentUIValue] = [:]
   var activePresentationID: String?
   var statusBanner: (message: String, isError: Bool)?
@@ -18,6 +18,13 @@ import SwiftUI
   init(spec: AgentUISpec) {
     self.spec = spec
     seedDefaults()
+  }
+
+  /// Live components refill their numbers. Keep what the user typed or opened.
+  func update(_ next: AgentUISpec) {
+    let added = Set(next.elements.keys).subtracting(spec.elements.keys)
+    spec = next
+    if !added.isEmpty { seedDefaults(onlyIDs: added) }
   }
 
   func seedDefaults(onlyIDs: Set<String>? = nil) {
@@ -198,7 +205,8 @@ struct AgentUICardView: View {
             .help("Expand view")
           }
         }
-        AgentJSONUIView(spec: card.spec)
+        AgentLiveUIView(spec: card.spec)
+        if let id = card.insightComponentID { AddInsightComponentButton(componentID: id) }
       }
       .padding(14)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -335,7 +343,7 @@ private struct AgentViewToolRow: View {
     let shape = RoundedRectangle(cornerRadius: theme.cornerRadius)
     Button(action: onOpen) {
       HStack(spacing: 8) {
-        Image(systemName: isQuestion ? "questionmark.bubble" : "rectangle.on.rectangle")
+        Image(systemName: isQuestion ? "questionmark.bubble" : card.insightComponentID != nil ? "chart.bar.xaxis" : "rectangle.on.rectangle")
           .foregroundStyle(theme.accent)
           .frame(width: 16)
         Text(AgentToolTitle.title(call.name))
@@ -386,10 +394,14 @@ struct AgentUIDialogSheet: View {
       .padding(18)
       Divider()
       ScrollView {
-        AgentJSONUIView(spec: card.spec)
+        AgentLiveUIView(spec: card.spec)
           .padding(20)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+      if let id = card.insightComponentID {
+        Divider()
+        AddInsightComponentButton(componentID: id).padding(14)
+      }
     }
     #if os(macOS)
     .frame(minWidth: 560, idealWidth: 680, maxWidth: .infinity, minHeight: 500, idealHeight: 620, maxHeight: .infinity)
@@ -397,10 +409,49 @@ struct AgentUIDialogSheet: View {
   }
 }
 
+/// Answers any `$query` values from the published posts, then renders the spec.
+struct AgentLiveUIView: View {
+  @Environment(StudioController.self) private var studio
+  let spec: AgentUISpec
+
+  var body: some View {
+    if spec.hasInsightQueries {
+      AgentJSONUIView(spec: spec.filled(with: studio.insights.dataset(for: studio.publishedPosts), scope: studio.insights.scope).spec)
+    } else {
+      AgentJSONUIView(spec: spec)
+    }
+  }
+}
+
+/// The agent only prepares a component. This puts it on the dashboard.
+private struct AddInsightComponentButton: View {
+  @Environment(StudioController.self) private var studio
+  let componentID: String
+
+  var body: some View {
+    let added = studio.insights.contains(componentID)
+    HStack {
+      if let component = studio.insights.createdComponent(componentID) {
+        Button(added ? "Added to Insights" : "Add to Insights", systemImage: added ? "checkmark" : "plus") {
+          studio.insights.add(component)
+          studio.showOverlay("Added “\(component.title)” to Insights", symbol: "rectangle.badge.plus")
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(added)
+        .accessibilityIdentifier("insights.addCreated")
+      } else {
+        Text("This component was deleted.").font(.caption).foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 0)
+    }
+  }
+}
+
 /// Native SwiftUI renderer for a validated `AgentUISpec` tree.
 struct AgentJSONUIView: View {
   let spec: AgentUISpec
   @State private var state: AgentUIState
+  @Environment(\.agentUIFillsCard) private var fillsCard
 
   init(spec: AgentUISpec) {
     self.spec = spec
@@ -438,7 +489,8 @@ struct AgentJSONUIView: View {
 
   var body: some View {
     AgentUIElementView(elementID: spec.root, state: state, enclosingFormID: nil)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity, maxHeight: fillsCard ? .infinity : nil, alignment: .topLeading)
+      .onChange(of: spec) { state.update(spec) }
       .overlay(alignment: .bottom) {
         if let presented = presentedElement, presented.element.type == .overlay {
           overlayCard(id: presented.id, element: presented.element)
@@ -553,6 +605,8 @@ private struct AgentUIElementView: View {
   let elementID: String
   @Bindable var state: AgentUIState
   let enclosingFormID: String?
+  @Environment(\.agentUIFillsCard) private var fillsCard
+  @Environment(\.agentUIInCard) private var inCard
 
   var body: some View {
     if let element = state.spec.elements[elementID], state.isVisible(element) {
@@ -597,6 +651,10 @@ private struct AgentUIElementView: View {
       tableView(element)
     case .barChart:
       barChartView(element)
+    case .columnChart:
+      chartView(element, style: .columns)
+    case .lineChart:
+      chartView(element, style: .line)
     case .progress:
       progressView(element)
     case .code:
@@ -793,23 +851,44 @@ private struct AgentUIElementView: View {
     )
     let detail = element.props["detail"]?.stringValue
     let color = toneColor(element.props["tone"]?.stringValue)
-    return VStack(alignment: .leading, spacing: 4) {
-      Text(label)
-        .font(.caption.weight(.medium))
-        .foregroundStyle(.secondary)
+    // Only a card holding nothing but this number leaves the title and background to the card.
+    let plain = fillsCard && state.spec.root == elementID
+    return VStack(alignment: .leading, spacing: plain ? 2 : 4) {
+      if !label.isEmpty {
+        Text(label)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.secondary)
+      }
       Text(formatted)
-        .font(.title3.bold().monospacedDigit())
+        .font(plain ? .title.weight(.semibold) : .title3.bold())
         .foregroundStyle(element.props["tone"] == nil ? .primary : color)
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
         .textSelection(.enabled)
       if let detail, !detail.isEmpty {
         Text(detail)
-          .font(.caption2)
+          .font(plain ? .caption : .caption2)
           .foregroundStyle(.secondary)
+          .lineLimit(plain ? 1 : nil)
+          .minimumScaleFactor(plain ? 0.75 : 1)
+      }
+      if let trend = element.props["trend"]?.arrayValue, trend.count > 1 {
+        AgentUIChartView(items: trend, style: .spark, format: nil).padding(.top, 4)
       }
     }
-    .padding(11)
+    .padding(plain ? 0 : 11)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .background(color.opacity(plain ? 0 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+  }
+
+  private func chartView(_ element: AgentUIElement, style: AgentUIChartView.Style) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let title = element.props["title"]?.stringValue, !title.isEmpty {
+        Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      }
+      AgentUIChartView(items: element.props["items"]?.arrayValue ?? [], style: style, format: element.props["format"]?.stringValue,
+                       currency: element.props["currency"]?.stringValue, valueLabel: element.props["valueLabel"]?.stringValue)
+    }
   }
 
   private func calloutView(_ element: AgentUIElement) -> some View {
@@ -906,51 +985,60 @@ private struct AgentUIElementView: View {
   }
 
   private func tableView(_ element: AgentUIElement) -> some View {
-    let columns = element.props["columns"]?.arrayValue ?? []
-    let rows = element.props["rows"]?.arrayValue ?? []
+    // The card already frames it.
+    let plain = inCard
     return VStack(alignment: .leading, spacing: 6) {
       if let caption = element.props["caption"]?.stringValue, !caption.isEmpty {
         Text(caption).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
       }
-      ScrollView(.horizontal, showsIndicators: false) {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-          GridRow {
-            ForEach(Array(columns.enumerated()), id: \.offset) { _, col in
-              Text(col["label"]?.stringValue ?? col["key"]?.stringValue ?? "")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .gridColumnAlignment(columnAlignment(col["align"]?.stringValue))
-            }
-          }
-          Divider().gridCellUnsizedAxes(.horizontal)
-          ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-            let style = row["style"]?.stringValue?.lowercased() ?? "default"
-            let cells = row["cells"]?.objectValue ?? [:]
-            GridRow {
-              ForEach(Array(columns.enumerated()), id: \.offset) { _, col in
-                let key = col["key"]?.stringValue ?? ""
-                let rawCell = cells[key]
-                let value = rawCell?.objectValue?["value"] ?? rawCell
-                let detail = rawCell?.objectValue?["detail"]?.stringValue
-                let tone = rawCell?.objectValue?["tone"]?.stringValue
-                let formatted = AgentUIFormatter.format(value, format: col["format"]?.stringValue, currency: col["currency"]?.stringValue)
-                VStack(alignment: horizontalAlignment(col["align"]?.stringValue), spacing: 1) {
-                  Text(formatted)
-                    .font(style == "emphasis" || style == "total" ? .callout.weight(.semibold) : .callout)
-                    .monospacedDigit()
-                    .foregroundStyle(style == "muted" ? .secondary : textToneColor(tone))
-                  if let detail, !detail.isEmpty {
-                    Text(detail).font(.caption2).foregroundStyle(.secondary)
-                  }
-                }
+      ViewThatFits(in: .horizontal) {
+        tableGrid(element, stretches: true).padding(plain ? 0 : 10)
+        ScrollView(.horizontal, showsIndicators: false) {
+          tableGrid(element, stretches: false).padding(plain ? 0 : 10)
+        }
+      }
+      .background(.primary.opacity(plain ? 0 : 0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator.opacity(plain ? 0 : 0.5)))
+    }
+  }
+
+  private func tableGrid(_ element: AgentUIElement, stretches: Bool) -> some View {
+    let columns = element.props["columns"]?.arrayValue ?? []
+    let rows = element.props["rows"]?.arrayValue ?? []
+    return Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+      GridRow {
+        ForEach(Array(columns.enumerated()), id: \.offset) { index, col in
+          Text(col["label"]?.stringValue ?? col["key"]?.stringValue ?? "")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: stretches && index == 0 ? .infinity : nil, alignment: .leading)
+            .gridColumnAlignment(columnAlignment(col["align"]?.stringValue))
+        }
+      }
+      Divider().gridCellUnsizedAxes(.horizontal)
+      ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+        let style = row["style"]?.stringValue?.lowercased() ?? "default"
+        let cells = row["cells"]?.objectValue ?? [:]
+        GridRow {
+          ForEach(Array(columns.enumerated()), id: \.offset) { _, col in
+            let key = col["key"]?.stringValue ?? ""
+            let rawCell = cells[key]
+            let value = rawCell?.objectValue?["value"] ?? rawCell
+            let detail = rawCell?.objectValue?["detail"]?.stringValue
+            let tone = rawCell?.objectValue?["tone"]?.stringValue
+            let formatted = AgentUIFormatter.format(value, format: col["format"]?.stringValue, currency: col["currency"]?.stringValue)
+            VStack(alignment: horizontalAlignment(col["align"]?.stringValue), spacing: 1) {
+              Text(formatted)
+                .font(style == "emphasis" || style == "total" ? .callout.weight(.semibold) : .callout)
+                .monospacedDigit()
+                .foregroundStyle(style == "muted" ? .secondary : textToneColor(tone))
+              if let detail, !detail.isEmpty {
+                Text(detail).font(.caption2).foregroundStyle(.secondary)
               }
             }
           }
         }
-        .padding(10)
       }
-      .background(.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-      .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator.opacity(0.5)))
     }
   }
 
@@ -968,7 +1056,7 @@ private struct AgentUIElementView: View {
         let color = toneColor(item["tone"]?.stringValue ?? "accent")
         VStack(alignment: .leading, spacing: 4) {
           HStack {
-            Text(item["label"]?.stringValue ?? "").font(.callout)
+            Text(item["label"]?.stringValue ?? "").font(.callout).lineLimit(1).truncationMode(.tail)
             Spacer()
             if let detail = item["detail"]?.stringValue, !detail.isEmpty {
               Text(detail).font(.caption).foregroundStyle(.secondary)
@@ -976,9 +1064,16 @@ private struct AgentUIElementView: View {
             Text(AgentUIFormatter.format(item["value"], format: format, currency: currency))
               .font(.callout.weight(.semibold).monospacedDigit())
           }
-          ProgressView(value: val, total: maxVal)
-            .tint(color)
+          Capsule().fill(color.opacity(0.14))
+            .frame(height: 8)
+            .overlay(alignment: .leading) {
+              GeometryReader { proxy in
+                Capsule().fill(color).frame(width: val > 0 ? max(8, proxy.size.width * val / maxVal) : 0)
+              }
+            }
+            .accessibilityHidden(true)
         }
+        .accessibilityElement(children: .combine)
       }
     }
   }

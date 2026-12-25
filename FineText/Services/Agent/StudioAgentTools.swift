@@ -85,6 +85,9 @@ enum AgentToolTitle {
     "delete_composition": "Delete post",
     "recompose_posts": "Recompose from previous run",
     "show_ui": "Show summary",
+    "create_insight_component": "Create Insights component",
+    "query_insights": "Check analytics",
+    "analyze_posts": "Compare posts",
     "ask_user": "Question for you",
   ]
 
@@ -118,10 +121,13 @@ extension AgentToolCall {
   var uiCard: AgentUICard? {
     switch MCPToolName.bare(name) {
     case "show_ui": try? StudioAgentTools.uiCard(.object(input))
+    case "create_insight_component": try? StudioAgentTools.insightCard(.object(input), componentID: insightComponentID)
     case "ask_user": questionCard
     default: nil
     }
   }
+
+  private var insightComponentID: String? { decodedResult("component_id")?.stringValue }
 
   private var questionCard: AgentUICard? {
     let questions = StudioAgentTools.parseQuestionItems(.object(input))
@@ -152,12 +158,16 @@ extension AgentToolCall {
 
   /// The chosen answers for each question. Some agents wrap a tool's text in MCP `content`.
   private var questionAnswers: [[String]] {
+    decodedResult("responses")?.arrayValue?.map { $0["answers"]?.arrayValue?.compactMap(\.stringValue) ?? [] } ?? []
+  }
+
+  /// One field of the tool's JSON result.
+  private func decodedResult(_ key: String) -> JSONValue? {
     func decode(_ text: String?) -> JSONValue? {
       text.flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }
     }
     let output = decode(result)
-    let responses = output?["responses"] ?? decode((output?["content"] ?? output)?[0]?["text"]?.stringValue)?["responses"]
-    return responses?.arrayValue?.map { $0["answers"]?.arrayValue?.compactMap(\.stringValue) ?? [] } ?? []
+    return output?[key] ?? decode((output?["content"] ?? output)?[0]?["text"]?.stringValue)?[key]
   }
 }
 
@@ -228,7 +238,7 @@ extension AgentToolCall {
     in the chat (or in a dialog when explicitly requested). After calling `show_ui`, reply with a brief \
     takeaway instead of repeating the full card content in prose.
   - Use only the provided FineText tools. Do not read local files, run shell commands, or invoke unrelated tools.
-  """
+  """ + "\n" + insightInstructions
 
   static func makeTools(
     studio: StudioController,
@@ -265,7 +275,7 @@ extension AgentToolCall {
       addAccountTool(studio: studio, host: host),
       showUITool(host: host),
       askUserTool(host: host),
-    ]
+    ] + insightTools(studio: studio, host: host)
     #if os(macOS)
     return tools + [listVideoModelsTool(studio: studio)]
     #else
@@ -1512,6 +1522,7 @@ extension AgentToolCall {
       List (items: string[], ordered?), Steps (items: [{title, detail?, status?: pending|active|done|failed}]), \
       Table (caption?, columns: [{key, label, align?, format?, currency?}], rows: [{cells, style?}]), \
       BarChart (title?, format?, currency?, items: [{label, value, detail?, tone?}]), \
+      LineChart and ColumnChart (title?, format?, currency?, valueLabel?, items: [{label, value}]), \
       Progress (label, value, total?, detail?, tone?), Code (code, language?, caption?), Divider, \
       Link (title, url), Image (url https, caption?, aspect?), Gallery (images: [{url, caption?}]).
       Controls: Button (label, action: {type: present|dismiss|set|reset|submit, ...}, role?, disabled?), \

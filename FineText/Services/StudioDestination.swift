@@ -1,12 +1,12 @@
 /// Primary navigation destinations in FineText's three-column main window.
 enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
+  case insights
   case drafts
   case menuBarHistory
   case flows
   case mediaLibrary
   case composer
   case published
-  case insights
   case accounts
 
   var id: String { rawValue }
