@@ -98,7 +98,7 @@ const copy: Record<Locale, typeof en> = {
 };
 
 export function playgroundMessages(locale: Locale) {
-  const { playground: title, original: draft, draft: sample } = messages[locale];
+  const { playground: title, motion: { original: draft, draft: sample } } = messages[locale];
   return { ...copy[locale], title, draft, sample };
 }
 

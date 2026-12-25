@@ -10,7 +10,7 @@ import { repository } from "@/lib/release-data";
 import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 import { Icon } from "@/components/icon";
 import { ModelChips } from "@/components/model-chips";
-import { FeaturePreview } from "@/components/feature-preview";
+import { FeatureStory } from "@/components/feature-story";
 import { tutorialsFor, tutorialUI } from "@/lib/tutorials";
 import "./home.css";
 
@@ -74,7 +74,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
         </div>
       </section>
 
-      <FeaturePreview text={t} />
+      <FeatureStory text={t} />
 
       <section className="models">
         <div className="wrap">

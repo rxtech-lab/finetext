@@ -3,7 +3,7 @@ import { isLocale, locales, type Locale } from "@/lib/locales";
 import { headline, messages } from "@/lib/messages";
 import { iconSvg } from "@/lib/icon-svg";
 
-export const alt = "FineText — rewrite, translate, and create images from your Mac’s menu bar";
+export const alt = "FineText — write, illustrate, and publish your posts from your Mac";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
