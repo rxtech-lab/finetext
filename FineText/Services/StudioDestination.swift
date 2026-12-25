@@ -7,6 +7,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
   case mediaLibrary
   case composer
   case published
+  case blog
   case accounts
 
   var id: String { rawValue }
@@ -20,6 +21,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     case .composer: "Composer"
     case .published: "Published"
     case .insights: "Insights"
+    case .blog: "Flowcy Blog"
     case .accounts: "Accounts"
     }
   }
@@ -33,6 +35,7 @@ enum StudioDestination: String, CaseIterable, Identifiable, Hashable, Sendable {
     case .composer: "paperplane"
     case .published: "checkmark.circle"
     case .insights: "chart.line.uptrend.xyaxis"
+    case .blog: "newspaper"
     case .accounts: "person.crop.circle"
     }
   }

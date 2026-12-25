@@ -19,30 +19,78 @@ struct DraftReportButton: View {
         if settings { settings = false; onSettings() }
         if let handoff { studio.improveFlow(from: handoff, openWindow: openWindow); self.handoff = nil }
       }) {
-        NavigationStack {
-          ScrollView {
-            PostReportSection(subject: .draft(draftID), onImprove: { handoff = $0; showing = false }) {
-              settings = true
-              showing = false
-            }
-            .padding(20)
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .navigationTitle("Draft Report")
-          .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showing = false } } }
-          #if os(iOS)
-          .navigationBarTitleDisplayMode(.inline)
-          #endif
-        }
-        #if os(macOS)
-        .frame(width: 660, height: 680)
-        .overlay(alignment: .bottom) {
-          if let overlay = studio.actionOverlay { ActionStatusOverlayView(overlay: overlay).padding() }
-        }
-        #else
-        .modifier(StatusOverlay())
-        #endif
+        DraftReportSheet(
+          draftID: draftID,
+          onImprove: { handoff = $0; showing = false },
+          onSettings: { settings = true; showing = false },
+          onDone: { showing = false }
+        )
       }
+  }
+}
+
+/// Hosts `@Query` inside the sheet's SwiftData environment (macOS toolbar items don't reliably drive `@Query`).
+private struct DraftReportSheet: View {
+  @Environment(StudioController.self) private var studio
+  @Query(sort: \InsightReport.createdAt, order: .reverse) private var reports: [InsightReport]
+  let draftID: UUID
+  let onImprove: (InsightReport) -> Void
+  let onSettings: () -> Void
+  let onDone: () -> Void
+
+  var body: some View {
+    let subject = ReportSubject.draft(draftID)
+    let report = reports.first { $0.subject == subject }
+    let phase = studio.postReports.phase(subject)
+    let draftTitle = studio.drafts.first { $0.id == draftID }?.displayTitle
+    #if os(macOS)
+    VStack(spacing: 0) {
+      HStack(spacing: 10) {
+        Text("Draft Report")
+          .font(.headline)
+        Spacer()
+        if let report, phase == nil {
+          ReportPDFExportButton(report: report, titleOverride: draftTitle)
+            .buttonStyle(.bordered)
+        }
+        Button("Done", action: onDone)
+          .buttonStyle(.borderedProminent)
+          .keyboardShortcut(.cancelAction)
+      }
+      .padding(.horizontal, 20)
+      .padding(.vertical, 14)
+      Divider()
+      ScrollView {
+        PostReportSection(subject: subject, onImprove: onImprove, onSettings: onSettings)
+          .padding(20)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .frame(width: 660, height: 680)
+    .overlay(alignment: .bottom) {
+      if let overlay = studio.actionOverlay { ActionStatusOverlayView(overlay: overlay).padding() }
+    }
+    #else
+    NavigationStack {
+      ScrollView {
+        PostReportSection(subject: subject, onImprove: onImprove, onSettings: onSettings)
+          .padding(20)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .navigationTitle("Draft Report")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        if let report, phase == nil {
+          ToolbarItem(placement: .primaryAction) {
+            ReportPDFExportButton(report: report, titleOverride: draftTitle)
+              .labelStyle(.titleAndIcon)
+          }
+        }
+        ToolbarItem(placement: .confirmationAction) { Button("Done", action: onDone) }
+      }
+    }
+    .modifier(StatusOverlay())
+    #endif
   }
 }
 
@@ -71,13 +119,24 @@ struct PostReportSection: View {
           if report != nil && phase == nil { writeButton("Update Report", measured: measured).buttonStyle(.bordered) }
         }
       } else {
-        HStack {
+        HStack(spacing: 8) {
           Text("Report").font(.headline)
-          Spacer()
+          Spacer(minLength: 4)
           if reports.contains(where: { $0.id != report?.id }) {
             Button("All Reports") { showsAll = true }.buttonStyle(.borderless)
           }
-          if report != nil && phase == nil { writeButton("Update Report", measured: measured).buttonStyle(.bordered) }
+          if let report, phase == nil {
+            ViewThatFits(in: .horizontal) {
+              HStack(spacing: 8) {
+                ReportPDFExportButton(report: report).buttonStyle(.bordered)
+                writeButton("Update Report", measured: measured).buttonStyle(.bordered)
+              }
+              HStack(spacing: 6) {
+                ReportPDFExportButton(report: report, compact: true).buttonStyle(.bordered)
+                writeButton("Update Report", measured: measured).buttonStyle(.bordered)
+              }
+            }
+          }
         }
       }
       if let phase {

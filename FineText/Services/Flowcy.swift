@@ -214,17 +214,27 @@ import RxAuthSwift
     return try await Self.collect(bytes, limit: 1_000_000)
   }
 
+  func blogRequest(_ suffix: String = "", offset: Int? = nil, body: Data? = nil, update: Bool = false) async throws -> Data {
+    let query = offset.map { [URLQueryItem(name: "offset", value: String($0))] } ?? []
+    let (bytes, _) = try await send("admin/blog" + suffix, body: body, accept: "application/json",
+                                    baseURL: FlowcyEndpoint.mediaBaseURL, query: query, method: update ? "PUT" : nil)
+    return try await Self.collect(bytes, limit: 4_500_000)
+  }
+
   // MARK: - HTTP
 
   private func send(
-    _ path: String, body: Data? = nil, accept: String? = nil, baseURL: URL = FlowcyEndpoint.baseURL
+    _ path: String, body: Data? = nil, accept: String? = nil, baseURL: URL = FlowcyEndpoint.baseURL,
+    query: [URLQueryItem] = [], method: String? = nil
   ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
     for forceRefresh in [false, true] {
       let token = try await accessToken(forceRefresh: forceRefresh)
-      var request = URLRequest(url: baseURL.appending(path: "api/v1").appending(path: path),
+      var url = baseURL.appending(path: "api/v1").appending(path: path)
+      if !query.isEmpty { url.append(queryItems: query) }
+      var request = URLRequest(url: url,
                                // Without streaming nothing arrives until the whole reply is written.
                                timeoutInterval: path == "chat/completions" ? 300 : 120)
-      request.httpMethod = body == nil ? "GET" : "POST"
+      request.httpMethod = method ?? (body == nil ? "GET" : "POST")
       request.httpBody = body
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")

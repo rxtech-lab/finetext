@@ -339,6 +339,7 @@ import SwiftUI
       (.flows, "02-flow-editor"),
       (.composer, "03-composer"),
       (.published, "04-published"),
+      (.blog, "06-blog"),
       (.insights, "05-insights"),
     ]
     let appearances: [(NSAppearance.Name, ColorScheme, String)] = [

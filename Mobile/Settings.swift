@@ -150,7 +150,7 @@ private extension FlowcyAccount {
   var accountName: String { user?.email ?? user?.name ?? user?.id ?? "" }
 }
 
-private struct FlowcySignIn: View {
+struct FlowcySignIn: View {
   @Environment(MobileStudio.self) private var studio
   @Environment(\.dismiss) private var dismiss
   let onSignedIn: () -> Void

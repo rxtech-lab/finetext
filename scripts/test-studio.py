@@ -164,6 +164,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Insights/InsightPresets.swift',
         'FineText/Services/Insights/PostReport.swift',
         'FineText/Services/Insights/DraftReport.swift',
+        'FineText/Services/Insights/ReportPDFRenderer.swift',
         'FineText/Services/Agent/AgentActivity.swift',
         'FineText/Services/Agent/FilmPreview.swift',
         'FineText/Services/Agent/AgentUISpec.swift',

@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import PDFKit
 import SwiftData
 
 extension StudioWorkflowTests {
@@ -212,7 +214,148 @@ extension StudioWorkflowTests {
     // Reports from earlier versions have no visuals.
     let old = try JSONDecoder().decode(InsightDashboard.self, from: Data(#"{"title":"T","answer":"A"}"#.utf8))
     precondition(old.spec == nil && old.problems == nil && old.answer == "A")
+    try verifyReportPDFExport(postReport: saved, draftReport: updated[0], comparisonReport: comparison)
     print("PASS: post reports explain problems and changes, reach the agent, stream, chart only measured numbers, retry once, queue after a refresh and are saved with their visuals")
+  }
+
+  @MainActor static func verifyReportPDFExport(postReport: InsightReport, draftReport: InsightReport, comparisonReport: InsightReport) throws {
+    // Post report with charts, stats, findings and suggestions.
+    let postDoc = ReportPDFDocument(report: postReport)
+    let postData = try ReportPDFRenderer.render(postDoc)
+    precondition(postData.starts(with: Data("%PDF-".utf8)), "PDF must start with %PDF- header")
+    guard let postPDF = PDFDocument(data: postData) else { preconditionFailure("Post PDF could not be parsed") }
+    precondition(postPDF.pageCount >= 1)
+    let pageRect = postPDF.page(at: 0)!.bounds(for: .mediaBox)
+    precondition(abs(pageRect.width - 612) < 1 && abs(pageRect.height - 792) < 1, "Expected US Letter page size")
+    let postText = postPDF.string ?? ""
+    precondition(postText.contains("POST PERFORMANCE REPORT"))
+    precondition(postText.contains(postDoc.title))
+    precondition(postText.contains("Page 1 of \(postPDF.pageCount)"))
+    precondition(postText.contains("Recommended Actions") || postText.contains("RECOMMENDED ACTIONS"))
+
+    // Draft report filename sanitization and kind badge.
+    let draftDoc = ReportPDFDocument(report: draftReport, titleOverride: "Launch / Q1: Overview")
+    precondition(draftDoc.kind == .draft)
+    precondition(!draftDoc.suggestedFilename.contains("/") && !draftDoc.suggestedFilename.contains(":") && draftDoc.suggestedFilename.hasSuffix(".pdf"))
+    let draftData = try ReportPDFRenderer.render(draftDoc)
+    guard let draftPDF = PDFDocument(data: draftData) else { preconditionFailure("Draft PDF could not be parsed") }
+    precondition((draftPDF.string ?? "").contains("DRAFT PERFORMANCE REPORT"))
+
+    // Comparison report with table and suggested workflow revision.
+    comparisonReport.groupComparisonsData = (try? JSONEncoder().encode([
+      InsightGroupComparison(groupName: "Short opening", postCount: 8, metricLabel: "Engagement rate", medianValue: 0.064, formattedValue: "6.4%"),
+      InsightGroupComparison(groupName: "Long opening", postCount: 6, metricLabel: "Engagement rate", medianValue: 0.031, formattedValue: "3.1%"),
+    ])) ?? Data()
+    comparisonReport.suggestedWorkflowID = UUID()
+    comparisonReport.suggestedWorkflowName = "Launch Flow"
+    comparisonReport.suggestedStepTitle = "Rewrite for X"
+    comparisonReport.oldInstruction = "Summarize the launch."
+    comparisonReport.newInstruction = "Open with one concrete benefit in under 10 words."
+    let compDoc = ReportPDFDocument(report: comparisonReport)
+    let compData = try ReportPDFRenderer.render(compDoc)
+    guard let compPDF = PDFDocument(data: compData) else { preconditionFailure("Comparison PDF could not be parsed") }
+    let compText = compPDF.string ?? ""
+    precondition(compText.contains("INSIGHTS ANALYSIS REPORT") && compText.contains("Short opening") && compText.contains("6.4%") && compText.contains("Rewrite for X"))
+
+    // Long report forces multi-page pagination with accurate Page X of Y footers.
+    let manyProblems = (1...8).map { i in
+      PostProblem(title: "Finding \(i): Reader retention dropped early",
+                  detail: "Across multiple observations, readers paused before the main takeaway and rarely scrolled past the opening paragraph.",
+                  evidence: "Impressions: \(i * 1000). Your typical post: 4,200.")
+    }
+    let manySuggestions = (1...6).map { i in
+      PostSuggestion(target: i % 2 == 0 ? .flow : .draft,
+                     title: "Action \(i): Tighten the opening hook",
+                     detail: "Lead with the specific outcome the reader gets in the first sentence, then end with one focused question.")
+    }
+    let longDoc = ReportPDFDocument(
+      kind: .post,
+      title: "Multi-Page Launch Retrospective",
+      headline: "Strong early discovery was offset by a slow second day.",
+      summary: "This extended test report verifies clean multi-page pagination, running headers, and exact page numbering.",
+      scopeSummary: "X · Compared with 14 other posts 4d after publishing",
+      modelName: "FineText Test Agent",
+      writtenAt: .now,
+      caveatText: "Topic, timing and audience can also affect results.",
+      strengths: Array(manyProblems.prefix(4)),
+      problems: manyProblems,
+      suggestions: manySuggestions,
+      spec: postDoc.spec,
+      comparisons: [],
+      comparablePostCount: 14,
+      excludedPostCount: 0,
+      exclusionReasons: [],
+      revision: nil
+    )
+    let longData = try ReportPDFRenderer.render(longDoc)
+    guard let longPDF = PDFDocument(data: longData) else { preconditionFailure("Multi-page PDF could not be parsed") }
+    precondition(longPDF.pageCount >= 2, "Expected multi-page PDF, got \(longPDF.pageCount)")
+    let lastPageText = longPDF.page(at: longPDF.pageCount - 1)?.string ?? ""
+    precondition(lastPageText.contains("Page \(longPDF.pageCount) of \(longPDF.pageCount)"))
+
+    // Two-column Grid of Cards after side-by-side charts must move together to page 2 without splitting columns.
+    let gridSpecJSON = #"""
+    {
+      "root": "root",
+      "elements": {
+        "root": {"type": "Stack", "props": {"gap": "large"}, "children": ["stats", "charts", "notesGrid", "nextCallout", "allNumbers"]},
+        "stats": {"type": "Grid", "props": {"columns": 3}, "children": ["s1", "s2", "s3"]},
+        "s1": {"type": "Stat", "props": {"label": "Views", "format": "number", "value": 356, "detail": "Most came early"}},
+        "s2": {"type": "Stat", "props": {"label": "Engagement rate", "format": "percent", "value": 0.028, "detail": "Likes and replies"}},
+        "s3": {"type": "Stat", "props": {"label": "Reply rate", "format": "percent", "value": 0.014, "detail": "Half were replies"}},
+        "charts": {"type": "Grid", "props": {"columns": 2}, "children": ["c1", "c2"]},
+        "c1": {"type": "LineChart", "props": {"title": "Views over time", "format": "number", "items": [{"label": "0h", "value": 150}, {"label": "6h", "value": 330}, {"label": "8h", "value": 356}]}},
+        "c2": {"type": "LineChart", "props": {"title": "Replies over time", "format": "number", "items": [{"label": "0h", "value": 1}, {"label": "6h", "value": 5}, {"label": "8h", "value": 5}]}},
+        "notesGrid": {"type": "Grid", "props": {"columns": 2}, "children": ["helped", "hurt"]},
+        "helped": {"type": "Card", "props": {"title": "What may have helped"}, "children": ["helpedList"]},
+        "helpedList": {"type": "List", "props": {"items": [
+          "Opening with a blunt question may have invited readers to answer back.",
+          "Sharing a concrete everyday example gave people something specific to discuss."
+        ]}},
+        "hurt": {"type": "Card", "props": {"title": "What may have hurt", "tone": "warning"}, "children": ["hurtList"]},
+        "hurtList": {"type": "List", "props": {"items": [
+          "The post packs many topics at once, so some readers may stop early.",
+          "It went out on a holiday when fewer people were checking X.",
+          "With small numbers from eight hours, plain chance may also play a big part."
+        ]}},
+        "nextCallout": {"type": "Callout", "props": {"title": "What to try next", "tone": "success", "text": "Pull one sharp idea into a shorter post ending with a single question."}},
+        "allNumbers": {"type": "Disclosure", "props": {"title": "All post numbers"}, "children": ["kv"]},
+        "kv": {"type": "KeyValue", "props": {"items": [
+          {"label": "Impressions", "value": 356, "format": "number"},
+          {"label": "Likes", "value": 5, "format": "number"},
+          {"label": "Replies", "value": 5, "format": "number"}
+        ]}}
+      }
+    }
+    """#
+    let gridSpec = try JSONDecoder().decode(AgentUISpec.self, from: Data(gridSpecJSON.utf8))
+    let gridDoc = ReportPDFDocument(
+      kind: .post,
+      title: "Two-Column Grid Pagination Test",
+      headline: "Early replies were strong, though views slowed after six hours.",
+      summary: "Verifies multi-column cards stay together on the same page instead of splitting across page breaks.",
+      scopeSummary: "X · No other posts to compare with yet",
+      modelName: "FineText Test Agent",
+      writtenAt: .now,
+      caveatText: "Topic, timing and audience can also affect results.",
+      strengths: [],
+      problems: [],
+      suggestions: [],
+      spec: gridSpec,
+      comparisons: [],
+      comparablePostCount: 0,
+      excludedPostCount: 0,
+      exclusionReasons: [],
+      revision: nil
+    )
+    let gridData = try ReportPDFRenderer.render(gridDoc)
+    guard let gridPDF = PDFDocument(data: gridData) else { preconditionFailure("Grid PDF could not be parsed") }
+    precondition(gridPDF.pageCount == 2, "Expected 2 pages for two-column grid report, got \(gridPDF.pageCount)")
+    let gridPage2 = gridPDF.page(at: 1)?.string ?? ""
+    precondition(gridPage2.contains("What may have helped") && gridPage2.contains("What may have hurt")
+                 && gridPage2.contains("What to try next") && gridPage2.contains("All post numbers"),
+                 "Both grid columns and following sections must stay cleanly together on page 2")
+    print("PASS: local green paper PDF export renders post, draft, comparison, and multi-page reports cleanly")
   }
 
   @MainActor static func verifyTrackingStatus(in directory: URL) async throws {

@@ -47,6 +47,24 @@ final class MobileWorkspaceTests: XCTestCase {
     return editor
   }
 
+  func testBlogComposer() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("blog")
+    let post = app.buttons["Inside the Flowcy workspace"].firstMatch
+    XCTAssertTrue(post.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["Finish rate"].exists)
+    capture("Blog dashboard")
+    post.tap()
+    XCTAssertTrue(app.navigationBars["Edit Blog Post"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.textFields["Title"].exists)
+    capture("Blog editor")
+    app.buttons["Media"].firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["Post Media"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Cover Image"].exists)
+    XCTAssertTrue(app.staticTexts["Video"].exists)
+    capture("Blog media")
+  }
+
   func testServerAccountConnection() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("accounts")
