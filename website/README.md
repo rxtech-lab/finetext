@@ -11,6 +11,29 @@ bun run dev
 Open http://localhost:3000. For production: `bun run build` then `bun run start`.
 Deploy as a Next.js project with **website** as the root directory (for example on Vercel). No static export: GitHub release discovery needs a server. No API key is required for public releases. Optionally set `GITHUB_TOKEN` server-side to increase GitHub rate limits; never use a `NEXT_PUBLIC_` token.
 
+## Cloudflare Workers
+
+Use `/website` as the build root, `bun run build` as the build command and
+`npx wrangler deploy` as the deploy command. Workers Builds sets `WORKERS_CI`,
+which selects OpenNext. Other environments use the standard Next.js build.
+
+Keep the Worker name and `WORKER_SELF_REFERENCE` service in `wrangler.jsonc`
+identical. The Worker is named `finetext`, while the npm package is
+`finetext-website`. Runtime variables and secrets stay in the Cloudflare dashboard.
+
+For branch builds, use `npx wrangler preview`. The build stages the prerendered
+pages and preset catalog with the static assets because Wrangler previews skip
+OpenNext’s deploy step. The preview block binds Images and leaves production
+services and credentials out of the preview configuration.
+
+To check the bundle locally without uploading it, run these commands from `website/`.
+
+```sh
+bun install --frozen-lockfile
+WORKERS_CI=1 bun run build
+npx wrangler deploy --dry-run
+```
+
 ## Languages
 
 Localized routes: `/en`, `/zh-CN`, `/zh-TW`, `/zh-HK`. `/` redirects using the saved `finetext-locale` cookie, then the browser’s weighted `Accept-Language` header, then English. Explicit locale URLs always win. The language dialog stores an explicit choice for one year. Translation copy lives in `src/lib/messages.ts`.
