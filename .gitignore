@@ -10,3 +10,4 @@ FineText.dmg
 __pycache__/
 
 /.env
+/.wrangler/cache/wrangler-account.json

@@ -356,18 +356,12 @@ import UIKit
       grantedScopes: result.grantedScopes,
       publishingPermission: result.publishingPermission,
       analyticsPermission: result.analyticsPermission,
-      tokenExpiresAt: result.expiresAt,
       isSimulated: false
     )
     account.lastVerifiedAt = .now
     studio.context.insert(account)
     do {
       try studio.context.save()
-      OAuthPKCEHelper.storeTokens(
-        for: account,
-        accessToken: result.accessToken,
-        refreshToken: result.refreshToken
-      )
       studio.reloadAll()
       studio.showOverlay("Connected \(account.platform.displayName) (\(account.handle))", symbol: "checkmark.circle")
       guard let continuation = addAccountContinuation else { return }

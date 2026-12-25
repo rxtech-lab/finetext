@@ -66,7 +66,7 @@ enum AnalyticsRefreshPolicy: String, CaseIterable, Codable, Identifiable, Sendab
 }
 
 /// Connected social account storing publishing and analytics permissions independently.
-/// OAuth tokens live in macOS Keychain; only opaque metadata is persisted in SwiftData.
+/// Provider tokens stay on the FineText server. SwiftData stores account metadata.
 @Model final class PublishingAccount {
   var id = UUID()
   var platformRaw = PublishingPlatform.x.rawValue

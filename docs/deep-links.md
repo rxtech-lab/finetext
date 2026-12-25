@@ -13,8 +13,9 @@ Each tutorial's localized **Open in FineText** link uses the matching destinatio
 FineText must be installed with this feature; the website does not automatically
 launch the app or detect installation. Browsers may ask before opening an app.
 Unknown routes and links containing credentials, ports, queries, or fragments are
-ignored. Links do not submit text, start downloads, or sign in. The existing
-`finetext://oauth-callback` remains reserved for the authentication session.
+ignored. Links do not submit text, start downloads, or sign in. The system authentication session reserves
+`finetext://oauth-callback` for Flowcy and `finetext://account-connected` for provider
+connections. The latter receives a single-use ticket bound to the initiating user and state.
 
 Run parser checks with `bash scripts/test-deep-links.sh`, and tutorial checks with
 `cd website && PLAYWRIGHT_CHANNEL=chrome bunx playwright test tests/tutorials.spec.ts`.

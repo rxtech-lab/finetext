@@ -13,6 +13,7 @@ struct PublishedDashboardView: View {
   @State private var selectedMetric: MetricKey = .impressions
   @State private var pendingDeletion: PublishedPost?
   @State private var addingLink = false
+  @State private var refreshRequest = RefreshConfirmation()
   @State private var recording: PublishedPost?
 
   private var availableFlows: [String] {
@@ -54,12 +55,14 @@ struct PublishedDashboardView: View {
       }
     }
     .toolbar {
+      ToolbarItem(placement: .primaryAction) { TopUpButton() }
       ToolbarItem(placement: .primaryAction) {
         Button("Add Link", systemImage: "link.badge.plus") { addingLink = true }
           .labelStyle(.titleAndIcon)
           .help("Add a post published in your browser")
       }
     }
+    .confirmRefresh(refreshRequest)
     .sheet(isPresented: $addingLink) {
       PublishedLinkSheet(draftID: studio.analyticsDraft?.id) { post in
         studio.reloadAll()
@@ -143,7 +146,9 @@ struct PublishedDashboardView: View {
       Spacer()
 
       Button {
-        Task { await studio.refreshPublishedAnalytics(manual: true) }
+        refreshRequest.ask(studio.analyticsPosts, accounts: studio.accounts) {
+          Task { await studio.refreshPublishedAnalytics(manual: true) }
+        }
       } label: {
         Label("Refresh", systemImage: "arrow.clockwise")
       }
@@ -230,13 +235,15 @@ struct PublishedDashboardView: View {
       set: { if !$0 { pendingDeletion = nil } }
     ), presenting: pendingDeletion) { post in
       Button("Delete", role: .destructive) {
-        let remaining = filteredPosts.filter { $0.id != post.id }
-        guard studio.deletePublishedPost(post) else { return }
-        if !remaining.contains(where: { $0.id == studio.selectedPublishedPostID }) {
-          studio.selectedPublishedPostID = remaining.first?.id
+        Task {
+          let remaining = filteredPosts.filter { $0.id != post.id }
+          guard await studio.deletePublishedPost(post) else { return }
+          if !remaining.contains(where: { $0.id == studio.selectedPublishedPostID }) {
+            studio.selectedPublishedPostID = remaining.first?.id
+          }
+          if !availableFlows.contains(flowFilter) { flowFilter = "All" }
+          if !availableLanguages.contains(languageFilter) { languageFilter = "All" }
         }
-        if !availableFlows.contains(flowFilter) { flowFilter = "All" }
-        if !availableLanguages.contains(languageFilter) { languageFilter = "All" }
       }
       Button("Cancel", role: .cancel) {}
     } message: { post in
@@ -247,7 +254,7 @@ struct PublishedDashboardView: View {
   private func trackingButton(for post: PublishedPost) -> some View {
     let paused = post.isTrackingPaused
     return Button(paused ? "Resume Tracking" : "Pause Tracking", systemImage: paused ? "play" : "pause") {
-      studio.setTrackingPaused(!paused, for: post)
+      Task { await studio.setTrackingPaused(!paused, for: post) }
     }
   }
 
@@ -418,6 +425,9 @@ struct PublishedDashboardView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             } else {
+              if let account = studio.accounts.first(where: { $0.id == post.accountID }) {
+                ServerTrackingButton(post: post, account: account)
+              }
               HStack {
                 if let lastOK = post.lastRefreshSucceededAt {
                   Text("Last refreshed \(lastOK.formatted(.relative(presentation: .named)))")
@@ -437,15 +447,17 @@ struct PublishedDashboardView: View {
                 }
                 Button("Refresh This Post") {
                   let acct = studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }
-                  Task {
-                    let snapshot = await studio.performanceService.refresh(post: post, account: acct, manual: true)
-                    studio.reloadAll()
-                    guard post.modelContext != nil else { return }
-                    guard let snapshot, !snapshot.isGap else {
-                      studio.showOverlay("Couldn’t refresh this post. Check its original account and analytics access.", symbol: "exclamationmark.triangle", isError: true)
-                      return
+                  refreshRequest.ask([post], accounts: studio.accounts) {
+                    Task {
+                      let snapshot = await studio.performanceService.refresh(post: post, account: acct, manual: true)
+                      studio.reloadAll()
+                      guard post.modelContext != nil else { return }
+                      guard let snapshot, !snapshot.isGap else {
+                        studio.showOverlay(studio.performanceService.lastError ?? "Couldn’t refresh this post. Check its original account and analytics access.", symbol: "exclamationmark.triangle", isError: true)
+                        return
+                      }
+                      studio.showOverlay("Captured new local snapshot for \(post.title)", symbol: "chart.line.uptrend.xyaxis")
                     }
-                    studio.showOverlay("Captured new local snapshot for \(post.title)", symbol: "chart.line.uptrend.xyaxis")
                   }
                 }
                 .buttonStyle(.bordered)

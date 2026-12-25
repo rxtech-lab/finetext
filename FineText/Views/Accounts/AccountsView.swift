@@ -12,7 +12,6 @@ struct AccountsView: View {
   @Environment(StudioController.self) private var studio
   @State private var filter = Filter.all
   @State private var showConnectSheet = false
-  @State private var showSetupSheet = false
   @State private var selectedAccount: PublishingAccount?
   @State private var renewingAccountID: UUID?
 
@@ -31,11 +30,6 @@ struct AccountsView: View {
 
         Spacer()
 
-        Button {
-          showSetupSheet = true
-        } label: {
-          Label("API Setup", systemImage: "key")
-        }
         Button {
           showConnectSheet = true
         } label: {
@@ -84,12 +78,16 @@ struct AccountsView: View {
     }
     .padding(22)
     .frame(maxWidth: 1150, maxHeight: .infinity, alignment: .top)
-    .sheet(isPresented: $showSetupSheet) {
-      APISetupSheet()
-    }
     .sheet(item: $selectedAccount) { account in
       AccountSettingsSheet(account: account)
     }
+    #if DEBUG
+    .onAppear {
+      if FineTextSession.current == .demo && CommandLine.arguments.contains("-FineTextConnectPreview") {
+        showConnectSheet = true
+      }
+    }
+    #endif
     .sheet(isPresented: $showConnectSheet) {
       ConnectAccountSheet { result, alias in
         let account = PublishingAccount(
@@ -102,18 +100,12 @@ struct AccountsView: View {
           grantedScopes: result.grantedScopes,
           publishingPermission: result.publishingPermission,
           analyticsPermission: result.analyticsPermission,
-          tokenExpiresAt: result.expiresAt,
           isSimulated: false
         )
         account.lastVerifiedAt = .now
         studio.context.insert(account)
         do {
           try studio.context.save()
-          OAuthPKCEHelper.storeTokens(
-            for: account,
-            accessToken: result.accessToken,
-            refreshToken: result.refreshToken
-          )
           studio.reloadAll()
           if filter == .demo { filter = .all }
           studio.showOverlay("Connected \(account.platform.displayName) (\(account.handle))", symbol: "checkmark.circle")
@@ -158,7 +150,7 @@ struct AccountsView: View {
       }
 
       HStack(spacing: 10) {
-        if !account.isSimulated && (publishing == .expired || analytics == .expired) {
+        if !account.isSimulated {
           Button("Renew") {
             Task { await renewAccount(account) }
           }
@@ -196,26 +188,7 @@ struct AccountsView: View {
     defer { renewingAccountID = nil }
     studio.showOverlay("Renewing \(account.platform.displayName) access…", symbol: "arrow.clockwise", isWorking: true)
     do {
-      let result = try await SocialOAuthService.authorize(
-        platform: account.platform,
-        grantPublishing: true,
-        grantAnalytics: !account.platform.isEmail
-      )
-      try result.validateIdentity(in: studio.accounts, renewing: account)
-      account.handle = result.handle
-      account.displayName = result.displayName
-      account.accountKind = result.accountKind
-      account.grantedScopes = result.grantedScopes
-      account.publishingPermission = result.publishingPermission
-      account.analyticsPermission = result.analyticsPermission
-      account.tokenExpiresAt = result.expiresAt
-      account.isSimulated = false
-      account.lastVerifiedAt = .now
-      OAuthPKCEHelper.storeTokens(
-        for: account,
-        accessToken: result.accessToken,
-        refreshToken: result.refreshToken
-      )
+      try await SocialOAuthService.renew(account, in: studio.accounts)
       try studio.context.save()
       studio.reloadAll()
       studio.showOverlay("Renewed \(account.platform.displayName) OAuth authorization", symbol: "checkmark.seal.fill")
@@ -322,6 +295,7 @@ private struct AccountSettingsSheet: View {
                 Text(policy.displayName).tag(policy)
               }
             }
+            Text("Set up paid refreshes from Server Tracking on each published post. Changing the schedule or budget stops existing schedules.").font(.caption).foregroundStyle(.secondary)
             if account.isMetered {
               Picker("Monthly request limit", selection: $budget) {
                 ForEach([100, 250, 500, 1000], id: \.self) { limit in
@@ -346,12 +320,12 @@ private struct AccountSettingsSheet: View {
         Button("Disconnect…", role: .destructive) { confirmDisconnect = true }
           .confirmationDialog("Disconnect \(account.handle) from \(account.platform.displayName)?",
                               isPresented: $confirmDisconnect, titleVisibility: .visible) {
-            Button("Disconnect", role: .destructive) { disconnect() }
+            Button("Disconnect", role: .destructive) { Task { await disconnect() } }
           } message: {
-            Text("FineText will remove the OAuth tokens from Keychain. Drafts and permitted historical metrics will stay on this Mac.")
+            Text("FineText will delete this connection from the server and stop its scheduled tracking on all devices. Drafts and historical metrics stay on this Mac.")
           }
         Spacer()
-        Button("Save Changes") { save() }
+        Button("Save Changes") { Task { await save() } }
           .keyboardShortcut(.defaultAction)
           .disabled(alias.trimmed == (account.alias ?? "") && policy == account.refreshPolicy && budget == account.monthlyRequestBudget)
       }
@@ -367,8 +341,11 @@ private struct AccountSettingsSheet: View {
     }
   }
 
-  private func save() {
+  private func save() async {
     do {
+      if policy != account.refreshPolicy || budget != account.monthlyRequestBudget {
+        try await PerformanceTrackingService.stopSchedules(for: account, posts: studio.publishedPosts)
+      }
       try studio.context.save()
       try studio.context.transaction {
         account.alias = alias.trimmed.isEmpty ? nil : alias.trimmed
@@ -383,12 +360,13 @@ private struct AccountSettingsSheet: View {
     }
   }
 
-  private func disconnect() {
+  private func disconnect() async {
     let snapshot = PublishingAccountSnapshot(account)
     do {
       try studio.context.save()
+      try await PerformanceTrackingService.stopSchedules(for: account, posts: studio.publishedPosts)
+      try await SocialOAuthService.disconnect(account)
       try studio.context.transaction { studio.context.delete(account) }
-      if !snapshot.isSimulated { OAuthPKCEHelper.clearTokens(for: snapshot) }
       dismiss()
       studio.reloadAll()
       studio.showOverlay("Disconnected \(snapshot.handle) from \(snapshot.platform.displayName)", symbol: "key.slash")
@@ -398,7 +376,7 @@ private struct AccountSettingsSheet: View {
   }
 }
 
-/// Full-height macOS sheet for connecting a platform account via live OAuth 2.0 PKCE.
+/// Full-height macOS sheet for connecting a platform account through the FineText server.
 struct ConnectAccountSheet: View {
   @Environment(StudioController.self) private var studio
   @Environment(\.dismiss) private var dismiss
@@ -409,7 +387,6 @@ struct ConnectAccountSheet: View {
   @State private var isAuthorizing = false
   @State private var errorMessage: String?
 
-  @State private var showSetupSheet = false
   let onConnect: (OAuthAuthorizationResult, String?) -> Void
 
   init(
@@ -420,16 +397,6 @@ struct ConnectAccountSheet: View {
     _platform = State(initialValue: initialPlatform)
     _alias = State(initialValue: initialAlias)
     self.onConnect = onConnect
-  }
-
-  private var isMissingDirectClientID: Bool {
-    switch platform {
-    case .x: OAuthAppConfig.xClientID.isEmpty
-    case .youtube: OAuthAppConfig.youtubeClientID.isEmpty
-    case .gmail: OAuthAppConfig.gmailClientID.isEmpty
-    case .outlook: OAuthAppConfig.outlookClientID.isEmpty
-    default: false
-    }
   }
 
   var body: some View {
@@ -466,11 +433,9 @@ struct ConnectAccountSheet: View {
           }
         }
 
-        if isMissingDirectClientID {
-          Section {
-            Label("Add the \(platform.displayName) client ID in API Setup to continue.", systemImage: "key")
-              .foregroundStyle(.secondary)
-          }
+        Section {
+          Label("FineText keeps your connection encrypted on the server. Sign in to Flowcy first.", systemImage: "lock.shield")
+            .font(.callout).foregroundStyle(.secondary)
         }
 
         if let errorMessage {
@@ -486,38 +451,27 @@ struct ConnectAccountSheet: View {
       Divider()
 
       HStack {
-        Button("API Setup…") {
-          showSetupSheet = true
-        }
-        .buttonStyle(.bordered)
-
         Spacer()
 
         Button {
           Task { await startAuthorization() }
         } label: {
-          if isAuthorizing {
-            HStack(spacing: 6) {
-              ProgressView().controlSize(.small)
-              Text("Authorizing…")
-            }
-          } else {
-            Text("Authorize with \(platform.displayName)")
-          }
+          Text("Authorize with \(platform.displayName)")
         }
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.defaultAction)
-        .disabled(isAuthorizing || isMissingDirectClientID)
+        .disabled(!grantPublishing && (platform.isEmail || !grantAnalytics))
       }
       .padding(16)
     }
     .frame(width: 500, height: 550)
+    .disabled(isAuthorizing)
+    .interactiveDismissDisabled(isAuthorizing)
     .onChange(of: platform) { errorMessage = nil }
-    .sheet(isPresented: $showSetupSheet) {
-      APISetupSheet()
-    }
     .overlay(alignment: .bottom) {
-      if let overlay = studio.actionOverlay {
+      if isAuthorizing {
+        ProgressView("Connecting…").padding().background(.regularMaterial, in: .rect(cornerRadius: 12)).padding(.bottom, 70)
+      } else if let overlay = studio.actionOverlay {
         ActionStatusOverlayView(overlay: overlay).padding(.bottom, 70)
       }
     }
@@ -529,155 +483,16 @@ struct ConnectAccountSheet: View {
     defer { isAuthorizing = false }
     do {
       let result = try await SocialOAuthService.authorize(
-        platform: platform,
+        platform: platform, accounts: studio.accounts,
         grantPublishing: grantPublishing,
         grantAnalytics: platform.isEmail ? false : grantAnalytics
       )
-      try result.validateIdentity(in: studio.accounts)
       onConnect(result, alias.trimmed.isEmpty ? nil : alias.trimmed)
       dismiss()
     } catch SocialOAuthError.userCancelled {
       // Cancelled cleanly
     } catch {
       errorMessage = error.localizedDescription
-    }
-  }
-}
-
-private struct APISetupSheet: View {
-  private enum Page { case credentials, documentation }
-
-  @Environment(\.dismiss) private var dismiss
-  @Environment(StudioController.self) private var studio
-  @State private var page = Page.credentials
-  @State private var xClientID = OAuthAppConfig.xClientID
-  @State private var youtubeClientID = OAuthAppConfig.youtubeClientID
-  @State private var youtubeClientSecret = OAuthAppConfig.youtubeClientSecret
-  @State private var gmailClientID = OAuthAppConfig.gmailClientID
-  @State private var gmailClientSecret = OAuthAppConfig.gmailClientSecret
-  @State private var outlookClientID = OAuthAppConfig.outlookClientID
-  @State private var outlookTenantID = OAuthAppConfig.outlookTenantID
-  @State private var brokerBaseURL = OAuthAppConfig.brokerBaseURL
-
-  var body: some View {
-    VStack(spacing: 0) {
-      HStack {
-        Text("API Setup").font(.title2.bold())
-        Spacer()
-        Picker("API Setup", selection: $page) {
-          Text("Credentials").tag(Page.credentials)
-          Text("Documentation").tag(Page.documentation)
-        }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-        .fixedSize()
-      }
-      .padding(20)
-      Divider()
-
-      Form {
-        switch page {
-        case .credentials:
-          Section("X") {
-            TextField("OAuth 2.0 client ID", text: $xClientID)
-            LabeledContent("Callback URI", value: OAuthAppConfig.callbackURI)
-              .textSelection(.enabled)
-          }
-          Section("YouTube") {
-            TextField("Google client ID", text: $youtubeClientID)
-            SecureField("Desktop client secret (optional)", text: $youtubeClientSecret)
-          }
-          Section("Gmail") {
-            TextField("Google client ID", text: $gmailClientID)
-            SecureField("Desktop client secret (optional)", text: $gmailClientSecret)
-          }
-          Section("Outlook") {
-            TextField("Microsoft client ID", text: $outlookClientID)
-            TextField("Tenant ID (optional)", text: $outlookTenantID, prompt: Text("common"))
-            LabeledContent("Callback URI", value: OAuthAppConfig.callbackURI)
-              .textSelection(.enabled)
-          }
-          Section("Threads, Instagram, Facebook, LinkedIn and TikTok") {
-            TextField("OAuth broker URL", text: $brokerBaseURL)
-          }
-        case .documentation:
-          Section("Desktop apps") {
-            documentation(for: .x, detail: "Register a native public client with the callback URI \(OAuthAppConfig.callbackURI).")
-            documentation(for: .youtube, detail: "Create a Google desktop client. Enable YouTube Data API v3 and YouTube Analytics API.")
-            documentation(for: .gmail, detail: "Create a Google desktop client (or reuse your YouTube client) and enable the Gmail API.")
-            documentation(for: .outlook, detail: "Register a Microsoft Entra mobile/desktop public client with callback URI \(OAuthAppConfig.callbackURI) and delegated Mail.Send permission.")
-          }
-          Section {
-            VStack(spacing: 8) {
-              ForEach(PublishingPlatform.connectedPlatforms.filter { !$0.isEmail && $0 != .x && $0 != .youtube }) { platform in
-                documentation(for: platform)
-              }
-            }
-          } header: {
-            Text("OAuth broker")
-          } footer: {
-            Text("These platforms use a shared broker. The default is http://localhost:3000 in Debug and https://finetext.app in Release.")
-          }
-        }
-      }
-      .formStyle(.grouped)
-
-      Divider()
-      HStack {
-        if page == .credentials {
-          Label("Saved in macOS Keychain", systemImage: "lock")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-        }
-        Spacer()
-        Button(page == .credentials ? "Cancel" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
-        if page == .credentials {
-          Button("Save Credentials") {
-            OAuthAppConfig.xClientID = xClientID
-            OAuthAppConfig.youtubeClientID = youtubeClientID
-            OAuthAppConfig.youtubeClientSecret = youtubeClientSecret
-            OAuthAppConfig.gmailClientID = gmailClientID
-            OAuthAppConfig.gmailClientSecret = gmailClientSecret
-            OAuthAppConfig.outlookClientID = outlookClientID
-            OAuthAppConfig.outlookTenantID = outlookTenantID
-            OAuthAppConfig.brokerBaseURL = brokerBaseURL
-            dismiss()
-            studio.showOverlay("Saved OAuth credentials to macOS Keychain", symbol: "key.fill")
-          }
-          .keyboardShortcut(.defaultAction)
-        }
-      }
-      .padding(16)
-    }
-    .frame(width: 600, height: 650)
-  }
-
-  private func documentation(for platform: PublishingPlatform, detail: String? = nil) -> some View {
-    let capabilities = studio.publishingService.registry.connector(for: platform)?.capabilities
-    return HStack(spacing: 12) {
-      if detail != nil {
-        PlatformIcon(platform: platform)
-      } else {
-        Image(systemName: platform.symbolName)
-          .foregroundStyle(.secondary)
-          .frame(width: 24, height: 23)
-      }
-      VStack(alignment: .leading, spacing: 3) {
-        Text(platform.displayName).fontWeight(.medium)
-        if let detail {
-          Text(detail).font(.callout).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-        }
-      }
-      Spacer()
-      if let capabilities, let url = URL(string: capabilities.officialDocsURL) {
-        Link(destination: url) {
-          Label("API Docs", systemImage: "arrow.up.right")
-        }
-        .fixedSize()
-        .accessibilityLabel("\(platform.displayName) API documentation")
-      }
     }
   }
 }

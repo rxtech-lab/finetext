@@ -30,6 +30,7 @@ struct InsightsView: View {
   @State private var sheet: Sheet?
   @State private var customizing = false
   @State private var refreshing = false
+  @State private var refreshRequest = RefreshConfirmation()
 
   private var posts: [PublishedPost] {
     #if os(macOS)
@@ -72,7 +73,14 @@ struct InsightsView: View {
     #if os(iOS)
     .background(Color(uiColor: .systemGroupedBackground))
     #endif
+    .confirmRefresh(refreshRequest)
     .toolbar { toolbar }
+    .task {
+      for post in posts where !post.isTrackingPaused {
+        if Task.isCancelled { break }
+        _ = try? await PerformanceTrackingService.sync(post)
+      }
+    }
     .sheet(item: $sheet) { sheet in
       Group {
         switch sheet {
@@ -172,13 +180,16 @@ struct InsightsView: View {
           .accessibilityIdentifier("insights.done")
       }
     } else {
+      ToolbarItem(placement: .primaryAction) { TopUpButton() }
       ToolbarItem(placement: .primaryAction) {
         Menu("Dashboard Options", systemImage: "ellipsis.circle") {
           Button("Customize Dashboard", systemImage: "square.resize") { setCustomizing(true) }
           Button("Choose a Layout…", systemImage: "square.grid.2x2") { sheet = .layouts }
           Button("Undo Dashboard Change", systemImage: "arrow.uturn.backward") { undo() }.disabled(!studio.insights.canUndo)
           Divider()
-          Button("Refresh Analytics", systemImage: "arrow.clockwise") { refresh() }.disabled(refreshing || posts.isEmpty)
+          Button("Refresh Analytics", systemImage: "arrow.clockwise") {
+            refreshRequest.ask(posts, accounts: studio.accounts) { refresh() }
+          }.disabled(refreshing || posts.isEmpty)
           Button("Reports…", systemImage: "doc.text.magnifyingglass") { sheet = .reports }
         }
         .accessibilityIdentifier("insights.options")

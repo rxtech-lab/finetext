@@ -40,29 +40,25 @@ struct ConnectAccount: View {
   @Environment(\.storageHealth) private var health
   @Environment(Feedback.self) private var feedback
   @State private var platform: PublishingPlatform
-  @State private var client = OAuthAppConfig.xClientID
   @State private var analytics = false
   @State private var working = false
 
   init(accounts: [PublishingAccount], platform: PublishingPlatform = .threads, onConnect: ((OAuthAuthorizationResult) -> Void)? = nil) {
     self.accounts = accounts
     self.onConnect = onConnect
-    _platform = State(initialValue: platform == .youtube ? .threads : platform)
+    _platform = State(initialValue: platform)
   }
 
   var body: some View {
     EditorSheet(title: "Connect Account", action: "Connect",
-                disabled: working || !health.isPersistent || (platform == .x && client.trimmed.isEmpty),
+                disabled: working || !health.isPersistent,
                 save: { working = true }) {
       Picker("Platform", selection: $platform) {
-        ForEach(PublishingPlatform.socialPlatforms.filter { $0 != .youtube }) { PlatformLabel(platform: $0).tag($0) }
+        ForEach(PublishingPlatform.connectedPlatforms) { PlatformLabel(platform: $0).tag($0) }
       }
-      if platform == .x {
-        TextField("X client ID", text: $client).autocorrectionDisabled().textInputAutocapitalization(.never)
-        Text("Callback URL\n\(OAuthAppConfig.callbackURI)").textSelection(.enabled)
-      }
-      Toggle("Request analytics access", isOn: $analytics)
-      Text("Google sign-in requires the Mac app. You can share YouTube posts manually from Composer.")
+      .accessibilityIdentifier("accounts.provider")
+      if !platform.isEmail { Toggle("Request analytics access", isOn: $analytics) }
+      Text("FineText keeps your connection encrypted on the server. Sign in to Flowcy first.")
         .font(.footnote).foregroundStyle(.secondary)
     }
     .disabled(working)
@@ -72,9 +68,7 @@ struct ConnectAccount: View {
       guard working else { return }
       defer { working = false }
       do {
-        if platform == .x { OAuthAppConfig.xClientID = client.trimmed }
-        let result = try await SocialOAuthService.authorize(platform: platform, grantAnalytics: analytics)
-        try result.validateIdentity(in: accounts)
+        let result = try await SocialOAuthService.authorize(platform: platform, accounts: accounts, grantAnalytics: analytics)
         if let onConnect {
           onConnect(result)
           return dismiss()
@@ -82,12 +76,11 @@ struct ConnectAccount: View {
         let account = PublishingAccount(platform: result.platform, handle: result.handle, displayName: result.displayName,
                                         accountKind: result.accountKind, remoteAccountID: result.remoteAccountID,
                                         grantedScopes: result.grantedScopes, publishingPermission: result.publishingPermission,
-                                        analyticsPermission: result.analyticsPermission, tokenExpiresAt: result.expiresAt)
+                                        analyticsPermission: result.analyticsPermission)
         context.insert(account)
-        OAuthPKCEHelper.storeTokens(for: account, accessToken: result.accessToken, refreshToken: result.refreshToken)
-        let snapshot = PublishingAccountSnapshot(account)
         if feedback.save(context, "Account connected") { dismiss() }
-        else { OAuthPKCEHelper.clearTokens(for: snapshot) }
+      } catch SocialOAuthError.userCancelled {
+        return
       } catch { feedback.show(error.localizedDescription, error: true) }
     }
   }
@@ -99,6 +92,7 @@ private struct AccountDetail: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(Feedback.self) private var feedback
   @State private var removing = false
+  @State private var working = false
 
   var body: some View {
     List {
@@ -106,16 +100,39 @@ private struct AccountDetail: View {
       LabeledContent("Handle", value: account.handle)
       LabeledContent("Publishing", value: account.publishingPermission.displayName)
       LabeledContent("Analytics", value: account.analyticsPermission.displayName)
+      if !account.isSimulated {
+        Button("Renew Access") {
+          working = true
+          Task {
+            defer { working = false }
+            do {
+              try await SocialOAuthService.renew(account, in: [account])
+              feedback.save(context, "Access renewed")
+            } catch SocialOAuthError.userCancelled {
+              return
+            } catch { feedback.show(error.localizedDescription, error: true) }
+          }
+        }
+      }
       Button("Disconnect Account", role: .destructive) { removing = true }
     }
     .navigationTitle(account.accountLabel)
-    .confirmationDialog("Remove this account and its saved tokens from this device?", isPresented: $removing, titleVisibility: .visible) {
+    .disabled(working)
+    .overlay { if working { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 16)) } }
+    .confirmationDialog("Remove this server connection and stop scheduled tracking on all devices?", isPresented: $removing, titleVisibility: .visible) {
       Button("Disconnect", role: .destructive) {
-        let snapshot = PublishingAccountSnapshot(account)
-        context.delete(account)
-        if feedback.save(context, "Account disconnected") {
-          OAuthPKCEHelper.clearTokens(for: snapshot)
-          dismiss()
+        working = true
+        Task {
+          defer { working = false }
+          do {
+            let posts = try StudioPersistence.posts(in: context, session: .current)
+            try await PerformanceTrackingService.stopSchedules(for: account, posts: posts)
+            try await SocialOAuthService.disconnect(account)
+            context.delete(account)
+            if feedback.save(context, "Account disconnected") {
+              dismiss()
+            }
+          } catch { feedback.show(error.localizedDescription, error: true) }
         }
       }
     }
@@ -129,6 +146,7 @@ struct PublishedList: View {
   @Query private var accounts: [PublishingAccount]
   @State private var search = ""
   @State private var addingLink = false
+  @State private var refreshRequest = RefreshConfirmation()
   @State private var recording: PublishedPost?
 
   var body: some View {
@@ -163,10 +181,13 @@ struct PublishedList: View {
                   LabeledContent(key.displayName, value: snapshot.formattedValue(for: key))
                 }
               }
+              if let account = accounts.first(where: { $0.id == post.accountID }) {
+                ServerTrackingButton(post: post, account: account)
+              }
               if post.canPauseTracking {
                 let paused = post.isTrackingPaused
                 Button(paused ? "Resume Tracking" : "Pause Tracking", systemImage: paused ? "play" : "pause") {
-                  setTrackingPaused(!paused, for: post)
+                  Task { await setTrackingPaused(!paused, for: post) }
                 }
                 .accessibilityIdentifier("published.tracking")
               }
@@ -195,10 +216,12 @@ struct PublishedList: View {
       .accessibilityIdentifier("published.post.\(post.remotePostID)")
     }
     .toolbar {
+      TopUpButton()
       Button("Add Link", systemImage: "link.badge.plus") { addingLink = true }
         .accessibilityIdentifier("published.addLink")
     }
     .sensoryFeedback(.selection, trigger: addingLink)
+    .confirmRefresh(refreshRequest)
     .sheet(isPresented: $addingLink) {
       PublishedLinkSheet { _ in
         search = ""
@@ -210,14 +233,23 @@ struct PublishedList: View {
       if posts.isEmpty { ContentUnavailableView("No published posts", systemImage: "checkmark.seal") }
     }
     .refreshable {
-      let count = await PerformanceTrackingService(context: context).refreshDuePosts(posts: posts, accounts: accounts, manual: true)
-      let paused = posts.count(where: \.isTrackingPaused)
-      feedback.show("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")")
+      await MainActor.run {
+        refreshRequest.ask(posts, accounts: accounts) {
+          Task {
+            let service = PerformanceTrackingService(context: context)
+            let count = await service.refreshDuePosts(posts: posts, accounts: accounts, manual: true)
+            if let error = service.lastError { feedback.show(error, error: true); return }
+            let paused = posts.count(where: \.isTrackingPaused)
+            feedback.show("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")")
+          }
+        }
+      }
     }
   }
 
-  private func setTrackingPaused(_ paused: Bool, for post: PublishedPost) {
+  private func setTrackingPaused(_ paused: Bool, for post: PublishedPost) async {
     do {
+      if paused { try await PerformanceTrackingService.stop(post) }
       try PerformanceTrackingService(context: context).setTrackingPaused(paused, for: post)
       feedback.show(paused ? "Tracking paused" : "Tracking resumed", symbol: paused ? "pause.circle.fill" : "play.circle.fill")
     } catch {

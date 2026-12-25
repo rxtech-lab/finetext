@@ -4,6 +4,7 @@ import RxAuthSwift
 /// Flowcy account: rxlab OAuth sign-in plus the Flowcy agent model catalog and chat stream
 /// (`GET /api/v1/agent/models`, `POST /api/v1/agent/chat`). Usage is billed to the Flowcy plan.
 @MainActor @Observable final class FlowcyAccount {
+  static let shared = FlowcyAccount()
   struct Model: Codable, Identifiable, Hashable, Sendable {
     let modelId: String
     let alias: String

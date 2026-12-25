@@ -2,8 +2,6 @@
 SPARKLE_PUBLIC_KEY =
 // `$()` keeps `//` from starting an xcconfig comment.
 PRESETS_URL = https:/$()/finetext.app/api/presets
-// Companion OAuth broker for confidential-client platforms (Meta, LinkedIn, TikTok).
-OAUTH_BROKER_BASE_URL = https:/$()/finetext.app
 #include "../Generated/OAuth.xcconfig"
 // Without a provisioning profile, Release cannot carry associated domains (no passkeys) or iCloud.
 // The release workflow switches to FineText-iCloud.entitlements when it has a profile.

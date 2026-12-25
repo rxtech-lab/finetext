@@ -47,6 +47,39 @@ final class MobileWorkspaceTests: XCTestCase {
     return editor
   }
 
+  func testServerAccountConnection() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("accounts")
+    let connect = app.buttons["Connect Account"]
+    XCTAssertTrue(connect.waitForExistence(timeout: 5))
+    connect.tap()
+    XCTAssertTrue(app.navigationBars["Connect Account"].waitForExistence(timeout: 5))
+    let picker = element("accounts.provider")
+    picker.tap()
+    XCTAssertTrue(app.buttons["YouTube"].waitForExistence(timeout: 5))
+    app.buttons["X"].tap()
+    XCTAssertTrue(app.switches["Request analytics access"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.textFields["X client ID"].exists)
+    XCTAssertFalse(app.buttons["API Setup"].exists)
+    capture("Connect X")
+    app.buttons["Cancel"].tap()
+  }
+
+  func testPublishingPoints() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("insights")
+    let button = element("posts.topUp")
+    XCTAssertTrue(button.waitForExistence(timeout: 5))
+    button.tap()
+    XCTAssertTrue(app.staticTexts["Demo balance"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Analytics refresh"].exists)
+    XCTAssertTrue(app.staticTexts["Video post"].exists)
+    capture("Publishing points")
+    app.buttons["Done"].tap()
+    open("published")
+    XCTAssertTrue(element("posts.topUp").waitForExistence(timeout: 5))
+  }
+
   func testInsightsDashboard() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("insights")
