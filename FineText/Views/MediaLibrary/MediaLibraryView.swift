@@ -101,7 +101,9 @@ struct MediaLibraryView: View {
     ) {
       Button("Delete", role: .destructive) {
         if let asset = pendingDeleteAsset {
-          try? FileManager.default.removeItem(at: asset.captionURL())
+          for ext in CaptionFormat.both.extensions {
+            try? FileManager.default.removeItem(at: asset.captionURL(extension: ext))
+          }
           try? FileManager.default.removeItem(at: asset.trackURL())
           try? FileManager.default.removeItem(at: asset.localURL())
           studio.context.delete(asset)
@@ -267,11 +269,7 @@ struct MediaLibraryView: View {
 
           Text(asset.title).font(.headline)
 
-          if asset.kind.isVideoCompatible && FileManager.default.fileExists(atPath: asset.captionURL().path) {
-            Button("Reveal SRT Captions", systemImage: "captions.bubble") {
-              NSWorkspace.shared.activateFileViewerSelecting([asset.captionURL()])
-            }
-          }
+          CaptionFileActions(files: asset.captionFiles())
           LabeledContent("Kind", value: asset.kind.displayName)
           LabeledContent("Source", value: asset.source.displayName)
           LabeledContent("Managed Copy", value: asset.fileExists() ? "Available locally" : "Missing file")

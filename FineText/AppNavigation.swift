@@ -80,6 +80,9 @@ struct DeepLinkMenuLabel: View {
             studio.selectedDestination = dest
           }
           openWindow(id: AppNavigation.workspaceID)
+        case .generation(let id, let draftID):
+          studio.openGeneration(id, draftID: draftID)
+          openWindow(id: AppNavigation.workspaceID)
         case .settings(let tab):
           showSettings(tab)
         case .huggingFace:

@@ -28,6 +28,7 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
   var runID: UUID?
   var platformRaw = PublishingPlatform.x.rawValue
   var accountID: UUID?
+  /// The step this post belongs to: its Compose Post step, or the rewrite that starts its card.
   var rewriteStepID: UUID?
   var destinationAlias: String?
   var publishURL: String?

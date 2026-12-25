@@ -44,6 +44,8 @@ private final class FilmRPC {
         case -32010: throw FilmStudioError.authenticationRequired
         case -32011: throw FilmStudioError.toolError("Check your Flowcy subscription and available credits.")
         case -32601: throw FilmStudioError.unsupportedGenerator(method)
+        case _ where message == "film.locked":
+          throw FilmStudioError.filmLocked
         case -32603 where method.hasPrefix("generate.") || method == "models.list":
           let operation = switch method {
           case "models.list": "load models"
@@ -85,15 +87,42 @@ private final class FilmRPC {
     fields.merge(changes) { _, new in new }
     fields["updatedAt"] = Date().timeIntervalSinceReferenceDate
     record["fields"] = fields
+    // The document only keeps a copy of Composition.tsx. The renderer reads the files on disk before it.
+    let files = (changes["compositionSource"] as? String).map(MotionFiles.init)
+    if let files {
+      fields["compositionSource"] = files.sources[MotionFiles.entry] ?? ""
+      record["fields"] = fields
+    }
     try call("document.applyChanges", [
       "expectedRevision": revision, "mutationID": UUID().uuidString,
       "changes": ["updated": [id: record], "deleted": []] as Fields
     ])
-    // The renderer reads an existing Composition.tsx from disk before the stored source.
-    if let source = changes["compositionSource"] as? String {
-      try call("remotion.edit", ["footageID": id, "source": source])
-    }
+    if let files { try write(files, to: id) }
     return try self.record(id)
+  }
+
+  /// The composition's files. Nil when the CLI only knows Composition.tsx.
+  private func files(_ id: String) throws -> MotionFiles? {
+    do {
+      let rows = try call("remotion.readFiles", ["footageID": id])["files"] as? [Fields] ?? []
+      return MotionFiles(project: rows.compactMap { row in
+        guard let path = row["path"] as? String, let source = row["source"] as? String else { return nil }
+        return MotionFile(path: path, source: source)
+      })
+    } catch FilmStudioError.unsupportedGenerator { return nil }
+  }
+
+  /// Replace all files. One that is left over could still stop the compiler.
+  private func write(_ files: MotionFiles, to id: String) throws {
+    guard let saved = try self.files(id) else {
+      guard files.isSingle else { throw FilmStudioCLI.outdated }
+      try call("remotion.edit", ["footageID": id, "source": files.text])
+      return
+    }
+    try call("remotion.writeFiles", [
+      "footageID": id, "files": files.paths.map { ["path": $0, "source": files.sources[$0]!] },
+      "deletePaths": saved.paths.filter { files.sources[$0] == nil }
+    ])
   }
 
   func editTracks(_ id: String, edit: (inout [Fields]) throws -> Void) throws {
@@ -140,7 +169,11 @@ private final class FilmRPC {
       return result
     case "footage_get", "footage_update":
       let row = try record(item, changes: args["fields"] as? Fields)
-      return row["fields"] as? Fields ?? [:]
+      var fields = row["fields"] as? Fields ?? [:]
+      if name == "footage_get", row["kind"] as? String == "remotion", let files = try files(item), !files.sources.isEmpty {
+        fields["compositionSource"] = files.text
+      }
+      return fields
     case "remotion_take_screenshots":
       let fields = try record(item)["fields"] as? Fields
       let frames = ((fields?["durationSeconds"] as? NSNumber)?.doubleValue ?? 1) * (fields?["compositionFps"] as? Double ?? 30)
@@ -151,8 +184,11 @@ private final class FilmRPC {
       let kept = args["output_dir"] as? String
       let folder = kept.map { URL(filePath: $0) } ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
       defer { if kept == nil { try? FileManager.default.removeItem(at: folder) } }
-      for index in 0..<count {
-        let frame = first + Int(Double(last - first) * Double(index) / Double(max(1, count - 1)))
+      let samples = args["frame_numbers"] as? [Int] ?? (0..<count).map { index in
+        first + Int(Double(last - first) * Double(index) / Double(max(1, count - 1)))
+      }
+      for frame in samples {
+        try Task.checkCancellation()
         try call("remotion.screenshot", ["footageID": item, "frame": frame, "outputDir": folder.path])
       }
       return [:]
@@ -202,6 +238,33 @@ private final class FilmRPC {
   }
 }
 
+/// The CLI locks an open project, so steps running in parallel take turns with the same film.
+actor FilmSessions {
+  static let shared = FilmSessions()
+  private var queues: [String: LocalVideoRenderQueue] = [:]
+
+  func queue(for film: String) -> LocalVideoRenderQueue {
+    let key = film.lowercased()
+    if let queue = queues[key] { return queue }
+    let queue = LocalVideoRenderQueue()
+    queues[key] = queue
+    return queue
+  }
+
+  /// Another app can hold the film too. The CLI reports that while opening it, before
+  /// any edit or paid request, so it's safe to wait a moment and try again.
+  nonisolated func run<T: Sendable>(_ film: String, retryingAfter delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)],
+                                    _ operation: @Sendable () async throws -> T) async throws -> T {
+    try await queue(for: film).enqueue(label: film) {
+      for delay in delays {
+        do { return try await operation() }
+        catch FilmStudioError.filmLocked { try await Task.sleep(for: delay) }
+      }
+      return try await operation()
+    }
+  }
+}
+
 struct LiveFilmStudioTransport: FilmStudioTransport {
   // Resolve at use time so installing or moving the CLI doesn't require relaunching FineText.
   var cli: FilmStudioCLI?
@@ -213,7 +276,20 @@ struct LiveFilmStudioTransport: FilmStudioTransport {
 
   func checkConnection() async throws { _ = try await (cli ?? .current).version() }
 
+  func checkCompositionFiles() throws {
+    let cli = self.cli ?? .current
+    guard !cli.installed || cli.writesFiles else { throw FilmStudioCLI.outdated }
+  }
+
   private func session<T: Sendable>(film: String? = nil, cloud: Bool = false,
+                                    _ action: @escaping @Sendable (FilmRPC) throws -> T) async throws -> T {
+    guard let film else { return try await connect(film: nil, cloud: cloud, action) }
+    return try await FilmSessions.shared.run(film) {
+      try await connect(film: film, cloud: cloud, action)
+    }
+  }
+
+  private func connect<T: Sendable>(film: String?, cloud: Bool,
                                     _ action: @escaping @Sendable (FilmRPC) throws -> T) async throws -> T {
     let cli = self.cli ?? .current
     try await cli.verify()

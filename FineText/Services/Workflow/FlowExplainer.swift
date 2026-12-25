@@ -39,10 +39,22 @@ import NaturalLanguage
       let path = shared + branch
       let video = path.contains { $0.kind.outputType == .video }
       let codes = Self.outputLanguages(in: path)
+      let composers = branch.filter { $0.kind == .composePost }
       var targets = Set<String>()
       var actions = [String]()
       var descriptions = [String]()
       for (index, step) in branch.enumerated() {
+        if step.kind == .composePost {
+          // Describe the posts together, however many steps make them.
+          guard step.id == composers.first?.id else { continue }
+          let action = composers.count == 1 ? locale.summary(.summaryComposePost)
+            : String(format: locale.summary(.summaryComposePosts), composers.count)
+          let names = composers.compactMap(\.postName).map { String($0.prefix(80)) }.joined(separator: ", ")
+          let handles = FlowExplainer.accounts(in: names).sorted().joined(separator: ", ")
+          descriptions.append(names.isEmpty ? action : "\(action) (\(names))")
+          actions.append(handles.isEmpty ? action : "\(action) (\(handles))")
+          continue
+        }
         guard let key = step.summaryKey(video: video) else { continue }
         var action = locale.summary(key)
         let code = codes[step.id]
@@ -203,7 +215,7 @@ private extension Locale {
 private extension WorkflowStepDefinition {
   func summaryKey(video: Bool) -> LocalizableKey? {
     switch kind {
-    case .originalText, .splitByPlatform: nil
+    case .originalText, .splitByPlatform, .composePost: nil
     case .findReferences: .summarySources
     case .factCheck: .summaryFacts
     case .grammarFix: .summaryGrammar
@@ -219,6 +231,7 @@ private extension WorkflowStepDefinition {
     case .humanize: .summaryNatural
     case .generateImage: .summaryImage
     case .generateVideo: .summaryVideo
+    case .exportCaptions: .summaryExportCaptions
     case .translateVideo: .summaryTranslateVideo
     case .generateAudio: isMusic ? .summaryMusic : .summaryNarration
     case .generateNarrative: .summaryScript

@@ -246,7 +246,11 @@ struct NewTextView: View {
 
       let needsPlatformSelection = !(version?.targetPlatforms.isEmpty ?? true)
       Button {
-        Task { await studio.runFlowForActiveDraft() }
+        if let run = studio.activeRun, run.draftID == draft.id, run.workflowID == studio.selectedWorkflow?.id {
+          studio.rerunRequest = WorkflowRerunRequest(run: run)
+        } else {
+          Task { await studio.runFlowForActiveDraft() }
+        }
       } label: {
         let rerun = studio.activeRun?.draftID == draft.id && studio.activeRun?.workflowID == studio.selectedWorkflow?.id
         Label(rerun ? "Rerun Flow" : "Run Flow", systemImage: rerun ? "arrow.clockwise" : "play.fill")

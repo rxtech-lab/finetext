@@ -175,10 +175,11 @@ struct AgentPanel: View {
   private var composer: some View {
     @Bindable var chat = chat
     return AgentComposer(
-      text: chat.busy ? .constant("") : $chat.draft,
-      attachments: chat.busy ? [] : chat.attachments,
+      text: $chat.draft,
+      attachments: chat.attachments,
       isStreaming: chat.busy,
       placeholder: "Ask about your drafts and flows…",
+      queuedTurns: chat.queuedTurns,
       history: chat.messages.filter { $0.role == .user }.map(\.plainText),
       onSend: {
         Haptics.tap()
@@ -186,7 +187,8 @@ struct AgentPanel: View {
       },
       onStop: { chat.stop() },
       onAddAttachments: { chat.attach($0) },
-      onRemoveAttachment: { chat.detach($0) }
+      onRemoveAttachment: { chat.detach($0) },
+      onRemoveQueuedTurn: { chat.removeQueuedTurn($0) }
     ) {
       HStack(spacing: 6) {
         Menu("Prompt Examples", systemImage: "lightbulb") {

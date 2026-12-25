@@ -246,6 +246,7 @@ enum StepDataType: String, CaseIterable, Codable, Hashable, Sendable {
   case narration
   case music
   case composition
+  case captions
 }
 
 enum MediaGenerationLocation: String, CaseIterable, Codable, Hashable, Sendable {
@@ -315,12 +316,14 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case generateImage
   case generateVideo
   case translateVideo
+  case exportCaptions
   case generateAudio
   case generateNarrative
   case generateNarration
   case generateMusic
   case splitByPlatform
   case compose
+  case composePost
   case review
   case sendEmail
   case updateDraft
@@ -343,6 +346,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "Humanize"
     case .generateImage: "Generate Image"
     case .generateVideo: "Generate Video"
+    case .exportCaptions: "Export Captions"
     case .translateVideo: "Translate Video Project"
     case .generateAudio: "Generate Audio"
     case .generateNarrative: "Generate Narrative"
@@ -350,6 +354,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .generateMusic: "Generate Music"
     case .splitByPlatform: "Split by Platform"
     case .compose: "Compose"
+    case .composePost: "Compose Post"
     case .review: "Review"
     case .sendEmail: "Send Email"
     case .updateDraft: "Update Draft"
@@ -371,14 +376,16 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .rewrite: "Changes structure, tone, length, or style."
     case .humanize: "Improves natural wording using FineText's humanization process."
     case .generateImage: "Creates images through Film Studio or image models."
-    case .generateVideo: "Generate with a video model or render an editable Film Studio composition."
+    case .generateVideo: "Create a video with separate WebVTT and SRT caption files."
+    case .exportCaptions: "Save soft captions as separate WebVTT or SRT files beside the video."
     case .translateVideo: "Copy the Film Studio project and choose what to translate in the copy. The original stays unchanged."
     case .generateAudio: "Creates a voiceover or instrumental track through Film Studio."
     case .generateNarrative: "Writes a story, script, or voiceover text."
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
     case .generateMusic: "Creates background music through Film Studio."
     case .splitByPlatform: "Creates independent versions for selected destinations."
-    case .compose: "Combines text and selected media into a platform-specific post."
+    case .compose: "Combines generated clips, narration and music into one finished video."
+    case .composePost: "Adds a post to Composer from the outputs you choose. Replaces the automatic post."
     case .review: "Presents the finished content for approval."
     case .sendEmail: "Sends the step's text via a connected Gmail or Outlook account."
     case .updateDraft: "Saves the text to this draft, another draft or a new one, with any sources found."
@@ -401,6 +408,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .humanize: "wand.and.sparkles"
     case .generateImage: "photo.badge.plus"
     case .generateVideo: "film"
+    case .exportCaptions: "captions.bubble.fill"
     case .translateVideo: "captions.bubble"
     case .generateAudio: "waveform"
     case .generateNarrative: "text.book.closed"
@@ -408,6 +416,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .generateMusic: "music.note"
     case .splitByPlatform: "arrow.triangle.branch"
     case .compose: "square.stack.3d.up"
+    case .composePost: "paperplane"
     case .review: "checkmark.circle"
     case .sendEmail: "envelope.fill"
     case .updateDraft: "square.and.pencil"
@@ -419,9 +428,9 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     switch self {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize:
       return .text
-    case .generateImage, .generateVideo, .translateVideo, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
+    case .generateImage, .generateVideo, .translateVideo, .exportCaptions, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
-    case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop:
+    case .originalText, .splitByPlatform, .compose, .composePost, .review, .sendEmail, .updateDraft, .loop:
       return .workflow
     }
   }
@@ -430,8 +439,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     switch self {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .translateVideo: .text
     case .generateImage: .image
-    case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop,
-         .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
+    case .originalText, .splitByPlatform, .compose, .composePost, .review, .sendEmail, .updateDraft, .loop,
+         .exportCaptions, .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
 
@@ -449,7 +458,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var isPaidOrExternal: Bool {
     switch self {
-    case .originalText, .splitByPlatform, .compose, .review, .updateDraft:
+    case .originalText, .splitByPlatform, .compose, .composePost, .review, .updateDraft, .exportCaptions:
       return false
     default:
       return true
@@ -464,6 +473,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .references
     case .generateImage:
       return .image
+    case .exportCaptions:
+      return .captions
     case .generateVideo, .translateVideo:
       return .video
     case .generateAudio:
@@ -472,7 +483,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .narration
     case .generateMusic:
       return .music
-    case .splitByPlatform, .compose:
+    case .splitByPlatform, .compose, .composePost:
       return .composition
     }
   }
@@ -528,6 +539,20 @@ struct FilmRenderSettings: Codable, Hashable, Sendable {
   }
 }
 
+enum CaptionFormat: String, Codable, CaseIterable, Sendable {
+  case vtt, srt, both
+
+  var title: String {
+    switch self {
+    case .vtt: "WebVTT (.vtt)"
+    case .srt: "SubRip (.srt)"
+    case .both: "WebVTT and SRT"
+    }
+  }
+
+  var extensions: [String] { self == .both ? ["vtt", "srt"] : [rawValue] }
+}
+
 enum VideoTranslationPart: String, CaseIterable, Codable, Sendable {
   case remotion, captions, narration
 
@@ -549,6 +574,11 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   var orderIndex: Int
   var instructions: String
   var targetLanguageCode: String?
+  private var savedCaptionFormat: CaptionFormat?
+  var captionFormat: CaptionFormat {
+    get { savedCaptionFormat ?? .both }
+    set { savedCaptionFormat = newValue }
+  }
   var translationParts: Set<VideoTranslationPart>?
   var translatedParts: Set<VideoTranslationPart> { translationParts ?? Set(VideoTranslationPart.allCases) }
   var toneRaw: String?
@@ -579,6 +609,12 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   /// A rewrite for part of its post, such as the title, instead of another post.
   var isPostPart: Bool?
   var startsPost: Bool { kind == .rewrite && isPostPart != true }
+
+  /// The name a Compose Post step gives its post. Nil uses the platform's name.
+  var postName: String? {
+    guard kind == .composePost else { return nil }
+    return stepAlias ?? (title.trimmed.isEmpty || title == kind.title ? nil : title.trimmed)
+  }
 
   mutating func setStepAlias(_ name: String) {
     stepAlias = name.trimmed.isEmpty ? nil : name.trimmed
@@ -619,6 +655,14 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   static let agentVideoModel = automaticModel
   var audioSelection: String? { isMusic ? musicModelID : speechProvider }
   var choosesAudioModel: Bool { kind.isAudioStep && audioSelection == Self.automaticModel }
+  var exportsVideoCaptions: Bool {
+    get { renderSettings?.exportCaptions ?? true }
+    set {
+      var settings = renderSettings ?? FilmRenderSettings()
+      settings.exportCaptions = newValue
+      renderSettings = settings
+    }
+  }
   var usesVideoModel: Bool { kind == .generateVideo && videoModelID != nil }
   var isEditableVideo: Bool { (kind == .generateVideo && !usesVideoModel) || kind == .translateVideo }
   var videoLabel: String {
@@ -653,7 +697,8 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   }
   var videoAspects: [String] { usesVideoModel ? ["16:9", "9:16"] : ["16:9", "9:16", "1:1", "4:5"] }
   var effectiveLocation: MediaGenerationLocation {
-    kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
+    if kind == .exportCaptions { return .local }
+    return kind == .generateVideo ? (usesVideoModel ? .cloud : .local) : generationLocation
   }
 
   var outputFormat: RewriteOutputFormat {
@@ -817,6 +862,12 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       emailBcc ?? "",
       emailSubject ?? "",
     ]
+    if kind == .exportCaptions { values.append(captionFormat.rawValue) }
+    if kind == .composePost {
+      // The chosen outputs and the name are all this step does. Rerunning it is free.
+      let media = postContent?.media.map { $0.map(\.uuidString).joined(separator: ",") } ?? "auto"
+      values += [postContent?.title?.uuidString ?? "", postContent?.text?.uuidString ?? "", media, postName ?? ""]
+    }
     if kind == .translateVideo {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
     }
@@ -885,7 +936,11 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
   }
 
   var steps: [WorkflowStepDefinition] {
-    get { (try? JSONDecoder().decode([WorkflowStepDefinition].self, from: stepsData)) ?? [] }
+    get {
+      var decoded = (try? JSONDecoder().decode([WorkflowStepDefinition].self, from: stepsData)) ?? []
+      WorkflowGraphBuilder.resolvePostParts(in: &decoded)
+      return decoded
+    }
     set {
       stepsData = (try? JSONEncoder().encode(newValue)) ?? Data()
       edgesData = (try? JSONEncoder().encode(WorkflowGraphBuilder.deriveEdges(from: newValue))) ?? Data()
@@ -893,7 +948,13 @@ struct WorkflowEdge: Codable, Identifiable, Hashable, Sendable {
   }
 
   var edges: [WorkflowEdge] {
-    get { (try? JSONDecoder().decode([WorkflowEdge].self, from: edgesData)) ?? [] }
+    get {
+      var decoded = (try? JSONDecoder().decode([WorkflowStepDefinition].self, from: stepsData)) ?? []
+      if WorkflowGraphBuilder.resolvePostParts(in: &decoded) {
+        return WorkflowGraphBuilder.deriveEdges(from: decoded)
+      }
+      return (try? JSONDecoder().decode([WorkflowEdge].self, from: edgesData)) ?? []
+    }
     set { edgesData = (try? JSONEncoder().encode(newValue)) ?? Data() }
   }
 
@@ -976,15 +1037,46 @@ enum WorkflowGraphBuilder {
     return remaining
   }
 
-  /// Unnamed legacy pipelines stay sequential. Once a rewrite is named, each rewrite
-  /// starts a separate post. Steps before the first rewrite feed all of them.
+  /// Older agents wrote localized title + description + compose sequences without
+  /// marking their rewrites as parts of the post. Resolve these on a copy so opening
+  /// a saved version never writes to the store. Explicitly separate posts win.
+  @discardableResult
+  static func resolvePostParts(in steps: inout [WorkflowStepDefinition]) -> Bool {
+    guard steps.contains(where: { $0.branchPlatform == .youtube && $0.alias != nil }) else { return false }
+    let lane = steps.indices.filter { steps[$0].branchPlatform == .youtube }
+      .sorted { steps[$0].orderIndex < steps[$1].orderIndex }
+    var changed = false
+    for offset in lane.indices.dropFirst(2) where steps[lane[offset]].kind == .compose {
+      let title = lane[offset - 2], description = lane[offset - 1]
+      guard steps[title].kind == .rewrite, steps[title].presetID == "youtubeTitle",
+            steps[description].kind == .rewrite, steps[description].presetID == "youtubeDescription",
+            steps[title].targetLanguageCode == steps[description].targetLanguageCode,
+            steps[title].alias == nil, steps[description].alias == nil,
+            steps[title].isPostPart != false, steps[description].isPostPart != false else { continue }
+      for index in [title, description] where steps[index].isPostPart == nil {
+        steps[index].isPostPart = true
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /// Unnamed legacy pipelines stay sequential. Only a post's primary rewrite
+  /// starts a new destination. Preparation before the first post can be shared.
   struct Destination {
     let rewriteID: UUID?
     let steps: [WorkflowStepDefinition]
     var platformAlias: String?
     var sharesPrefix = false
-    var alias: String? { rewrite?.alias ?? rewrite?.customChoice?.name ?? platformAlias }
+    /// The Compose Post step that fills this post. Nil for a card.
+    var composer: WorkflowStepDefinition?
+    var composerName: String?
+    /// Matches `PlatformComposition.rewriteStepID`.
+    var postID: UUID? { composer?.id ?? rewriteID }
+    var alias: String? { composerName ?? rewrite?.alias ?? rewrite?.customChoice?.name ?? platformAlias }
     var rewrite: WorkflowStepDefinition? { steps.last(where: \.startsPost) }
+
+    var composers: [WorkflowStepDefinition] { publishingSteps.filter { $0.kind == .composePost } }
 
     // A platform prefix can feed several posts. Its settings must not overwrite a sibling's account.
     var publishingSteps: ArraySlice<WorkflowStepDefinition> {
@@ -994,6 +1086,7 @@ enum WorkflowGraphBuilder {
 
     var preferredAccountID: UUID? {
       guard rewrite?.publishURL == nil else { return nil }
+      if let composer { return composer.preferredAccountID }
       return publishingSteps.last { $0.preferredAccountID != nil }?.preferredAccountID
     }
   }
@@ -1005,10 +1098,66 @@ enum WorkflowGraphBuilder {
       return [Destination(rewriteID: nil, steps: branch, platformAlias: name)]
     }
     let starts = branch.indices.filter { branch[$0].startsPost }
-    let prefix = branch.prefix(starts[0])
-    return zip(starts, starts.dropFirst() + [branch.endIndex]).map { start, end in
-      Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]), sharesPrefix: starts.count > 1)
+    var prefix = branch.prefix(starts[0])
+    var posts: [Destination] = []
+    // A finished, unnamed YouTube post before the named posts owns its video.
+    // Sharing it would feed the original video into every short.
+    if platform == .youtube, prefix.contains(where: { $0.kind == .compose }),
+       prefix.contains(where: { $0.isPostPart == true && $0.presetID == "youtubeDescription" }) {
+      let name = steps.first { $0.kind == .splitByPlatform }?.platformAliases?[platform.rawValue]
+      posts.append(Destination(rewriteID: nil, steps: Array(prefix), platformAlias: name))
+      prefix = []
     }
+    for (start, end) in zip(starts, starts.dropFirst() + [branch.endIndex]) {
+      posts.append(Destination(rewriteID: branch[start].id, steps: Array(prefix + branch[start..<end]),
+                               sharesPrefix: starts.count > 1))
+    }
+    return posts
+  }
+
+  /// The posts a platform adds to Composer. Each Compose Post step makes one from the steps
+  /// before it on its card. A card without the step makes none.
+  static func posts(for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> [Destination] {
+    destinations(for: platform, in: steps).flatMap { card -> [Destination] in
+      let composers = card.composers
+      return composers.enumerated().map { index, composer in
+        var post = Destination(
+          rewriteID: card.rewriteID,
+          steps: card.steps.prefix { $0.id != composer.id }.filter { $0.kind != .composePost } + [composer],
+          platformAlias: card.platformAlias, sharesPrefix: card.sharesPrefix)
+        post.composer = composer
+        post.composerName = composer.postName
+          ?? (composers.count > 1 ? "\(card.alias ?? platform.displayName) \(index + 1)" : card.alias)
+        return post
+      }
+    }
+  }
+
+  /// The steps behind a post in Composer. Older runs made one post per card, keyed by its rewrite.
+  static func source(of postID: UUID?, for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> Destination? {
+    posts(for: platform, in: steps).first { $0.postID == postID }
+      ?? destinations(for: platform, in: steps).first { $0.rewriteID == postID }
+  }
+
+  /// Ends every card that has no post with a Compose Post step.
+  static func addingComposePosts(to original: [WorkflowStepDefinition],
+                                 for selected: Set<PublishingPlatform>? = nil) -> [WorkflowStepDefinition] {
+    var steps = original
+    var platforms = steps.first { $0.kind == .splitByPlatform }?.splitPlatforms ?? []
+    for platform in steps.compactMap(\.branchPlatform) where !platforms.contains(platform) { platforms.append(platform) }
+    for platform in platforms where selected?.contains(platform) ?? true {
+      for card in destinations(for: platform, in: steps) where card.composers.isEmpty {
+        let composer = WorkflowStepDefinition(kind: .composePost, branchPlatform: platform)
+        var lane = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+        lane.insert(composer, at: lane.firstIndex { $0.id == card.steps.last?.id }.map { $0 + 1 } ?? lane.count)
+        steps.append(composer)
+        for (order, step) in lane.enumerated() {
+          if let index = steps.firstIndex(where: { $0.id == step.id }) { steps[index].orderIndex = order }
+        }
+        prepareComposer(composer.id, in: &steps)
+      }
+    }
+    return steps
   }
 
   /// A graph card owns each editable step exactly once, even when several
@@ -1037,7 +1186,7 @@ enum WorkflowGraphBuilder {
     platforms.flatMap { platform -> [Branch] in
       let posts = destinations(for: platform, in: steps)
       var cards: [Branch] = []
-      if let first = posts.first, posts.count > 1 {
+      if let first = posts.first, first.rewriteID != nil, posts.count > 1 {
         let prefix = first.steps.prefix { $0.id != first.rewriteID }
         if !prefix.isEmpty {
           cards.append(Branch(id: .init(platform: platform, rewriteID: nil), steps: Array(prefix), isPrefix: true))
@@ -1158,11 +1307,12 @@ enum WorkflowGraphBuilder {
       for destination in destinations(for: platform, in: steps) {
         var previous = splitAnchor
         for step in destination.steps {
-          let input = orderOnly || step.usesPreviousOutput ? previous : splitAnchor
+          let input = orderOnly || step.usesPreviousOutput || step.kind == .composePost ? previous : splitAnchor
           if let parent = input, connected.insert(step.id).inserted {
             edges.append(WorkflowEdge(fromStepID: parent.id, toStepID: step.id, dataType: parent.kind.outputType))
           }
-          previous = step
+          // Later steps read past a Compose Post step, so adding one never changes their input.
+          if step.kind != .composePost { previous = step }
         }
       }
     }

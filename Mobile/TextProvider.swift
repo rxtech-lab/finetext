@@ -28,7 +28,7 @@ struct MobileTextProvider: WorkflowStepExecutor {
   private static let flowcyID = UUID(uuidString: "F10C0000-0000-4000-8000-00000000F10C")!
 
   static func supports(_ step: WorkflowStepDefinition) -> Bool {
-    [.originalText, .splitByPlatform, .translate, .rewrite, .humanize, .compose, .updateDraft, .loop].contains(step.kind)
+    [.originalText, .splitByPlatform, .translate, .rewrite, .humanize, .compose, .composePost, .updateDraft, .loop].contains(step.kind)
   }
 
   func generate(_ prompt: String) async throws -> String {
@@ -51,7 +51,7 @@ struct MobileTextProvider: WorkflowStepExecutor {
     let step = input.step
     let text = input.upstreamText
     switch step.kind {
-    case .originalText, .splitByPlatform, .compose, .updateDraft:
+    case .originalText, .splitByPlatform, .compose, .composePost, .updateDraft:
       return StepExecutionOutput(text: text)
     case .translate:
       let language = Language.named(code: step.targetLanguageCode ?? "en")

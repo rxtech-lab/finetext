@@ -2,12 +2,14 @@ import Foundation
 
 enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
   case circularConnection(stepTitles: [String])
+  case invalidCaptionInput
   case invalidVideoInput
   case missingTranslationParts
   case missingVideoLanguage
   case invalidWordLimit
   case invalidLoop
   case missingDraftTarget
+  case invalidPostStep
   case emptyWorkflow
   case missingStep(UUID)
 
@@ -16,6 +18,8 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
     case .circularConnection(let titles):
       let path = titles.joined(separator: " → ")
       return "This flow contains a circular connection (\(path)). Remove the loop before running."
+    case .invalidCaptionInput:
+      return "Place Export Captions directly after Generate Video or Translate Video Project and use its output."
     case .invalidVideoInput:
       return "Place Translate Video Project directly after an editable Film Studio video and use its output."
     case .missingTranslationParts:
@@ -28,6 +32,8 @@ enum WorkflowValidationError: LocalizedError, Equatable, Sendable {
       return "Choose where the loop starts and 2 to 10 passes. A loop repeats writing, check, review and Update Draft steps directly before it on the same card."
     case .missingDraftTarget:
       return "Choose which draft the Update Draft step should update."
+    case .invalidPostStep:
+      return "Place Compose Post on a platform card, after the steps whose outputs it uses. It can’t be a shared step."
     case .emptyWorkflow:
       return "Add at least one step before running this flow."
     case .missingStep(let id):
@@ -109,6 +115,19 @@ enum WorkflowGraphValidator {
       throw WorkflowValidationError.missingDraftTarget
     }
 
+    for step in steps where step.kind == .composePost {
+      guard let platform = step.branchPlatform,
+            WorkflowGraphBuilder.posts(for: platform, in: steps).contains(where: { $0.composer?.id == step.id }) else {
+        throw WorkflowValidationError.invalidPostStep
+      }
+    }
+    for step in steps where step.kind == .exportCaptions {
+      let parents = edges.filter { $0.toStepID == step.id }
+      guard step.usesPreviousOutput, parents.count == 1, let parent = parents.first,
+            stepByID[parent.fromStepID]?.kind.outputType == .video else {
+        throw WorkflowValidationError.invalidCaptionInput
+      }
+    }
     for step in steps where step.kind == .translateVideo {
       guard !step.translatedParts.isEmpty else { throw WorkflowValidationError.missingTranslationParts }
       let parents = edges.filter { $0.toStepID == step.id }

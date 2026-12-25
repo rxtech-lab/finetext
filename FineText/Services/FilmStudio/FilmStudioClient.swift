@@ -62,6 +62,8 @@ enum FilmStudioError: LocalizedError, Sendable {
   case noVideoJob
   case cliUnavailable(String)
   case filmUnavailable(String)
+  /// Another process has the project open.
+  case filmLocked
   case unsupportedGenerator(String)
   case cloudTimeout(filmID: String, itemID: String, jobID: String)
   case localRenderInterrupted(filmID: String, itemID: String, reason: String)
@@ -97,6 +99,8 @@ enum FilmStudioError: LocalizedError, Sendable {
       return "Film Studio CLI is unavailable. \(detail)"
     case .filmUnavailable(let id):
       return "Restore the original project (\(id)) to Movies and try again."
+    case .filmLocked:
+      return "This Film Studio project is in use by another app. Close it there, then rerun this step."
     case .unsupportedGenerator(let tool):
       return "Film Studio does not expose '\(tool)' in this version. Import compatible media instead."
     case .cloudTimeout(_, _, let jobID):
@@ -154,6 +158,8 @@ actor LocalVideoRenderQueue {
 protocol FilmStudioTransport: Sendable {
   func isInstalled() -> Bool
   func checkConnection() async throws
+  /// Throws when the installed CLI can't save a composition as several files.
+  func checkCompositionFiles() throws
   func models(for capability: FilmModelCapability, refresh: Bool) async throws -> [FilmGenerationModel]
   func callTool(name: String, arguments: [String: any Sendable]) async throws -> [String: String]
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws
@@ -161,6 +167,7 @@ protocol FilmStudioTransport: Sendable {
 
 extension FilmStudioTransport {
   func checkConnection() async throws {}
+  func checkCompositionFiles() throws {}
   func setVolume(_ volume: Double, of sourceID: String, sequence: String, film: String) async throws {}
 }
 
@@ -347,33 +354,45 @@ final class FilmStudioClient: Sendable {
         }
         _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: arguments)
       } catch FilmStudioError.toolError(let message) {
-        throw FilmStudioError.invalidComposition(MotionSource.problem(message) ?? message)
+        throw FilmStudioError.invalidComposition(MotionSource.problem(message) ?? MotionSource.readable(message))
       }
     }
   }
 
-  /// Evenly spaced frames of a saved composition, for the agent to look at.
-  func frames(of video: FilmStudioClip, fps: Int, count: Int) async throws -> [FilmFrame] {
+  /// Decode review thumbnails directly so a long film never holds dozens of full-resolution bitmaps.
+  func frames(of video: FilmStudioClip, fps: Int, count: Int, numbers: [Int]? = nil, thumbnailSize: Int? = nil) async throws -> [FilmFrame] {
     let folder = FileManager.default.temporaryDirectory.appending(path: "FineText-Frames-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
     try await renderQueue.enqueue(label: video.filmID) {
-      _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: [
+      var arguments: [String: any Sendable] = [
         "film": video.filmID, "footage_id": Self.itemID(video.sourceID), "count": count, "output_dir": folder.path
-      ])
+      ]
+      arguments["frame_numbers"] = numbers
+      _ = try await self.transport.callTool(name: "remotion_take_screenshots", arguments: arguments)
     }
     // Film Studio names each file frame-<number>-<id>.png.
     let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
     return files.compactMap { file -> FilmFrame? in
       let parts = file.lastPathComponent.split(separator: "-")
       guard file.pathExtension == "png", parts.count > 1, let frame = Int(parts[1]),
-            let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+            let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+      let image: CGImage?
+      if let thumbnailSize {
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+          kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: thumbnailSize,
+          kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+      } else {
+        image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+      }
+      guard let image else { return nil }
       return FilmFrame(time: Double(frame) / Double(max(1, fps)), image: image)
     }.sorted { $0.time < $1.time }
   }
 
   struct EditableComposition: Sendable {
     let video: FilmStudioClip
+    /// All files as `MotionFiles.text`.
     let source: String
     let width, height, fps, seconds: Int
   }
@@ -501,10 +520,10 @@ final class FilmStudioClient: Sendable {
         _ = try await transport.callTool(name: "sequence_add_clip", arguments: args)
       }
     }
-    // Keep the score under the voice. A mix at full volume is still better than losing the render.
+    // Keep the score under the voice. Never export a mix that drowns it out.
     if let music = audio.first(where: { $0.kind == .music }), audio.contains(where: { $0.kind == .narration }) {
       for source in Set(music.parts.map(\.source) + [music.sourceID]) {
-        try? await transport.setVolume(0.2, of: source, sequence: id, film: film.id)
+        try await transport.setVolume(0.2, of: source, sequence: id, film: film.id)
       }
     }
     for cut in cuts {

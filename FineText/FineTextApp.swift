@@ -58,6 +58,9 @@ import SwiftUI
     let workspace = Workspace(container: container, providers: providers, preferences: preferences, presets: presets)
     let studio = StudioController(container: container, storageHealth: persistence.health, workspace: workspace)
     if persistence.syncs { CloudSync.shared.start(context: container.mainContext) { studio.reloadAll() } }
+    GenerationNotifier.shared.start { id, draftID in
+      AppNavigation.shared.request = .init(destination: .generation(id: id, draftID: draftID))
+    }
     let agentChat = StudioAgentChat(studio: studio, providers: providers)
     // Optional launch argument for deterministic UI screenshots in testing/verification
     if let idx = args.firstIndex(of: "-FineTextDestination"),

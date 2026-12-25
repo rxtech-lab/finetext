@@ -11,6 +11,8 @@ enum DeepLink: Equatable {
   case settings(SettingsTab)
   case huggingFace
   case studio(String)
+  /// A clicked notification. No URL leads here.
+  case generation(id: UUID, draftID: UUID)
 
   init?(url: URL) {
     guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),

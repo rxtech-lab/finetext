@@ -67,6 +67,9 @@
 "humanizer" = "自然润色";
 "defaultTonePerPlatform" = "各平台的默认语气";
 "images" = "图片";
+"flows" = "工作流";
+"maxParallelSteps" = "最大并行步骤数";
+"parallelStepsHint" = "工作流中的独立步骤可以同时运行。设为 1 时，每次只运行一个步骤。";
 "quickSaveFolder" = "快速保存文件夹";
 "updates" = "更新";
 "automaticallyCheckForUpdates" = "自动检查更新";
@@ -477,11 +480,14 @@
 "summaryNatural" = "润色文字";
 "summaryImage" = "生成配图";
 "summaryVideo" = "制作视频";
+"summaryExportCaptions" = "导出字幕文件";
 "summaryTranslateVideo" = "将视频译成%@";
 "summaryMusic" = "制作配乐";
 "summaryNarration" = "添加旁白";
 "summaryScript" = "撰写脚本";
 "summaryCompose" = "整合文案和素材";
+"summaryComposePost" = "将帖子添加到“编辑器”";
+"summaryComposePosts" = "将 %lld 篇帖子添加到“编辑器”";
 "summaryRender" = "合成最终视频";
 "summaryNarratedVideo" = "合成带旁白的视频";
 "summaryReview" = "等待审核";

@@ -132,20 +132,29 @@ struct LoopProgress: Codable, Sendable {
     self.generationLocationRaw = step.effectiveLocation.rawValue
   }
 
-  /// Keep the result identity (including links to past charges), but start a new attempt.
-  func resetForRerun() {
+  /// A cancelled replacement may be waiting with its last good output still attached.
+  var hasSavedOutput: Bool {
+    (completedAt != nil || state == .completed || state == .needsReview || state == .outdated)
+      && (!outputText.isEmpty || !outputMediaAssetIDsRaw.isEmpty || correctionMarkup != nil)
+  }
+
+  func resetForRerun(preservingOutput: Bool = true) {
+    let preserve = preservingOutput && hasSavedOutput
+    if preserve && completedAt == nil { completedAt = updatedAt }
     state = .waiting
-    inputVersionHash = ""
-    outputText = ""
-    outputMediaAssetIDs = []
-    correctionMarkup = nil
+    if !preserve {
+      inputVersionHash = ""
+      outputText = ""
+      outputMediaAssetIDs = []
+      correctionMarkup = nil
+      completedAt = nil
+    }
     rewriteHistory = nil
     loopProgress = nil
     errorMessage = nil
     progressFraction = nil
     progressLabel = nil
     startedAt = nil
-    completedAt = nil
     externalFilmID = nil
     externalItemID = nil
     externalJobID = nil
@@ -153,6 +162,11 @@ struct LoopProgress: Codable, Sendable {
     costUSD = nil
     inputTokens = nil
     outputTokens = nil
+  }
+
+  var offersRerun: Bool {
+    [.completed, .failed, .outdated].contains(state)
+      || (stepKind.canRefineOutput && hasSavedOutput && [.needsReview, .waiting].contains(state))
   }
 
   var state: StepExecutionState {

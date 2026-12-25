@@ -139,7 +139,7 @@ enum StarterFlows {
   }
 
   static func multilingualLaunchSteps() -> [WorkflowStepDefinition] {
-    [
+    WorkflowGraphBuilder.addingComposePosts(to: [
       WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
       WorkflowStepDefinition(
         kind: .findReferences,
@@ -223,11 +223,11 @@ enum StarterFlows {
         orderIndex: 3,
         instructions: "Combine video clip and narration into a 16:9 YouTube export."
       ),
-    ]
+    ])
   }
 
   static func quickSocialPostSteps() -> [WorkflowStepDefinition] {
-    [
+    WorkflowGraphBuilder.addingComposePosts(to: [
       WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
       WorkflowStepDefinition(
         kind: .splitByPlatform,
@@ -267,11 +267,11 @@ enum StarterFlows {
         orderIndex: 1,
         instructions: "Keep wording relaxed and authentic."
       ),
-    ]
+    ])
   }
 
   static func visualAnnouncementSteps() -> [WorkflowStepDefinition] {
-    [
+    WorkflowGraphBuilder.addingComposePosts(to: [
       WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
       WorkflowStepDefinition(
         kind: .generateImage,
@@ -304,11 +304,11 @@ enum StarterFlows {
         toneRaw: Tone.informative.rawValue,
         presetID: "facebook"
       ),
-    ]
+    ])
   }
 
   static func shortVideoSteps() -> [WorkflowStepDefinition] {
-    [
+    WorkflowGraphBuilder.addingComposePosts(to: [
       WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
       WorkflowStepDefinition(
         kind: .generateNarrative,
@@ -357,11 +357,11 @@ enum StarterFlows {
         orderIndex: 0,
         instructions: "Prepare vertical video export and concise caption."
       ),
-    ]
+    ])
   }
 
   static func researchArticleSteps() -> [WorkflowStepDefinition] {
-    [
+    WorkflowGraphBuilder.addingComposePosts(to: [
       WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0),
       WorkflowStepDefinition(
         kind: .findReferences,
@@ -400,6 +400,6 @@ enum StarterFlows {
         toneRaw: Tone.bold.rawValue,
         presetID: "x"
       ),
-    ]
+    ])
   }
 }

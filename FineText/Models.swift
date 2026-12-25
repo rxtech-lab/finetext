@@ -338,6 +338,14 @@ enum DefaultsKey {
   static let draftMediaChoices = "draftMediaChoices"
   static let localModels = "localModels"
   static let settingsTab = "settingsTab"
+  static let maxParallelSteps = "maxParallelSteps"
+  static let defaultMaxParallelSteps = 3
+
+  static var flowStepLimit: Int {
+    let value = store.integer(forKey: maxParallelSteps)
+    return value > 0 ? value : defaultMaxParallelSteps
+  }
+
   static let analyticsEnabled = "analyticsEnabled"
   static let hasSeenWelcome = "hasSeenWelcome"
   static let seenWhatsNew = "seenWhatsNewSlugs"

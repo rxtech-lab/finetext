@@ -232,6 +232,8 @@ enum DraftImprovementTests {
     draft.originalText = "Fresh"
     precondition(run.sourceText(for: draft) == "Fresh")
     try await engine.execute(run: run, originalText: run.sourceText(for: draft), storageHealth: .persistent)
+    precondition(engine.outputConflict?.stepID == steps[1].id && draft.originalText == "Fresh")
+    try await engine.execute(run: run, originalText: run.sourceText(for: draft), storageHealth: .persistent, scope: .step(steps[1].id))
     precondition(draft.originalText == "Fresh+++", draft.originalText)
 
     // The goal ends the loop early, and its feedback reaches the next pass.

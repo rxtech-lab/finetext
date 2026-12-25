@@ -14,6 +14,7 @@ extension StudioController {
     guard let editor = controller.textView, request.revision == controller.revision else { return false }
     let job = DraftMediaJob(draftID: draft.id, editor: editor, request: request, prompt: prompt, layout: layout)
     draftMediaJobs.append(job)
+    if job.video { GenerationNotifier.shared.prepare() }
     job.start { [self] job in
       defer { draftMediaJobs.removeAll { $0.id == job.id } }
       do {
@@ -35,6 +36,7 @@ extension StudioController {
           let asset = try keepVideo(video, for: draft)
           attachment = DraftEditorDocument.video(id: asset.id, asset: asset)
         }
+        if job.video { GenerationNotifier.shared.send(.init(.video, id: job.id, draftID: draft.id, name: job.prompt)) }
         guard applyMedia(attachment, job: job, draft: draft) else {
           showOverlay("Draft changed. Insert the saved item from Media.", symbol: "photo.on.rectangle")
           return
@@ -43,6 +45,9 @@ extension StudioController {
         saveDraft(draft, successMessage: media + (request.target == nil ? " inserted" : " refined"))
       } catch {
         if !Task.isCancelled {
+          if job.video {
+            GenerationNotifier.shared.send(.init(.video, id: job.id, draftID: job.draftID, name: job.prompt, error: error))
+          }
           showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
         }
       }

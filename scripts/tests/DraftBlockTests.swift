@@ -118,6 +118,8 @@ import SwiftUI
     print("PASS: slash filtering, block edits, selection generation, image persistence, library reuse and paste")
     try await checkBackgroundMedia(png, draft: draft, context: context)
     try await checkFlowcy(png)
+    verifyFlowcyStreamErrors()
+    try await verifyFlowcyChatImages()
     try await checkVideo(draft, context, directory, png)
   }
 
@@ -204,8 +206,9 @@ import SwiftUI
         if prompt.contains("Choose the film duration") {
           return (#"{"concept":"Paper city","durationSeconds":137}"#, "design-model", nil)
         }
+        if prompt.contains("You are the art director") { return (MotionDesignTests.look, "design-model", nil) }
         guard let clip = prompt.firstMatch(of: /Design clip (\d+) of 4/) else { preconditionFailure(prompt) }
-        return (MotionDesignTests.clipBody(Int(clip.1)!), "design-model", nil)
+        return (MotionDesignTests.sharedBody(Int(clip.1)!), "design-model", nil)
       }, imageGenerator: { _, _, _ in preconditionFailure() })
     for input in [automatic, timedTemplate] {
       let timed = try await DraftLibraryVideo.generate(input, executor: planner)
@@ -259,7 +262,7 @@ import SwiftUI
     context.insert(draftPost)
     draftPost.replaceInlineImages([id: png])
     let engine = WorkflowExecutionEngine(context: context, executor: studio)
-    let run = try engine.createRun(for: draftPost, workflow: nil, baseSteps: [original, split, x, linked])
+    let run = try engine.createRun(for: draftPost, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [original, split, x, linked]))
     let posts = try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent)
     let inputs = run.result(for: original.id)!.outputMediaAssetIDs
     precondition(inputs.count == 2 && inputs.last == live.id)
@@ -268,10 +271,12 @@ import SwiftUI
     let placed = await transport.clips
     precondition(placed.count == 3 && placed.contains { $0.hasPrefix("music:") } && placed.contains { $0.hasPrefix("narration:") })
     draftPost.originalText = "Look here\n" + DraftImageReference.marker(id)
-    let removed = try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent)
+    try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent)
+    precondition(engine.outputConflict != nil && posts.allSatisfy { $0.mediaAssetIDs.count == 2 })
+    let removed = try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent, scope: .step(original.id))
     precondition(removed.count == 2 && removed.allSatisfy { $0.mediaAssetIDs == [inputs[0]] })
     draftPost.originalText += "\n" + DraftVideoReference.marker(live.id)
-    let restored = try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent)
+    let restored = try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent, scope: .step(original.id))
     let reused = await transport.clips
     precondition(restored.count == 2 && restored.allSatisfy { $0.mediaAssetIDs.count == 2 } && reused == placed)
     print("PASS: motion model, style, language, live soundtrack, draft references and one render across posts and reruns")

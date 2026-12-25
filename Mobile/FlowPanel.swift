@@ -93,6 +93,8 @@ struct FlowPanel: View {
       runButton(flow, ran: draftRuns.contains { $0.workflowID == flow?.id })
     }
     .background(Color(uiColor: .systemGroupedBackground))
+    .sheet(item: Binding(get: { run == nil ? studio.rerunRequest : nil },
+                         set: { studio.rerunRequest = $0 })) { WorkflowRerunSheet(request: $0) }
     .sheet(item: $branch) { item in
       let editing = draft.temporaryBranches.contains { $0.id == item.id }
       BranchEditor(branch: item, platforms: editing ? [item.platform] : available, editing: editing) { save($0, editing: editing) }
@@ -129,7 +131,10 @@ struct FlowPanel: View {
       if let problem { Text(problem).font(.footnote).foregroundStyle(Color.secondary).multilineTextAlignment(.center) }
       Button {
         Haptics.tap()
-        if studio.isExecutingFlow { studio.stopFlow() } else { Task { await studio.runFlow(flow, draft: draft) } }
+        if studio.isExecutingFlow { studio.stopFlow() }
+        else if let prior = runs.first(where: { $0.draftID == draft.id && $0.workflowID == flow?.id }) {
+          studio.rerunRequest = WorkflowRerunRequest(run: prior)
+        } else { Task { await studio.runFlow(flow, draft: draft) } }
       } label: {
         Label(studio.isExecutingFlow ? "Stop" : ran ? "Rerun Flow" : "Run Flow",
               systemImage: studio.isExecutingFlow ? "stop.fill" : ran ? "arrow.clockwise" : "play.fill")
@@ -225,9 +230,11 @@ private struct BranchEditor: View {
 }
 
 struct RunDetail: View {
+  @Environment(MobileStudio.self) private var studio
   let run: WorkflowRun
 
   var body: some View {
+    @Bindable var studio = studio
     List {
       LabeledContent("Status", value: run.status.displayName)
       ForEach(run.activeSteps) { step in
@@ -236,9 +243,16 @@ struct RunDetail: View {
             Label(result.state.displayName, systemImage: result.state.symbolName)
             if let error = result.errorMessage { Text(error).foregroundStyle(.red) }
             if !result.outputText.isEmpty { Text(result.outputText).textSelection(.enabled) }
+            if step.kind.canRefineOutput && result.offersRerun && MobileTextProvider.supports(step) {
+              Button("Rerun Step", systemImage: "arrow.clockwise") {
+                Haptics.tap()
+                studio.rerunRequest = WorkflowRerunRequest(run: run, step: step)
+              }.disabled(studio.isExecutingFlow || !run.canRerunStep(step.id))
+            }
           }
         }
       }
     }.navigationTitle(run.workflowName)
+      .sheet(item: $studio.rerunRequest) { WorkflowRerunSheet(request: $0) }
   }
 }

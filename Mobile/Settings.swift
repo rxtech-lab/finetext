@@ -13,6 +13,8 @@ extension FlowcyAccount {
 struct MobileSettings: View {
   @Environment(MobileStudio.self) private var studio
   @State private var editingModel = false
+  @AppStorage(DefaultsKey.maxParallelSteps, store: DefaultsKey.store)
+  private var maxParallelSteps = DefaultsKey.defaultMaxParallelSteps
 
   var body: some View {
     let flowcy = studio.providers.flowcy
@@ -40,6 +42,12 @@ struct MobileSettings: View {
             } icon: { Image(systemName: "cpu") }
           }
         } footer: { Text("Add an OpenAI-compatible provider to use it for rewrites and flows instead of Flowcy.") }
+        Section {
+          Stepper(value: $maxParallelSteps, in: 1...Int.max) {
+            LabeledContent(LocalizableKey.maxParallelSteps.string, value: maxParallelSteps.formatted())
+          }
+          .sensoryFeedback(.selection, trigger: maxParallelSteps)
+        } header: { Text(LocalizableKey.flows.string) } footer: { Text(LocalizableKey.parallelStepsHint.string) }
         Section {
           let sync = CloudSync.shared
           Label {

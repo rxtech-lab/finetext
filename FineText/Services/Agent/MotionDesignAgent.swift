@@ -2,6 +2,68 @@ import Foundation
 import RxAgentSDK
 import Synchronization
 
+extension MotionFile {
+  static let pathSchema = JSONValue.object(["type": .string("string"), "description": .string("Such as src/scenes/City.tsx.")])
+  static let schema = JSONValue.object([
+    "type": .string("array"),
+    "description": .string("Files to create or replace, each with its complete source. Files that aren't listed stay as they are."),
+    "items": .object([
+      "type": .string("object"),
+      "properties": .object(["path": pathSchema, "source": .object(["type": .string("string")])]),
+      "required": .array([.string("path"), .string("source")]),
+    ]),
+  ])
+  static let deleteSchema = JSONValue.object([
+    "type": .string("array"), "description": .string("Paths of files that are no longer needed."), "items": .object(["type": .string("string")]),
+  ])
+
+  /// Read a tool call. Earlier chats passed the whole film as one source.
+  static func list(_ argument: (String) -> JSONValue?) -> [MotionFile] {
+    if let items = argument("files")?.arrayValue {
+      let files = items.compactMap { item -> MotionFile? in
+        guard let path = item["path"]?.stringValue, let source = item["source"]?.stringValue else { return nil }
+        return MotionFile(path: path, source: source)
+      }
+      // Never save part of a malformed call.
+      return files.count == items.count ? files : []
+    }
+    return argument("source")?.stringValue.map { [MotionFile(path: MotionFiles.entry, source: $0)] } ?? []
+  }
+
+  static func deleted(_ argument: (String) -> JSONValue?) -> [String] {
+    argument("delete_files")?.arrayValue?.compactMap(\.stringValue) ?? []
+  }
+}
+
+extension MotionEdit {
+  static let schema = JSONValue.object([
+    "type": .string("array"),
+    "description": .string("""
+      Edits applied in order, in one or more files. Each old_string must match exactly one place in its file, including indentation.
+      """),
+    "items": .object([
+      "type": .string("object"),
+      "properties": .object(["path": MotionFile.pathSchema, "old_string": .object(["type": .string("string")]),
+                             "new_string": .object(["type": .string("string")])]),
+      "required": .array([.string("old_string"), .string("new_string")]),
+    ]),
+  ])
+
+  /// Read a tool call. A single edit may also arrive without the list, as in earlier chats.
+  static func list(_ argument: (String) -> JSONValue?) -> [MotionEdit] {
+    func edit(_ old: JSONValue?, _ new: JSONValue?, _ path: JSONValue?) -> MotionEdit? {
+      guard let old = old?.stringValue, let new = new?.stringValue else { return nil }
+      return MotionEdit(path: path?.stringValue, old: old, new: new)
+    }
+    if let items = argument("edits")?.arrayValue {
+      let edits = items.compactMap { edit($0["old_string"], $0["new_string"], $0["path"]) }
+      // Never apply part of a malformed call.
+      return edits.count == items.count ? edits : []
+    }
+    return edit(argument("old_string"), argument("new_string"), argument("path")).map { [$0] } ?? []
+  }
+}
+
 /// Connects a motion design session to the step's model or coding agent.
 @MainActor enum MotionDesignAgent {
   private static let role = """
@@ -43,7 +105,7 @@ import Synchronization
         return headers
       }))
     }
-    guard client.capabilities.contains(.mcpServers), turn.frames == nil || client.capabilities.contains(.attachments) else { return nil }
+    guard client.capabilities.contains(.mcpServers), turn.sheets.isEmpty || client.capabilities.contains(.attachments) else { return nil }
 
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FineText-Agent-\(UUID())")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -57,7 +119,7 @@ import Synchronization
       ? FineTextAgentPermissions(threadID: thread, allowedNames: Set(names)) : AllowAllPermissions()
     let request = AgentSendRequest(
       threadID: thread, prompt: turn.prompt,
-      attachments: turn.frames.map { [AgentAttachment(kind: .image($0, mimeType: "image/jpeg"), label: "Rendered frames")] } ?? [],
+      attachments: turn.sheets.map { AgentAttachment(kind: .image($0, mimeType: "image/jpeg"), label: "Rendered frames") },
       workingDirectory: directory, model: model, contextText: role, toolServer: server, permissions: permissions,
       localTools: tools, toolContext: context, allowedTools: names, disallowedTools: external ? .claudeDefaultTools() : [],
       maxToolIterations: session.maxRounds
@@ -116,24 +178,20 @@ import Synchronization
   }
 
   private static func tools(_ session: MotionDesignSession) -> [AnyAgentTool] {
-    let string = JSONValue.object(["type": .string("string")])
     let summary = JSONValue.object(["type": .string("string"),
       "description": .string("What this step adds, in a few words, for the user to follow. For example: Scene 3, the racing chart.")])
     var tools = [
-      tool("read_video", "Read the current source file.", [:], [], .readOnly) { _ in try await session.read() },
-      tool("write_video", "Create or replace the complete source file and check it in the renderer. Use it for the skeleton.",
-           ["source": string, "summary": summary], ["source"]) { args in
-        guard let source = args["source"]?.stringValue, !source.trimmed.isEmpty else {
-          throw MotionDesignSession.StepError("Pass the complete source.")
-        }
-        return try await session.write(source, summary: args["summary"]?.stringValue ?? "")
+      tool("read_video", "Read the current source files, or only the one at path.", ["path": MotionFile.pathSchema], [], .readOnly) { args in
+        try await session.read(args["path"]?.stringValue)
       },
-      tool("edit_video", "Replace one exact, unique passage of the file and check the result in the renderer.",
-           ["old_string": string, "new_string": string, "summary": summary], ["old_string", "new_string"]) { args in
-        guard let old = args["old_string"]?.stringValue, let new = args["new_string"]?.stringValue else {
-          throw MotionDesignSession.StepError("Pass old_string and new_string.")
-        }
-        return try await session.edit(old, with: new, summary: args["summary"]?.stringValue ?? "")
+      tool("write_video", "Create or replace one or more source files together, then check the film in the renderer once.",
+           ["files": MotionFile.schema, "delete_files": MotionFile.deleteSchema, "summary": summary], ["files"]) { args in
+        try await session.write(MotionFile.list { args[$0] }, deleting: MotionFile.deleted { args[$0] },
+                                summary: args["summary"]?.stringValue ?? "")
+      },
+      tool("edit_video", "Make one or more edits in one or more files, then check the film in the renderer once.",
+           ["edits": MotionEdit.schema, "summary": summary], ["edits"]) { args in
+        try await session.edit(MotionEdit.list { args[$0] }, summary: args["summary"]?.stringValue ?? "")
       },
     ]
     guard session.hasCutaways else { return tools }

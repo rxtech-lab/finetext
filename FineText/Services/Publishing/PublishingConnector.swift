@@ -217,6 +217,7 @@ struct PlatformCompositionSnapshot: Sendable {
   let hashtags: [String]
   let visibility: PostVisibility
   let contentHash: String
+  let mediaAssetIDs: [UUID]
   let unresolvedClaimCount: Int
 
   @MainActor init(_ model: PlatformComposition) {
@@ -230,6 +231,7 @@ struct PlatformCompositionSnapshot: Sendable {
     self.hashtags = model.hashtags
     self.visibility = model.visibility
     self.contentHash = model.contentHash
+    self.mediaAssetIDs = model.mediaAssetIDs
     self.unresolvedClaimCount = model.unresolvedClaimCount
   }
 }
@@ -242,11 +244,10 @@ struct MediaAssetSnapshot: Sendable {
   let mimeType: String
   let durationSeconds: Double?
 
-  var localFileURL: URL {
-    ManagedMediaStore.defaultDirectory.appending(path: relativeFilePath)
-  }
+  let localFileURL: URL
 
-  @MainActor init(_ model: MediaAsset) {
+  @MainActor init(_ model: MediaAsset, directory: URL = ManagedMediaStore.defaultDirectory) {
+    self.localFileURL = model.localURL(in: directory)
     self.id = model.id
     self.kind = model.kind
     self.title = model.title
@@ -410,7 +411,7 @@ struct PublishingConnectorRegistry: Sendable {
     }
     return connector.validate(
       composition: PlatformCompositionSnapshot(composition),
-      mediaAssets: mediaAssets.map(MediaAssetSnapshot.init),
+      mediaAssets: mediaAssets.map { MediaAssetSnapshot($0, directory: mediaDirectory) },
       account: account.map(PublishingAccountSnapshot.init)
     )
   }
@@ -479,7 +480,7 @@ struct PublishingConnectorRegistry: Sendable {
       _ = await SocialOAuthService.refreshAccountIfNeeded(account)
     }
     let compSnap = PlatformCompositionSnapshot(composition)
-    let mediaSnaps = mediaAssets.map(MediaAssetSnapshot.init)
+    let mediaSnaps = mediaAssets.map { MediaAssetSnapshot($0, directory: mediaDirectory) }
     let accountSnap = PublishingAccountSnapshot(account)
 
     do {
@@ -592,10 +593,11 @@ struct PublishingConnectorRegistry: Sendable {
 
     for asset in mediaAssets {
       let source = asset.localURL(in: mediaDirectory)
-      if FileManager.default.fileExists(atPath: source.path) {
-        let dest = exportDir.appending(path: source.lastPathComponent)
+      guard asset.fileExists(in: mediaDirectory) else { continue }
+      for file in [source] + asset.captionFiles(in: mediaDirectory) {
+        let dest = exportDir.appending(path: file.lastPathComponent)
         try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.copyItem(at: source, to: dest)
+        try FileManager.default.copyItem(at: file, to: dest)
       }
     }
     return exportDir

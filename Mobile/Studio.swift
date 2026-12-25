@@ -15,6 +15,7 @@ typealias StudioController = MobileStudio
   let context: ModelContext
   let storageHealth: StorageHealth
   let feedback: Feedback
+  let preferences = Preferences()
   let providers = ProviderStore()
   let evidence: EvidenceClient
   let publishingService: PublishingService
@@ -34,6 +35,7 @@ typealias StudioController = MobileStudio
   var selectedWorkflowID: UUID?
   /// Passages selected in the editor, waiting for the assistant.
   var agentQueue: [DraftEditRequest] = []
+  var rerunRequest: WorkflowRerunRequest?
   private(set) var executingRun: WorkflowRun?
   private var flowTask: Task<Void, Never>?
   var isExecutingFlow: Bool { flowTask != nil }
@@ -103,6 +105,13 @@ typealias StudioController = MobileStudio
     showsEditor = true
     showsAssistant = false
     if isCompact { panel = nil }
+  }
+
+  /// Opens the draft a notification is about, with its flow next to it.
+  func openGeneration(_ id: UUID, draftID: UUID) {
+    guard let draft = drafts.first(where: { $0.id == draftID }) else { return }
+    editDraft(draft)
+    if runs.contains(where: { $0.id == id }) { panel = .flow }
   }
 
   /// Only one assistant is on screen at a time, so its confirmations have one place to appear.
@@ -239,7 +248,8 @@ typealias StudioController = MobileStudio
       }
     }
     let flow = Workflow(name: name.trimmed.isEmpty ? "Untitled Flow" : name.trimmed, summary: summary.trimmed)
-    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, changeNote: "Created flow", steps: steps))
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, changeNote: "Created flow",
+                                         steps: WorkflowGraphBuilder.addingComposePosts(to: steps)))
     context.insert(flow)
     if commit("Created flow “\(flow.name)”", symbol: "arrow.triangle.branch") { selectedWorkflowID = flow.id }
     return flow
@@ -301,24 +311,43 @@ typealias StudioController = MobileStudio
     catch { feedback.show(error.localizedDescription, error: true) }
   }
 
-  func resumeRun(_ run: WorkflowRun, draft: ContentDraft) async {
+  func resumeRun(_ run: WorkflowRun, draft: ContentDraft, scope: WorkflowExecutionScope = .resume) async {
     guard !isExecutingFlow else { return }
-    await execute(run, draft: draft, with: WorkflowExecutionEngine(context: context, executor: textProvider()))
+    let flow = activeWorkflows.first { $0.id == run.workflowID }
+    if let flow, flow.currentVersionNumber != run.workflowVersionNumber,
+       let problem = flowProblem(for: draft, flow: flow) {
+      return feedback.show(problem, error: true)
+    }
+    let engine = WorkflowExecutionEngine(context: context, executor: textProvider())
+    do {
+      try engine.applyLatestSettings(to: run, draft: draft, workflow: flow)
+      await execute(run, draft: draft, with: engine, scope: scope)
+    } catch {
+      feedback.show(error.localizedDescription, error: true)
+    }
   }
 
   func stopFlow() { flowTask?.cancel() }
 
-  private func execute(_ run: WorkflowRun, draft: ContentDraft, with engine: WorkflowExecutionEngine) async {
+  private func execute(_ run: WorkflowRun, draft: ContentDraft, with engine: WorkflowExecutionEngine, scope: WorkflowExecutionScope = .resume) async {
     showOverlay("Running \(run.workflowName)…", symbol: "play.circle", isWorking: true)
     executingRun = run
+    GenerationNotifier.shared.prepare()
     let background = UIApplication.shared.beginBackgroundTask(withName: "Flow")
     let task = Task {
       do {
         _ = try await engine.execute(run: run, originalText: run.sourceText(for: draft), draftTitle: draft.title,
-                                     storageHealth: storageHealth)
-        let failed = run.stepResults.contains { $0.state == .failed }
-        feedback.show("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete", error: failed)
+                                     storageHealth: storageHealth, scope: scope)
+        if let conflict = engine.outputConflict, let step = run.frozenSteps.first(where: { $0.id == conflict.stepID }) {
+          feedback.show("Output mismatch", error: true)
+          rerunRequest = WorkflowRerunRequest(run: run, step: step, conflict: conflict)
+          return
+        }
+        GenerationNotifier.shared.send(.init(flow: run))
+        let failed = run.currentResults.contains { $0.state == .failed }
+        feedback.show("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete\(run.postsNotice)", error: failed)
       } catch {
+        if !Task.isCancelled { GenerationNotifier.shared.send(.init(flow: run, error: error)) }
         feedback.show(Task.isCancelled ? "Flow stopped" : error.localizedDescription, error: !Task.isCancelled)
       }
     }

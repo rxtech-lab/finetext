@@ -83,6 +83,7 @@ enum AgentToolTitle {
     "add_composition": "Add post",
     "update_composition": "Update post",
     "delete_composition": "Delete post",
+    "recompose_posts": "Recompose from previous run",
     "show_ui": "Show summary",
     "ask_user": "Question for you",
   ]
@@ -181,6 +182,30 @@ extension AgentToolCall {
     Leave out splitByPlatform when the flow should only update drafts.
   - Use `add_draft`, `update_draft`, `delete_draft` for drafts; `add_composition`, `update_composition`, \
     `delete_composition` for platform posts; `create_flow`, `update_flow`, `delete_flow`, `run_flow` for flows.
+  - To reuse existing outputs after a flow edit, inspect list_flow_runs and get_flow_run, then use
+    recompose_posts on the matching run. It applies the latest Compose Post steps without generation.
+    Omit step_ids to fill all missing posts. Only set update_existing when asked to refresh existing posts.
+    Report skipped steps and verify the resulting posts. Never fall back to run_flow without authorization.
+    For manual posts use list_media_assets and pass ordered media_asset_ids to add_composition or update_composition.
+  - For multiple posts on one platform use create_flow platforms like [{"platform":"x","alias":"Short"},{"platform":"x","alias":"Long"}].
+    Use update_flow add_platforms to append posts without replacing steps.
+    With explicit steps, list each split platform once. Give each post a rewrite with a unique alias, then use
+    the same branch_platform and alias on its video, translation and other steps. Omit alias for shared preparation.
+    Mark additional rewrites for the same post (including titles and descriptions) with is_post_part true
+    and the same alias. Each language's compose step also belongs to that alias.
+    Only composePost steps add posts to Composer. A platform card without one adds nothing, so end each card
+    that should post with a composePost step. With several finished outputs, such as two videos, add one after each.
+    Each adds one Composer post, named by its `title`. Set add_compose_posts true in create_flow or update_flow to
+    add one to every card that has none. Tell the user about cards listed in without_compose_post.
+    Choose outputs with post_title_step, post_text_step and post_media_steps. By default each uses the text and
+    media made since the previous composePost. The older compose step only renders a video.
+    To move existing steps to a named post, use update_flow assign_destination with its alias and the step_ids
+    from list_flows. Verify the alias on every member of that post in the result.
+    Look up custom_platforms in list_workspace_state or use create_custom_platform to save new rules. Use
+    platform "custom" and the returned preset_id for these manual destinations. Aliases belong to the flow.
+  - generateVideo outputs the movie and separate WebVTT and SRT files by default.
+    To re-export captions, use exportCaptions directly after generateVideo or translateVideo.
+    Set caption_format to vtt, srt or both. Never draw subtitles into the animation.
   - Use translateVideo directly after an editable generateVideo (no video_model_id) with target_language_code
     and depends_on_previous true. Set translation_parts to any subset of remotion, captions and narration.
     Omitting it defaults to all three for a new step. Re-recording speech uses credits.
@@ -225,7 +250,12 @@ extension AgentToolCall {
       addCompositionTool(studio: studio),
       updateCompositionTool(studio: studio),
       deleteCompositionTool(studio: studio),
+      listMediaAssetsTool(studio: studio),
       listFlowsTool(studio: studio),
+      listFlowRunsTool(studio: studio),
+      getFlowRunTool(studio: studio),
+      recomposePostsTool(studio: studio),
+      createCustomPlatformTool(studio: studio),
       createFlowTool(studio: studio),
       updateFlowTool(studio: studio),
       deleteFlowTool(studio: studio),
@@ -248,7 +278,7 @@ extension AgentToolCall {
   private static func listWorkspaceStateTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "list_workspace_state",
-      description: "Inspect the current FineText workspace: active draft, all drafts, active flows, compositions for the active draft/run, connected accounts, and published post count.",
+      description: "Inspect the current FineText workspace: active draft, all drafts, active flows, custom platform presets, compositions for the active draft/run, connected accounts, and published post count.",
       inputSchema: .object([
         "type": .string("object"),
         "properties": .object([:]),
@@ -265,6 +295,7 @@ extension AgentToolCall {
           "active_run_id": studio.activeRun?.id.uuidString ?? NSNull(),
           "drafts": studio.drafts.map { draftSummary($0) },
           "flows": studio.activeWorkflows.map { flowSummary($0, includeSteps: false) },
+          "custom_platforms": studio.preferences.customPlatforms.flatMap(\.choices).map { customSummary($0) },
           "active_compositions": activeComps.map { compositionSummary($0, studio: studio) },
           "accounts": studio.accounts.map { accountSummary($0) },
           "published_post_count": studio.publishedPosts.count,
@@ -286,7 +317,7 @@ extension AgentToolCall {
           "flow_id": .object(["type": .string("string"), "description": .string("Optional UUID of the flow to assign to this draft")]),
           "platforms": .object([
             "type": .string("array"),
-            "items": .object(["type": .string("string"), "enum": platformEnum]),
+            "items": .object(["type": .string("string"), "enum": flowPlatformEnum]),
             "description": .string("Target publishing platforms for this draft"),
           ]),
         ]),
@@ -345,7 +376,7 @@ extension AgentToolCall {
           "flow_id": .object(["type": .string("string"), "description": .string("UUID of a flow to assign to this draft")]),
           "platforms": .object([
             "type": .string("array"),
-            "items": .object(["type": .string("string"), "enum": platformEnum]),
+            "items": .object(["type": .string("string"), "enum": flowPlatformEnum]),
             "description": .string("Updated target publishing platforms"),
           ]),
         ]),
@@ -637,17 +668,38 @@ extension AgentToolCall {
 
   // MARK: - Platform Composition Tools
 
+  private static let mediaSchema: JSONValue = .object([
+    "type": .string("array"), "items": string("Image or video UUID from list_media_assets or get_flow_run."),
+    "description": .string("Ordered attachments from this draft. Replaces the list. Omit to keep it, [] clears it."),
+  ])
+
+  private static func ids(_ value: JSONValue?) throws -> [UUID]? {
+    guard let value else { return nil }
+    guard let items = value.arrayValue else { throw ToolMessageError("Expected an array of UUIDs.") }
+    return try items.map {
+      guard let id = $0.stringValue.flatMap(UUID.init(uuidString:)) else { throw ToolMessageError("Invalid UUID.") }
+      return id
+    }
+  }
+
+  private static func attachments(_ args: JSONValue, draftID: UUID, studio: StudioController) throws -> [UUID]? {
+    guard let ids = try ids(args["media_asset_ids"]) else { return nil }
+    return try MediaAsset.savedPostFiles(ids, for: draftID, in: studio.mediaAssets)
+  }
+
   private static func addCompositionTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "add_composition",
-      description: "Add a platform-specific post composition to a draft so it can be reviewed and published.",
+      description: "Add a post with optional saved images or videos to a draft for review.",
       inputSchema: .object([
         "type": .string("object"),
         "properties": .object([
           "draft_id": .object(["type": .string("string"), "description": .string("UUID of the draft. Defaults to the active draft.")]),
+          "run_id": string("Optional saved run on that draft. Defaults to the draft's latest local run."),
           "platform": .object(["type": .string("string"), "enum": platformEnum, "description": .string("Target publishing platform")]),
           "title": .object(["type": .string("string"), "description": .string("Post title (used by YouTube and articles)")]),
           "caption": .object(["type": .string("string"), "description": .string("Post caption / main body text")]),
+          "media_asset_ids": mediaSchema,
           "description": .object(["type": .string("string"), "description": .string("Optional extended description")]),
           "hashtags": .object(["type": .string("array"), "items": .object(["type": .string("string")])]),
           "visibility": .object(["type": .string("string"), "enum": visibilityEnum]),
@@ -668,9 +720,19 @@ extension AgentToolCall {
         guard let caption = args["caption"]?.stringValue, !caption.trimmed.isEmpty else {
           return .error("`caption` is required.")
         }
+        let runs = studio.runs.filter { $0.draftID == draft.id }
+        let runID: UUID?
+        if let value = args["run_id"] {
+          guard let id = value.stringValue.flatMap(UUID.init(uuidString:)), runs.contains(where: { $0.id == id }) else {
+            return .error("Run not found on this draft.")
+          }
+          runID = id
+        } else {
+          runID = draft.latestRunID.flatMap { latest in runs.first { $0.id == latest }?.id ?? runs.first?.id }
+        }
         let comp = PlatformComposition(
           draftID: draft.id,
-          runID: studio.activeRun?.draftID == draft.id ? studio.activeRun?.id : nil,
+          runID: runID,
           platform: platform,
           title: args["title"]?.stringValue?.trimmed ?? "",
           caption: caption,
@@ -691,6 +753,8 @@ extension AgentToolCall {
           comp.accountID = studio.accounts.publishingAccount(for: platform, id: nil)?.id
         }
         comp.selectedForPublish = args["selected_for_publish"]?.boolValue ?? true
+        do { comp.mediaAssetIDs = try attachments(args, draftID: draft.id, studio: studio) ?? [] }
+        catch { return .error(error.localizedDescription) }
         studio.context.insert(comp)
         do {
           try studio.context.save()
@@ -708,11 +772,12 @@ extension AgentToolCall {
   private static func updateCompositionTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "update_composition",
-      description: "Update an existing platform post composition (caption, title, description, hashtags, visibility, account, or selection).",
+      description: "Update an existing post's text, saved media attachments, visibility, account, or selection.",
       inputSchema: .object([
         "type": .string("object"),
         "properties": .object([
           "composition_id": .object(["type": .string("string"), "description": .string("UUID of the composition to update")]),
+          "media_asset_ids": mediaSchema,
           "title": .object(["type": .string("string")]),
           "caption": .object(["type": .string("string")]),
           "description": .object(["type": .string("string")]),
@@ -730,23 +795,29 @@ extension AgentToolCall {
               let comp = studio.compositions.first(where: { $0.id == uuid }) else {
           return .error("Composition not found.")
         }
+        let media: [UUID]?
+        do { media = try attachments(args, draftID: comp.draftID, studio: studio) }
+        catch { return .error(error.localizedDescription) }
+        var accountID = comp.accountID
+        if let accountRaw = args["account_id"]?.stringValue {
+          if accountRaw.isEmpty {
+            accountID = nil
+          } else if let accountUUID = UUID(uuidString: accountRaw),
+                    studio.accounts.contains(where: { $0.id == accountUUID && $0.platform == comp.platform }) {
+            accountID = accountUUID
+          } else {
+            return .error("Account \"\(accountRaw)\" not found for \(comp.platform.displayName).")
+          }
+        }
         comp.prepareForEdit()
+        comp.accountID = accountID
+        if let media { comp.mediaAssetIDs = media }
         if let title = args["title"]?.stringValue { comp.title = title }
         if let caption = args["caption"]?.stringValue { comp.caption = caption }
         if let desc = args["description"]?.stringValue { comp.descriptionText = desc }
         if let tags = args["hashtags"]?.arrayValue?.compactMap(\.stringValue) { comp.hashtags = tags }
         if let visRaw = args["visibility"]?.stringValue, let vis = PostVisibility(rawValue: visRaw) {
           comp.visibility = vis
-        }
-        if let accountRaw = args["account_id"]?.stringValue {
-          if accountRaw.isEmpty {
-            comp.accountID = nil
-          } else if let accountUUID = UUID(uuidString: accountRaw),
-                    studio.accounts.contains(where: { $0.id == accountUUID && $0.platform == comp.platform }) {
-            comp.accountID = accountUUID
-          } else {
-            return .error("Account \"\(accountRaw)\" not found for \(comp.platform.displayName).")
-          }
         }
         if let selected = args["selected_for_publish"]?.boolValue {
           comp.selectedForPublish = selected
@@ -827,6 +898,140 @@ extension AgentToolCall {
   }
   #endif
 
+  private static func listMediaAssetsTool(studio: StudioController) -> AnyAgentTool {
+    AnyAgentTool.dynamic(
+      name: "list_media_assets",
+      description: "List this draft's saved images and videos across runs for add_composition and update_composition.",
+      inputSchema: schema(["draft_id": draftIDSchema]), annotations: .readOnly
+    ) { args, _ in
+      await MainActor.run {
+        studio.reloadAll()
+        guard let draft = resolveDraft(idString: args["draft_id"]?.stringValue, in: studio) else {
+          return .error("Draft not found.")
+        }
+        let assets = studio.mediaAssets.filter { $0.draftID == draft.id && ($0.kind == .image || $0.kind.isVideoCompatible) }
+        let items = assets.map { asset -> [String: Any] in
+          ["id": asset.id.uuidString, "title": asset.title, "kind": asset.kind.rawValue,
+           "run_id": asset.runID?.uuidString ?? NSNull(), "created_at": asset.createdAt.ISO8601Format(),
+           "available": (try? MediaAsset.savedPostFiles([asset.id], for: draft.id, in: assets)) != nil]
+        }
+        return .text(encodeJSON(["draft_id": draft.id.uuidString, "media_assets": items]))
+      }
+    }
+  }
+
+  private static func listFlowRunsTool(studio: StudioController) -> AnyAgentTool {
+    AnyAgentTool.dynamic(
+      name: "list_flow_runs",
+      description: "Find saved local runs for a draft, newest update first. Inspect one with get_flow_run before reusing it.",
+      inputSchema: schema(["draft_id": draftIDSchema, "flow_id": string("Optional saved flow UUID.")]),
+      annotations: .readOnly
+    ) { args, _ in
+      await MainActor.run {
+        studio.reloadAll()
+        guard let draft = resolveDraft(idString: args["draft_id"]?.stringValue, in: studio) else {
+          return .error("Draft not found.")
+        }
+        let flowID = args["flow_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+        if args["flow_id"] != nil && flowID == nil { return .error("Invalid flow UUID.") }
+        let runs = studio.runs.filter { $0.draftID == draft.id && (flowID == nil || $0.workflowID == flowID) }
+        let posts = Dictionary(grouping: studio.compositions, by: \.runID)
+        let items = runs.map { run -> [String: Any] in
+          ["run_id": run.id.uuidString, "flow_id": run.workflowID?.uuidString ?? NSNull(),
+           "flow_name": run.workflowName, "version": run.workflowVersionNumber, "status": run.statusRaw,
+           "updated_at": run.updatedAt.ISO8601Format(), "post_count": posts[run.id]?.count ?? 0,
+           "latest": run.id == draft.latestRunID]
+        }
+        return .text(encodeJSON(["draft_id": draft.id.uuidString, "runs": items]))
+      }
+    }
+  }
+
+  private static let runIDSchema = string("Saved run UUID from list_flow_runs.")
+
+  private static func getFlowRunTool(studio: StudioController) -> AnyAgentTool {
+    AnyAgentTool.dynamic(
+      name: "get_flow_run",
+      description: "Inspect saved step outputs, media IDs, and Composer posts. Compare the step IDs with list_flows.",
+      inputSchema: schema(["run_id": runIDSchema], required: ["run_id"]), annotations: .readOnly
+    ) { args, _ in
+      await MainActor.run {
+        studio.reloadAll()
+        guard let id = args["run_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
+              let run = studio.runs.first(where: { $0.id == id }) else { return .error("Run not found.") }
+        let outputs = RunOutputs(run)
+        let kinds = Dictionary(uniqueKeysWithValues: studio.mediaAssets.filter { $0.draftID == run.draftID }.map { ($0.id, $0.kind) })
+        let steps = run.activeSteps.map { step -> [String: Any] in
+          let result = run.result(for: step.id)
+          var item: [String: Any] = ["step_id": step.id.uuidString, "kind": step.kind.rawValue,
+            "title": step.displayLabel, "platform": step.branchPlatform?.rawValue ?? "shared",
+            "state": result?.stateRaw ?? "missing", "media_asset_ids": outputs.postMedia(from: step, kinds: kinds).map(\.uuidString)]
+          if step.kind.writesText { item["text_preview"] = outputs.text(of: step.id).map { String($0.prefix(320)) } }
+          item["language"] = step.targetLanguageCode
+          item["error"] = result?.errorMessage
+          return item
+        }
+        let posts = studio.compositions.filter { $0.runID == id }.map { compositionSummary($0, studio: studio) }
+        return .text(encodeJSON(["run_id": id.uuidString, "draft_id": run.draftID.uuidString,
+          "flow_id": run.workflowID?.uuidString ?? NSNull(), "version": run.workflowVersionNumber,
+          "status": run.statusRaw, "steps": steps, "compositions": posts]))
+      }
+    }
+  }
+
+  private static func recomposePostsTool(studio: StudioController) -> AnyAgentTool {
+    AnyAgentTool.dynamic(
+      name: "recompose_posts",
+      description: "Fill missing Composer posts in a saved run using the latest flow's Compose Post steps. Only uses saved outputs. Never generates, renders or publishes.",
+      inputSchema: schema([
+        "run_id": runIDSchema,
+        "step_ids": .object(["type": .string("array"), "minItems": .number(1),
+          "items": string("Enabled composePost UUID from list_flows. Omit the array for all.")]),
+        "update_existing": .object(["type": .string("boolean"),
+          "description": .string("Refresh existing unpublished posts too. Defaults to false to preserve edits.")]),
+      ], required: ["run_id"])
+    ) { args, _ in
+      await recomposePosts(args, studio: studio)
+    }
+  }
+
+  private static func recomposePosts(_ args: JSONValue, studio: StudioController) async -> AgentToolResult {
+    guard !studio.isExecutingFlow else { return .error("A flow is already running.") }
+    studio.reloadAll()
+    guard let id = args["run_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
+          let run = studio.runs.first(where: { $0.id == id }),
+          let draft = studio.drafts.first(where: { $0.id == run.draftID }),
+          let flow = studio.activeWorkflows.first(where: { $0.id == run.workflowID }) else {
+      return .error("The saved run, its original draft or its flow was not found.")
+    }
+    #if os(macOS)
+    let engine = studio.workflowEngine
+    #else
+    let engine = WorkflowExecutionEngine(context: studio.context, executor: studio.textProvider())
+    #endif
+    do {
+      let targets = try ids(args["step_ids"]).map { Set($0) }
+      let report = try await engine.recomposePosts(run: run, draft: draft, workflow: flow, stepIDs: targets,
+                                                  updateExisting: args["update_existing"]?.boolValue ?? false)
+      studio.reloadAll()
+      let changed = report.created + report.updated
+      studio.showOverlay("Composer · \(report.created.count) added, \(report.updated.count) updated, \(report.skipped.count) skipped",
+                         symbol: "paperplane")
+      return .text(encodeJSON(["run_id": id.uuidString, "version": run.workflowVersionNumber,
+        "draft_id": draft.id.uuidString, "latest": draft.latestRunID == run.id,
+        "created": report.created.map(\.id.uuidString), "updated": report.updated.map(\.id.uuidString),
+        "skipped": report.skipped.map { ["step_id": $0.key.uuidString, "reason": $0.value] },
+        "compositions": changed.map { compositionSummary($0, studio: studio) }]))
+    } catch WorkflowEngineError.unavailableStep {
+      return .error("Choose enabled composePost step IDs from list_flows. For manual posts use add_composition with saved media_asset_ids.")
+    } catch WorkflowEngineError.incompatibleFlow {
+      return .error("This run cannot adopt the latest flow without changing saved inputs or reviews. Inspect get_flow_run and use saved media_asset_ids for manual posts. No generation started.")
+    } catch {
+      studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
+      return .error(error.localizedDescription)
+    }
+  }
+
   private static func listFlowsTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "list_flows",
@@ -848,6 +1053,51 @@ extension AgentToolCall {
     }
   }
 
+  private static func customSummary(_ choice: CustomPlatform) -> [String: Any] {
+    var result: [String: Any] = ["platform": "custom", "preset_id": choice.presetID,
+                                 "name": choice.name, "instructions": choice.instruction]
+    result["folder"] = choice.folder
+    result["tone"] = choice.tone?.rawValue
+    result["character_limit"] = choice.characterLimit
+    return result
+  }
+
+  private static func createCustomPlatformTool(studio: StudioController) -> AnyAgentTool {
+    AnyAgentTool.dynamic(
+      name: "create_custom_platform",
+      description: "Save a reusable custom rewrite platform for manual posting. Use its preset_id with platform custom in flows.",
+      inputSchema: .object([
+        "type": .string("object"),
+        "properties": .object([
+          "name": .object(["type": .string("string")]),
+          "instructions": .object(["type": .string("string"), "description": .string("Reusable writing guidelines")]),
+          "folder": .object(["type": .string("string")]),
+          "tone": .object(["type": .string("string"), "enum": .array(Tone.allCases.map { .string($0.rawValue) })]),
+          "character_limit": .object(["type": .string("integer"), "minimum": .number(1)]),
+        ]),
+        "required": .array([.string("name")]),
+      ])
+    ) { args, _ in
+      await MainActor.run {
+        guard let name = args["name"]?.stringValue?.trimmed, !name.isEmpty else {
+          return .error("Provide a custom platform name.")
+        }
+        let limit = args["character_limit"]?.numberValue.flatMap { Int(exactly: $0) }
+        let tone = args["tone"]?.stringValue.flatMap(Tone.init(rawValue:))
+        guard args["character_limit"] == nil || (limit ?? 0) > 0 else {
+          return .error("Provide a positive whole character_limit.")
+        }
+        guard args["tone"] == nil || tone != nil else { return .error("Unknown tone.") }
+        let custom = CustomPlatform(name: name, instruction: args["instructions"]?.stringValue?.trimmed ?? "",
+                                    folder: CustomPlatform.normalizedFolder(args["folder"]?.stringValue),
+                                    tone: tone, characterLimit: limit)
+        studio.preferences.saveCustomPlatform(custom)
+        studio.showOverlay("Created platform “\(name)”", symbol: "checkmark.circle")
+        return .text(encodeJSON(customSummary(custom)))
+      }
+    }
+  }
+
   private static func createFlowTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "create_flow",
@@ -857,11 +1107,8 @@ extension AgentToolCall {
         "properties": .object([
           "name": .object(["type": .string("string"), "description": .string("Name of the flow")]),
           "summary": .object(["type": .string("string"), "description": .string("Brief description of what this flow does")]),
-          "platforms": .object([
-            "type": .string("array"),
-            "items": .object(["type": .string("string"), "enum": platformEnum]),
-            "description": .string("Target publishing platforms"),
-          ]),
+          "platforms": flowPlatformsSchema,
+          "add_compose_posts": addComposePostsSchema,
           "translate_before_split": .object(["type": .string("boolean"), "description": .string("When language_code is set, translate before splitting across platforms (default false)")]),
           "language_code": .object(["type": .string("string"), "description": .string("Optional ISO language code (e.g. ja, zh-HK, es, fr) to include a translate step")]),
           "steps": stepArraySchema,
@@ -874,40 +1121,40 @@ extension AgentToolCall {
           return .error("`name` is required.")
         }
         let summary = args["summary"]?.stringValue?.trimmed ?? ""
-        let platforms = parsePlatforms(args["platforms"]) ?? [.x, .linkedin]
-
-        if let rawSteps = args["steps"]?.arrayValue, !rawSteps.isEmpty {
-          let parsedSteps: [WorkflowStepDefinition]
-          do {
-            parsedSteps = try parseStepDefinitions(rawSteps, defaultPlatforms: platforms, drafts: studio.drafts)
-          } catch {
-            return .error(error.localizedDescription)
+        var steps: [WorkflowStepDefinition]
+        let library = studio.preferences.customPlatforms
+        do {
+          if let rawSteps = args["steps"]?.arrayValue, !rawSteps.isEmpty {
+            if args["platforms"]?.arrayValue?.contains(where: { $0.objectValue != nil }) == true {
+              return .error("With explicit steps, put alias on the branch steps and preset_id on the rewrite.")
+            }
+            steps = try parseStepDefinitions(rawSteps, defaultPlatforms: parsePlatforms(args["platforms"]) ?? [],
+                                             library: library, drafts: studio.drafts)
+          } else {
+            let targets = try args["platforms"].map(parseFlowPlatforms) ?? [.init(platform: .x), .init(platform: .linkedin)]
+            steps = try FlowPlatform.adding(targets, to: [], library: library,
+              languageCode: args["language_code"]?.stringValue?.trimmed,
+              translateBeforeSplit: args["translate_before_split"]?.boolValue ?? false)
           }
-          let wf = Workflow(name: name, summary: summary)
-          let version = WorkflowVersion(workflowID: wf.id, versionNumber: 1, changeNote: "Created by agent", steps: parsedSteps)
-          wf.versions.append(version)
-          studio.context.insert(wf)
-          do {
-            try studio.context.save()
-            studio.reloadAll()
-            studio.selectedWorkflowID = wf.id
-            studio.showOverlay("Created flow “\(wf.name)”", symbol: "arrow.triangle.branch")
-            return .text(encodeJSON(["created": true, "flow": flowSummary(wf, includeSteps: true)]))
-          } catch {
-            studio.context.delete(wf)
-            return .error("Failed to create flow: \(error.localizedDescription)")
+          if args["add_compose_posts"]?.boolValue == true {
+            steps = WorkflowGraphBuilder.addingComposePosts(to: steps)
+            try FlowPlatform.validate(steps)
           }
-        } else {
-          let translateBeforeSplit = args["translate_before_split"]?.boolValue ?? false
-          let lang = args["language_code"]?.stringValue?.trimmed
-          let wf = studio.createWorkflow(
-            name: name,
-            summary: summary,
-            platforms: platforms,
-            translateBeforeSplit: translateBeforeSplit,
-            languageCode: lang?.isEmpty == true ? nil : lang
-          )
+        } catch {
+          return .error(error.localizedDescription)
+        }
+        let wf = Workflow(name: name, summary: summary)
+        wf.versions.append(WorkflowVersion(workflowID: wf.id, versionNumber: 1, changeNote: "Created by agent", steps: steps))
+        studio.context.insert(wf)
+        do {
+          try studio.context.save()
+          studio.reloadAll()
+          studio.selectedWorkflowID = wf.id
+          studio.showOverlay("Created flow “\(wf.name)”", symbol: "arrow.triangle.branch")
           return .text(encodeJSON(["created": true, "flow": flowSummary(wf, includeSteps: true)]))
+        } catch {
+          studio.context.delete(wf)
+          return .error("Failed to create flow: \(error.localizedDescription)")
         }
       }
     }
@@ -916,13 +1163,20 @@ extension AgentToolCall {
   private static func updateFlowTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "update_flow",
-      description: "Update a flow's name, summary, and/or save a new immutable version with updated steps.",
+      description: "Use add_platforms to append posts, assign_destination to move existing steps, or steps to replace the full flow.",
       inputSchema: .object([
         "type": .string("object"),
         "properties": .object([
           "flow_id": .object(["type": .string("string"), "description": .string("UUID of the flow to update")]),
           "name": .object(["type": .string("string"), "description": .string("Optional new name")]),
           "summary": .object(["type": .string("string"), "description": .string("Optional new summary")]),
+          "add_platforms": flowPlatformsSchema,
+          "add_compose_posts": addComposePostsSchema,
+          "assign_destination": schema([
+            "alias": string("Name of the destination on the same platform."),
+            "step_ids": .object(["type": .string("array"), "minItems": .number(1),
+              "items": string("Existing branch step UUID to move, in list_flows.")]),
+          ], required: ["alias", "step_ids"]),
           "change_note": .object(["type": .string("string"), "description": .string("Note describing the new version")]),
           "steps": stepArraySchema,
         ]),
@@ -935,6 +1189,41 @@ extension AgentToolCall {
               let wf = studio.activeWorkflows.first(where: { $0.id == uuid }) else {
           return .error("Flow not found.")
         }
+        var parsedSteps: [WorkflowStepDefinition]?
+        let previous = wf.currentVersion?.steps ?? []
+        let library = studio.preferences.customPlatforms
+        do {
+          guard ["steps", "add_platforms", "assign_destination"].filter({ args[$0] != nil }).count <= 1 else {
+            return .error("Choose one of steps, add_platforms or assign_destination.")
+          }
+          if let assignment = args["assign_destination"] {
+            guard let name = assignment["alias"]?.stringValue?.trimmed, !name.isEmpty,
+                  let ids = assignment["step_ids"]?.arrayValue, !ids.isEmpty else {
+              return .error("Provide a destination alias and step_ids from list_flows.")
+            }
+            var targets: [UUID: String] = [:]
+            for value in ids {
+              guard let id = value.stringValue.flatMap(UUID.init(uuidString:)) else { return .error("Invalid step UUID.") }
+              targets[id] = name
+            }
+            var steps = previous
+            try FlowPlatform.route(targets, in: &steps)
+            try FlowPlatform.validate(steps)
+            parsedSteps = steps
+          } else if let additions = args["add_platforms"] {
+            parsedSteps = try FlowPlatform.adding(parseFlowPlatforms(additions), to: previous, library: library)
+          } else if let rawSteps = args["steps"]?.arrayValue, !rawSteps.isEmpty {
+            parsedSteps = try parseStepDefinitions(rawSteps, defaultPlatforms: wf.targetPlatforms, library: library,
+                                                    previous: previous, drafts: studio.drafts)
+          }
+          if args["add_compose_posts"]?.boolValue == true {
+            let steps = WorkflowGraphBuilder.addingComposePosts(to: parsedSteps ?? previous)
+            try FlowPlatform.validate(steps)
+            parsedSteps = steps
+          }
+        } catch {
+          return .error(error.localizedDescription)
+        }
         var changedMetadata = false
         if let name = args["name"]?.stringValue?.trimmed, !name.isEmpty, name != wf.name {
           wf.name = name
@@ -944,13 +1233,7 @@ extension AgentToolCall {
           wf.summary = summary
           changedMetadata = true
         }
-        if let rawSteps = args["steps"]?.arrayValue, !rawSteps.isEmpty {
-          let parsedSteps: [WorkflowStepDefinition]
-          do {
-            parsedSteps = try parseStepDefinitions(rawSteps, defaultPlatforms: wf.targetPlatforms, previous: wf.currentVersion?.steps ?? [], drafts: studio.drafts)
-          } catch {
-            return .error(error.localizedDescription)
-          }
+        if let parsedSteps {
           let note = args["change_note"]?.stringValue?.trimmed ?? "Updated by agent"
           guard studio.saveNewVersion(of: wf, steps: parsedSteps, changeNote: note) != nil else {
             return .error("Could not save new flow version.")
@@ -965,7 +1248,7 @@ extension AgentToolCall {
             return .error("Could not save flow changes: \(error.localizedDescription)")
           }
         } else {
-          return .error("Provide at least one field (`name`, `summary`, or `steps`) to update.")
+          return .error("Provide at least one field (`name`, `summary`, `add_platforms`, `assign_destination`, `add_compose_posts`, or `steps`) to update.")
         }
         return .text(encodeJSON(["updated": true, "flow": flowSummary(wf, includeSteps: true)]))
       }
@@ -1046,7 +1329,7 @@ extension AgentToolCall {
         let payload: [String: Any] = [
           "completed": run?.status == .completed,
           "status": run?.status.rawValue ?? "unavailable",
-          "video_steps": run?.stepResults.filter { $0.stepKind.outputType == .video }.map { result in
+          "video_steps": run?.currentResults.filter { $0.stepKind.outputType == .video }.map { result in
             ["step_id": result.stepID.uuidString, "platform": result.branchPlatformRaw ?? "shared",
              "state": result.state.rawValue, "model": result.modelID ?? "", "error": result.errorMessage ?? ""]
           } ?? [],
@@ -1056,7 +1339,7 @@ extension AgentToolCall {
           "total_steps": run?.totalActiveStepCount ?? 0,
           "compositions": comps.map { compositionSummary($0, studio: studio) },
           "updated_drafts": changes.map { ["draft_id": $0.draftID.uuidString, "title": $0.draftTitle, "version": $0.version ?? 0] },
-          "failed_steps": run?.stepResults.filter { $0.state == .failed }.map {
+          "failed_steps": run?.currentResults.filter { $0.state == .failed }.map {
             ["kind": $0.stepKindRaw, "error": $0.errorMessage ?? ""]
           } ?? [],
         ]
@@ -1356,6 +1639,40 @@ extension AgentToolCall {
   // MARK: - Parsing & Serialization Helpers
 
   private static let platformEnum: JSONValue = .array(PublishingPlatform.connectedPlatforms.map { .string($0.rawValue) })
+  private static let flowPlatformEnum: JSONValue = .array(PublishingPlatform.allCases.map { .string($0.rawValue) })
+  private static let addComposePostsSchema: JSONValue = .object([
+    "type": .string("boolean"),
+    "description": .string("Add a composePost step to every platform card without one. Can be combined with the other options. Cards without the step send nothing to Composer."),
+  ])
+
+  private static let flowPlatformsSchema: JSONValue = .object([
+    "type": .string("array"), "minItems": .number(1),
+    "description": .string("One entry per post. Repeat a platform with distinct aliases. For custom use preset_id from list_workspace_state."),
+    "items": .object(["anyOf": .array([
+      .object(["type": .string("string"), "enum": platformEnum]),
+      .object([
+        "type": .string("object"),
+        "properties": .object([
+          "platform": .object(["type": .string("string"), "enum": flowPlatformEnum]),
+          "alias": .object(["type": .string("string")]),
+          "preset_id": .object(["type": .string("string")]),
+          "instructions": .object(["type": .string("string")]),
+        ]),
+        "required": .array([.string("platform")]),
+      ]),
+    ])]),
+  ])
+
+  private static func parseFlowPlatforms(_ value: JSONValue) throws -> [FlowPlatform] {
+    guard let items = value.arrayValue, !items.isEmpty else { throw ToolMessageError("Provide at least one platform.") }
+    return try items.map { item in
+      guard let raw = item.stringValue ?? item["platform"]?.stringValue,
+            let platform = PublishingPlatform(rawValue: raw) else { throw ToolMessageError("Unknown flow platform.") }
+      return FlowPlatform(platform: platform, alias: item["alias"]?.stringValue,
+                          presetID: item["preset_id"]?.stringValue, instructions: item["instructions"]?.stringValue)
+    }
+  }
+
   private static let visibilityEnum: JSONValue = .array(PostVisibility.allCases.map { .string($0.rawValue) })
   private static let stepKindEnum: JSONValue = .array(StepKind.allCases.map { .string($0.rawValue) })
 
@@ -1365,10 +1682,12 @@ extension AgentToolCall {
     "items": .object([
       "type": .string("object"),
       "properties": .object([
-        "id": .object(["type": .string("string"), "description": .string("Keep the id from list_flows when updating an existing step to preserve its selected text or image model.")]),
+        "id": .object(["type": .string("string"), "description": .string("Always send the id from list_flows for a step that already exists. Its settings, results and videos from earlier runs stay attached to that id. Omit it only for a new step.")]),
         "kind": .object(["type": .string("string"), "enum": stepKindEnum]),
         "title": .object(["type": .string("string")]),
-        "branch_platform": .object(["type": .string("string"), "enum": platformEnum]),
+        "branch_platform": .object(["type": .string("string"), "enum": flowPlatformEnum]),
+        "is_post_part": .object(["type": .string("boolean"), "description": .string("True for an additional rewrite belonging to an existing post, such as a localized title or description.")]),
+        "alias": .object(["type": .string("string"), "description": .string("Name a post on its rewrite. Use the same alias on any branch step to route it to that post. Omit for positional order.")]),
         "instructions": .object(["type": .string("string")]),
         "target_language_code": .object(["type": .string("string")]),
         "translation_parts": .object(["type": .string("array"), "minItems": .number(1),
@@ -1383,7 +1702,9 @@ extension AgentToolCall {
         "agent_direction": .object(["type": .string("boolean"), "description": .string("Ask the rewrite agent for music or narration direction.")]),
         "resolution": .object(["type": .string("integer"), "description": .string("Short edge in pixels: 720, 1080, 1440, 2160. For compose or editable video.")]),
         "fps": .object(["type": .string("integer"), "description": .string("24, 25, 30, 50 or 60 for compose or editable video.")]),
-        "export_captions": .object(["type": .string("boolean"), "description": .string("Write a separate SRT from the script with estimated timings.")]),
+        "caption_format": .object(["type": .string("string"), "enum": .array(CaptionFormat.allCases.map { .string($0.rawValue) }),
+          "description": .string("exportCaptions only. Defaults to both.")]),
+        "export_captions": .object(["type": .string("boolean"), "description": .string("Write separate WebVTT and SRT files using narration or estimated script timing. Defaults to true for generateVideo.")]),
         "video_model_id": .object(["type": .string("string"), "description": .string("generateVideo only. Use an id from list_video_models or auto for agent selection. Omit for a local composition. Mutually exclusive with film_studio_mode.")]),
         "video_length": .object(["type": .string("string"), "enum": .array(VideoLength.allCases.map { .string($0.rawValue) }),
           "description": .string("Editable video only. Short (default) is 30s, medium 90s, long 300s. Auto lets the agent choose at run time. Custom requires duration_seconds.")]),
@@ -1404,7 +1725,14 @@ extension AgentToolCall {
         "loop_max_passes": .object(["type": .string("integer"), "minimum": .number(2), "maximum": .number(10),
           "description": .string("loop only. Most passes in total, including the first (default 3).")]),
         "loop_goal": .object(["type": .string("string"), "description": .string("loop only. When to stop. A model checks it after each pass and sends feedback to the next. Omit to run every pass.")]),
-        "split_platforms": .object(["type": .string("array"), "items": .object(["type": .string("string"), "enum": platformEnum])]),
+        "post_title_step": .object(["type": .array([.string("string"), .string("integer")]),
+          "description": .string("composePost only. The step that writes the title: an id from list_flows, the zero-based position of a step in this array, or auto.")]),
+        "post_text_step": .object(["type": .array([.string("string"), .string("integer")]),
+          "description": .string("composePost only. The step that writes the caption or description. Same values as post_title_step.")]),
+        "post_media_steps": .object(["type": .array([.string("array"), .string("string")]),
+          "items": .object(["type": .array([.string("string"), .string("integer")])]),
+          "description": .string("composePost only. Image or video steps to attach, in order. Use [] for no media or auto for the default.")]),
+        "split_platforms": .object(["type": .string("array"), "items": .object(["type": .string("string"), "enum": flowPlatformEnum])]),
       ]),
       "required": .array([.string("kind")]),
     ]),
@@ -1412,21 +1740,25 @@ extension AgentToolCall {
 
   private static func parsePlatforms(_ value: JSONValue?) -> [PublishingPlatform]? {
     guard let array = value?.arrayValue else { return nil }
-    let parsed = array.compactMap { $0.stringValue.flatMap(PublishingPlatform.init(rawValue:)) }
+    var seen = Set<PublishingPlatform>()
+    let parsed = array.compactMap { $0.stringValue.flatMap(PublishingPlatform.init(rawValue:)) }.filter { seen.insert($0).inserted }
     return parsed.isEmpty ? nil : parsed
   }
 
   private static func parseStepDefinitions(
     _ rawSteps: [JSONValue],
     defaultPlatforms: [PublishingPlatform],
+    library: [CustomPlatform],
     previous: [WorkflowStepDefinition] = [],
     drafts: [ContentDraft]
   ) throws -> [WorkflowStepDefinition] {
     var sharedOrder = 0
     var branchOrders: [PublishingPlatform: Int] = [:]
     var parsed: [WorkflowStepDefinition] = []
-    var edited: [UUID: UUID] = [:]
-    var loopStarts: [UUID: UUID] = [:]
+    var claimed = Set<UUID>()
+    var loopCounts: [UUID: Int] = [:]
+    var assignments: [UUID: String] = [:]
+    var postItems: [UUID: JSONValue] = [:]
 
     for item in rawSteps {
       guard let kindRaw = item["kind"]?.stringValue,
@@ -1434,6 +1766,7 @@ extension AgentToolCall {
         throw ToolMessageError("Unknown step kind: \(item["kind"]?.stringValue ?? "missing")")
       }
       let branch = item["branch_platform"]?.stringValue.flatMap(PublishingPlatform.init(rawValue:))
+      if item["branch_platform"] != nil && branch == nil { throw ToolMessageError("Unknown branch_platform.") }
       let order: Int
       if let branch {
         order = branchOrders[branch, default: 0]
@@ -1452,7 +1785,7 @@ extension AgentToolCall {
       let duration = item["duration_seconds"]?.numberValue.flatMap { Int(exactly: $0) }
       if item["duration_seconds"] != nil && duration == nil { throw ToolMessageError("Use whole seconds.") }
       let previousID = item["id"]?.stringValue.flatMap(UUID.init(uuidString:))
-      let existing = previous.first { $0.id == previousID && $0.kind == kind }
+      let (existing, stepID) = previous.identity(for: previousID, kind: kind, claimed: &claimed)
       let motion = item["agent_motion"]?.boolValue == true
       if motion && (kind != .generateVideo || videoModel != nil || item["film_studio_mode"] != nil) {
         throw ToolMessageError("Use agent_motion only for a video without a template or video model.")
@@ -1469,6 +1802,7 @@ extension AgentToolCall {
       let preserveModel = kind != .generateVideo || (length == .auto && existing?.videoLength == .auto) || (motion && existing?.usesMotionAgent == true)
         || (videoModel == WorkflowStepDefinition.agentVideoModel && existing?.videoModelID == videoModel)
       var step = WorkflowStepDefinition(
+        id: stepID,
         kind: kind,
         title: item["title"]?.stringValue,
         branchPlatform: branch,
@@ -1487,6 +1821,14 @@ extension AgentToolCall {
         splitPlatforms: splitPlatforms
       )
       if let length { step.videoLength = length }
+      if let value = item["caption_format"] {
+        guard kind == .exportCaptions, let format = value.stringValue.flatMap(CaptionFormat.init(rawValue:)) else {
+          throw ToolMessageError("Use vtt, srt or both for caption_format on exportCaptions.")
+        }
+        step.captionFormat = format
+      } else if kind == .exportCaptions, let existing {
+        step.captionFormat = existing.captionFormat
+      }
       if let parts = item["translation_parts"] {
         guard kind == .translateVideo, let list = parts.arrayValue, !list.isEmpty else {
           throw ToolMessageError("Select at least one translation_parts value for translateVideo.")
@@ -1531,10 +1873,11 @@ extension AgentToolCall {
       if item["resolution"] != nil || item["fps"] != nil || item["export_captions"] != nil {
         let edge = item["resolution"]?.numberValue.flatMap { Int(exactly: $0) }
         let fps = item["fps"]?.numberValue.flatMap { Int(exactly: $0) }
-        guard kind == .compose || (kind == .generateVideo && !step.usesVideoModel),
+        guard kind == .compose || kind == .generateVideo,
+              !step.usesVideoModel || (item["resolution"] == nil && item["fps"] == nil),
               item["resolution"] == nil || FilmRenderSettings.resolutions.contains(edge ?? 0),
               item["fps"] == nil || FilmRenderSettings.frameRates.contains(fps ?? 0) else {
-          throw ToolMessageError("Choose supported export settings on Compose or an editable video.")
+          throw ToolMessageError("Use caption settings on Generate Video or Compose. Resolution and frame rate require Compose or an editable video.")
         }
         step.renderSettings = FilmRenderSettings(shortEdge: edge, fps: fps, exportCaptions: item["export_captions"]?.boolValue)
       }
@@ -1545,7 +1888,37 @@ extension AgentToolCall {
             : "Use positive whole seconds and a supported aspect ratio.")
         }
       }
-      step.isPostPart = existing?.isPostPart
+      if let part = item["is_post_part"] {
+        guard branch != nil, kind == .rewrite, let flag = part.boolValue else {
+          throw ToolMessageError("Set is_post_part only on platform rewrites.")
+        }
+        step.isPostPart = flag
+      } else {
+        step.isPostPart = existing?.isPostPart
+        if step.isPostPart == nil, kind == .rewrite, branch == .youtube,
+           step.presetID == "youtubeTitle" || step.presetID == "youtubeDescription",
+           let name = item["alias"]?.stringValue?.trimmed.lowercased(),
+           parsed.contains(where: { $0.branchPlatform == branch && $0.alias?.lowercased() == name }) {
+          step.isPostPart = true
+        }
+      }
+      if let branch, kind == .rewrite {
+        let destination = FlowPlatform(platform: branch, alias: item["alias"]?.stringValue, presetID: step.presetID)
+        try destination.configure(&step, library: library, previous: existing?.branchPlatform == branch ? existing : nil)
+      }
+      if let value = item["alias"] {
+        guard branch != nil, let name = value.stringValue?.trimmed else {
+          throw ToolMessageError("Use a string alias on a platform branch step.")
+        }
+        if !step.startsPost, !name.isEmpty { assignments[step.id] = name }
+      }
+      if let existing, existing.branchPlatform == branch {
+        step.preferredAccountID = existing.preferredAccountID
+        step.publishURL = existing.publishURL
+        // A Compose Post step is named by its title here.
+        step.setStepAlias(kind == .composePost && item["title"] != nil ? "" : existing.stepAlias ?? "")
+        step.platformAliases = existing.platformAliases
+      }
       step.postContent = existing?.postContent
       step.platformContent = existing?.platformContent
       if kind == .updateDraft {
@@ -1565,27 +1938,88 @@ extension AgentToolCall {
         step.loopLimit = item["loop_max_passes"]?.numberValue.flatMap { Int(exactly: $0) } ?? existing?.loopLimit
         step.loopGoal = item["loop_goal"]?.stringValue?.trimmed ?? existing?.loopGoal
       }
-      if let existing { edited[existing.id] = step.id }
       if let count = item["loop_steps"] {
-        let lane = parsed.filter { $0.branchPlatform == branch }
-        guard kind == .loop, let count = count.numberValue.flatMap({ Int(exactly: $0) }), count > 0, count <= lane.count else {
+        guard kind == .loop, let count = count.numberValue.flatMap({ Int(exactly: $0) }), count > 0 else {
           throw ToolMessageError("Set loop_steps on a loop to the number of steps directly before it that repeat.")
         }
-        loopStarts[step.id] = lane[lane.count - count].id
+        loopCounts[step.id] = count
+      }
+      let postKeys = ["post_title_step", "post_text_step", "post_media_steps"]
+      if kind == .composePost {
+        guard branch != nil else { throw ToolMessageError("Set branch_platform on composePost.") }
+        postItems[step.id] = item
+      } else if postKeys.contains(where: { item[$0] != nil }) {
+        throw ToolMessageError("Use post_title_step, post_text_step and post_media_steps only on composePost.")
       }
       parsed.append(step)
     }
-    parsed.replacePostSources(edited)
-    for index in parsed.indices { parsed[index].loopStartID = loopStarts[parsed[index].id] ?? parsed[index].loopStartID }
+    // Routing can reorder steps. Positions refer to the array as it was sent.
+    let positions = parsed.map(\.id)
+    try FlowPlatform.route(assignments, in: &parsed)
+    try choosePostOutputs(postItems, positions: positions, previous: previous, in: &parsed)
+    for index in parsed.indices {
+      guard let count = loopCounts[parsed[index].id] else { continue }
+      let starts = WorkflowGraphBuilder.loopStarts(for: parsed[index], in: parsed)
+      guard count <= starts.count else { throw ToolMessageError("Keep loop_steps within its destination.") }
+      parsed[index].loopStartID = starts[starts.count - count].id
+    }
 
     if !parsed.contains(where: { $0.kind == .originalText && $0.branchPlatform == nil }) {
       for idx in parsed.indices where parsed[idx].branchPlatform == nil {
         parsed[idx].orderIndex += 1
       }
-      parsed.insert(WorkflowStepDefinition(kind: .originalText, title: "Original text", orderIndex: 0), at: 0)
+      let source = previous.first { $0.kind == .originalText && $0.branchPlatform == nil }
+      let (_, id) = previous.identity(for: source?.id, kind: .originalText, claimed: &claimed)
+      parsed.insert(WorkflowStepDefinition(id: id, kind: .originalText, title: "Original text", orderIndex: 0), at: 0)
     }
-    _ = try WorkflowGraphValidator.topologicalOrder(steps: parsed, edges: WorkflowGraphBuilder.deriveEdges(from: parsed))
+    if let split = parsed.firstIndex(where: { $0.kind == .splitByPlatform }) {
+      for platform in parsed.compactMap(\.branchPlatform) where !parsed[split].splitPlatforms.contains(platform) {
+        parsed[split].splitPlatforms.append(platform)
+      }
+      if parsed[split].splitPlatforms.isEmpty { parsed[split].splitPlatforms = [.x, .linkedin] }
+      if parsed[split].splitPlatforms.contains(.custom), !parsed.contains(where: { $0.customPlatform != nil && $0.startsPost }) {
+        throw ToolMessageError("Include a custom branch rewrite with a saved preset_id.")
+      }
+    }
+    try FlowPlatform.validate(parsed)
     return parsed
+  }
+
+  /// Resolves the outputs named on composePost steps, once every step is on its card.
+  private static func choosePostOutputs(_ items: [UUID: JSONValue], positions: [UUID], previous: [WorkflowStepDefinition],
+                                        in steps: inout [WorkflowStepDefinition]) throws {
+    func stepID(_ value: JSONValue) throws -> UUID? {
+      if value.stringValue == "auto" { return nil }
+      if let position = value.numberValue.flatMap({ Int(exactly: $0) }), positions.indices.contains(position) { return positions[position] }
+      if let id = value.stringValue.flatMap(UUID.init(uuidString:)), positions.contains(id) { return id }
+      throw ToolMessageError("Choose post outputs by step id, or by zero-based position in steps.")
+    }
+    for (id, item) in items {
+      guard let platform = steps.first(where: { $0.id == id })?.branchPlatform,
+            let plan = WorkflowGraphBuilder.postPlan(platform: platform, postID: id, in: steps),
+            let index = steps.firstIndex(where: { $0.id == id }) else { throw WorkflowValidationError.invalidPostStep }
+      if !previous.contains(where: { $0.id == id }) { WorkflowGraphBuilder.prepareComposer(id, in: &steps) }
+      var content = steps[index].postContent ?? PostContent()
+      if let value = item["post_title_step"] {
+        guard platform.usesTitle else { throw ToolMessageError("\(platform.displayName) posts have no separate title.") }
+        content.title = try stepID(value)
+      }
+      if let value = item["post_text_step"] { content.text = try stepID(value) }
+      if let value = item["post_media_steps"] {
+        if value.stringValue == "auto" {
+          content.media = nil
+        } else if let list = value.arrayValue {
+          content.media = try list.compactMap(stepID)
+        } else {
+          throw ToolMessageError("Use a list of steps or auto for post_media_steps.")
+        }
+      }
+      guard [content.title, content.text].compactMap({ $0 }).allSatisfy({ plan.textStep($0) != nil }),
+            (content.media ?? []).allSatisfy({ media in plan.mediaSteps.contains { $0.id == media } }) else {
+        throw ToolMessageError("A composePost can only use text, image and video steps placed before it on the same card or shared by the flow.")
+      }
+      steps[index].postContent = content.isAutomatic ? nil : content
+    }
   }
 
   nonisolated static func parseQuestionItems(_ args: JSONValue) -> [AgentQuestionItem] {
@@ -1660,11 +2094,15 @@ extension AgentToolCall {
       "step_summary": flow.orderedStepSummary,
     ]
     if includeSteps, let steps = flow.currentVersion?.steps {
+      let aliases = FlowPlatform.aliases(in: steps)
+      let silent = WorkflowGraphBuilder.branches(for: flow.targetPlatforms, in: steps)
+        .filter { !$0.isPrefix && WorkflowGraphBuilder.postPlans(for: $0, in: steps).isEmpty }
+      if !silent.isEmpty { dict["without_compose_post"] = silent.map(\.title) }
       dict["steps"] = steps.map { step -> [String: Any] in
         var s: [String: Any] = [
           "id": step.id.uuidString,
           "kind": step.kind.rawValue,
-          "title": step.displayLabel,
+          "title": step.alias == nil ? step.displayLabel : step.title,
           "order_index": step.orderIndex,
         ]
         if step.kind == .generateVideo {
@@ -1678,6 +2116,7 @@ extension AgentToolCall {
           }
           else { s["film_studio_mode"] = step.videoMode.rawValue }
         }
+        if step.kind == .exportCaptions { s["caption_format"] = step.captionFormat.rawValue }
         if step.kind == .translateVideo { s["translation_parts"] = step.translatedParts.map(\.rawValue).sorted() }
         s["resolution"] = step.renderSettings?.shortEdge
         s["fps"] = step.renderSettings?.fps
@@ -1696,11 +2135,20 @@ extension AgentToolCall {
           s["draft_id"] = step.targetDraftID?.uuidString
           s["draft_title"] = step.newDraftTitle
         }
+        if step.kind == .composePost {
+          s["post_title_step"] = step.postContent?.title?.uuidString
+          s["post_text_step"] = step.postContent?.text?.uuidString
+          s["post_media_steps"] = step.postContent?.media?.map(\.uuidString)
+        }
         if step.kind == .loop {
           s["loop_steps"] = WorkflowGraphBuilder.loopBody(of: step, in: steps).count
           s["loop_max_passes"] = step.loopPasses
           s["loop_goal"] = step.loopGoal
         }
+        // A split can label a legacy sequence without making its rewrites separate posts.
+        s["alias"] = step.startsPost ? step.alias : aliases[step.id]
+        s["is_post_part"] = step.isPostPart
+        s["custom_platform"] = step.customChoice?.name
         s["preset_id"] = step.presetID
         s["word_limit"] = step.wordLimit
         if let branch = step.branchPlatform { s["branch_platform"] = branch.rawValue }
@@ -1730,6 +2178,10 @@ extension AgentToolCall {
       "account_id": account?.id.uuidString ?? NSNull(),
       "account_label": account?.accountLabel ?? NSNull(),
       "media_count": comp.mediaAssetIDs.count,
+      "media_asset_ids": comp.mediaAssetIDs.map(\.uuidString),
+      "run_id": comp.runID?.uuidString ?? NSNull(),
+      "post_step_id": comp.rewriteStepID?.uuidString ?? NSNull(),
+      "published_locked": comp.isLockedAfterPublish,
       "blockers": issues.filter { $0.severity == .blocker }.map(\.message),
     ]
   }

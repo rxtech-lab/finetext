@@ -88,8 +88,7 @@ enum ClaimVerificationStatus: String, CaseIterable, Codable, Sendable {
 extension WorkflowRun {
   func destinationStepIDs(for composition: PlatformComposition) -> Set<UUID> {
     let steps = activeSteps
-    let destination = WorkflowGraphBuilder.destinations(for: composition.platform, in: steps)
-      .first { $0.rewriteID == composition.rewriteStepID }
+    let destination = WorkflowGraphBuilder.source(of: composition.rewriteStepID, for: composition.platform, in: steps)
     return Set((steps.filter { $0.branchPlatform == nil } + (destination?.steps ?? [])).map(\.id))
   }
 

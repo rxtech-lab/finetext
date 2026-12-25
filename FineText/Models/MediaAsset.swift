@@ -151,8 +151,14 @@ struct FilmTrackPart: Codable, Hashable, Sendable {
     baseDirectory.appending(path: relativeFilePath)
   }
 
-  func captionURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> URL {
-    localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension("srt")
+  func captionURL(in baseDirectory: URL = ManagedMediaStore.defaultDirectory, extension ext: String = "srt") -> URL {
+    localURL(in: baseDirectory).deletingPathExtension().appendingPathExtension(ext)
+  }
+
+  func captionFiles(_ format: CaptionFormat = .both, in directory: URL = ManagedMediaStore.defaultDirectory) -> [URL] {
+    guard kind.isVideoCompatible else { return [] }
+    return format.extensions.map { captionURL(in: directory, extension: $0) }
+      .filter { FileManager.default.fileExists(atPath: $0.path) }
   }
 
   /// Every recording of a multi-part track keeps the whole arrangement, so removing one from the library doesn't lose it.
@@ -174,6 +180,34 @@ struct FilmTrackPart: Codable, Hashable, Sendable {
 
   func fileExists(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> Bool {
     FileManager.default.fileExists(atPath: localURL(in: baseDirectory).path)
+  }
+
+  /// Resolve the whole selection before editing a post. A live project can only reuse an existing export.
+  static func savedPostFiles(_ ids: [UUID], for draftID: UUID, in library: [MediaAsset],
+                             directory: URL = ManagedMediaStore.defaultDirectory) throws -> [UUID] {
+    try ids.map { id in
+      guard let asset = library.first(where: { $0.id == id && $0.draftID == draftID }),
+            asset.kind == .image || asset.kind.isVideoCompatible else {
+        throw AttachmentError("No image or video \(id) belongs to this draft.")
+      }
+      if asset.isLiveMotion {
+        guard let movie = library.first(where: {
+          $0.draftID == draftID && $0.kind == .renderedVideo && $0.filmStudioAssetID == "live:" + id.uuidString
+            && $0.fileExists(in: directory)
+        }) else { throw AttachmentError("No saved render for \(asset.title).") }
+        return movie.id
+      }
+      guard !asset.relativeFilePath.isEmpty, asset.fileExists(in: directory) else {
+        throw AttachmentError("The saved file for \(asset.title) is missing.")
+      }
+      return asset.id
+    }
+  }
+
+  private struct AttachmentError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
   }
 }
 

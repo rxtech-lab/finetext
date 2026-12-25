@@ -16,7 +16,10 @@ enum FlowExplainerTests {
   }
 
   @MainActor static func run() async {
-    let launch = StarterFlows.multilingualLaunchSteps()
+    let starter = StarterFlows.multilingualLaunchSteps()
+    let post = FlowExplainer.Plan(platform: .linkedin, steps: starter, language: "en").fallback
+    precondition(post == "Rewrites the draft as a post in Japanese and adds a post to Composer.", post)
+    let launch = starter.filter { $0.kind != .composePost }
     func summary(_ platform: PublishingPlatform, _ language: String = "en") -> FlowExplainer.Plan {
       FlowExplainer.Plan(platform: platform, steps: launch, language: language)
     }
@@ -53,7 +56,7 @@ enum FlowExplainerTests {
     let temporary = WorkflowExecutionEngine.effectiveSteps(from: [split], enabledPlatforms: [.x],
       temporaryBranches: [TemporaryBranchOverride(platform: .x, languageCode: "ko")])
     let tempPlan = FlowExplainer.Plan(platform: .x, steps: temporary, language: "en")
-    precondition(tempPlan.fallback == "Rewrites the draft as a post in Korean.", tempPlan.fallback)
+    precondition(tempPlan.fallback == "Rewrites the draft as a post in Korean and adds a post to Composer.", tempPlan.fallback)
 
     let plan = FlowExplainer.Plan(platform: .youtube, steps: film, language: "en")
     precondition(plan.steps == ["creates a video (中文原片 · 普通话)", "translates the video into English",

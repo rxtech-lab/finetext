@@ -69,15 +69,15 @@ struct ComposerView: View {
         addVariant(step, alias: name)
       }
     }
-    .confirmationDialog("Delete this variant?", isPresented: Binding(
+    .confirmationDialog("Delete this post?", isPresented: Binding(
       get: { deletingVariant != nil }, set: { if !$0 { deletingVariant = nil } }
     ), presenting: deletingVariant) { post in
-      Button("Delete Variant", role: .destructive) {
+      Button("Delete Post", role: .destructive) {
         studio.context.delete(post)
         do {
           try studio.context.save()
           studio.reloadAll()
-          studio.showOverlay("Deleted variant", symbol: "trash")
+          studio.showOverlay("Deleted post", symbol: "trash")
         } catch {
           studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true)
         }
@@ -294,8 +294,9 @@ struct ComposerView: View {
         .padding(.vertical, 4)
         .tag(comp.id)
         .contextMenu {
-          if let id = comp.rewriteStepID, studio.activeRun?.frozenSteps.contains(where: { $0.id == id }) != true {
-            Button("Delete Variant…", systemImage: "trash", role: .destructive) { deletingVariant = comp }
+          // A Compose Post step would add its post again on the next run.
+          if studio.activeRun?.frozenSteps.contains(where: { $0.id == comp.rewriteStepID && $0.kind == .composePost }) != true {
+            Button("Delete Post…", systemImage: "trash", role: .destructive) { deletingVariant = comp }
           }
         }
       }

@@ -320,7 +320,7 @@ enum StudioPersistence {
 /// Manages FineText's local copy of media assets so deleting external Film Studio files never breaks compositions.
 enum ManagedMediaStore {
   /// Copy the original bytes without exposing the managed filename or replacing an earlier export.
-  static func exportCopy(from source: URL, title: String, into directory: URL) throws -> URL {
+  static func exportCopy(from source: URL, title: String, into directory: URL, captions: [URL] = []) throws -> URL {
     let ext = source.pathExtension
     var name = title.replacingOccurrences(of: "/", with: "-")
       .replacingOccurrences(of: ":", with: "-")
@@ -335,10 +335,18 @@ enum ManagedMediaStore {
     while true {
       let base = number == 1 ? name : "\(name) \(number)"
       let destination = directory.appending(component: ext.isEmpty ? base : "\(base).\(ext)")
+      // Use the same stem for the entire set so players can discover the subtitles.
+      var copied: [URL] = []
       do {
-        try FileManager.default.copyItem(at: source, to: destination)
+        for file in [source] + captions {
+          let target = file == source ? destination : directory.appending(component: base + "." + file.pathExtension)
+          try FileManager.default.copyItem(at: file, to: target)
+          copied.append(target)
+        }
         return destination
-      } catch CocoaError.fileWriteFileExists {
+      } catch {
+        for file in copied { try? FileManager.default.removeItem(at: file) }
+        guard (error as? CocoaError)?.code == .fileWriteFileExists else { throw error }
         number += 1
       }
     }

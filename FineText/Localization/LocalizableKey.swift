@@ -47,11 +47,14 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case summaryNatural
   case summaryImage
   case summaryVideo
+  case summaryExportCaptions
   case summaryTranslateVideo
   case summaryMusic
   case summaryNarration
   case summaryScript
   case summaryCompose
+  case summaryComposePost
+  case summaryComposePosts
   case summaryRender
   case summaryNarratedVideo
   case summaryReview
@@ -191,6 +194,9 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case defaultTonePerPlatform
   case images
   case quickSaveFolder
+  case flows
+  case maxParallelSteps
+  case parallelStepsHint
   case updates
   case automaticallyCheckForUpdates
   case version

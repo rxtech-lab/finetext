@@ -17,6 +17,16 @@ Choose **Help → Replay FineText Tour** or **Help → What’s New in FineText*
 
 To announce a feature, append a card with a unique `slug` to `WhatsNewFeature.all` and add its text to every `Localizable.strings` file. Preview the sheets with `-FineTextDemo -FineTextWhatsNew` or `-FineTextDemo -FineTextWelcome`.
 
+## Video captions on Mac
+
+**Generate Video** saves a movie and matching WebVTT and SRT files by default. Captions stay separate from the picture. FineText uses narration timing when available and estimates cue times from the script otherwise. Review timing before publishing.
+
+Open **Result** to reveal or save either file. **Save to Desktop** in Composer copies the movie and its captions together. To export captions again without regenerating the video, add **Export Captions** directly after **Generate Video** or **Translate Video Project** and choose WebVTT, SRT, or both.
+
+## Notifications
+
+FineText sends a notification when a video, a music track or a flow finishes, fails or needs review. In a flow, a video or music step reports on its own if other steps are still running, then the flow's notification replaces it. Nothing is sent when you stop the work yourself. Click a notification to open its flow or draft. FineText asks for permission the first time you start one of these. Change it later in **System Settings → Notifications**. On iPhone and iPad, flows send the same notifications.
+
 ## Writing checks
 
 Choose **Drafts → Check Writing** for one draft or **Flows → Add Step → Text** to reuse a check. Choose a text model in the sheet or step inspector. The model receives the draft and any retrieved excerpts.
@@ -39,6 +49,8 @@ Select a highlighted correction to inspect the explanation, choose an alternativ
 - **Version History**, in the draft's menu, lists every change made by the assistant or a flow. Restoring a version adds a new one.
 - **Previous chats** are saved in the assistant window.
 - **Update Draft** saves a flow's text to the input draft, a chosen draft or a new one. **Loop** repeats the writing, check, review and Update Draft steps before it for 2 to 10 passes. With a goal, a model checks each pass and tells the next one what to improve. Each pass uses your models again.
+- **Compose Post** sends a platform's text and media to Composer. Only these steps create posts, so a platform card without one adds nothing. Choose **Add Compose Post** on the card, then its title, text and media. When a card makes several videos, images or captions, add a step after each. Adding one never reruns the steps before it. Flows saved before this change need the step on each card that should post. Posts already in Composer stay there until you delete them.
+- After editing a flow, ask the assistant to **fill missing Composer posts from the previous run**. It can inspect local runs and apply all or selected Compose Post steps using saved text, translations, images and videos. Existing posts keep their edits unless you request a refresh. Published posts stay locked. Missing files are reported without starting generation or rendering. You can also ask the assistant to attach saved media from the same draft to a post.
 
 The iPhone and iPad app runs these steps. On iPhone, open **Draft Actions** to find **References** and **Version History**.
 
@@ -66,9 +78,11 @@ Right-click an editable **Generate Video** step and choose **Translate Video Pro
 
 In a Flow, select **Generate Video** and choose **Video model** for cloud footage or **Remotion video** for an editable template or agent design. The video and music pickers list Film Studio models. **Generate Narrative** chooses a script writer from your text models and agents. **Generate Narration** chooses a speech provider. For an agent-designed Remotion video, enable Music or Narration to configure that track.
 
-For **Remotion video**, the **Length** menu offers **Short** (30 seconds, the default), **Medium** (1:30), **Long** (5 minutes), **Auto** and **Custom**. Auto lets the agent choose a duration from the draft and directions on each run. Custom accepts any positive whole-second length as seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Agent designs can grow to fit narration. Cloud clips use the durations supported by the selected video model.
+For **Remotion video**, the **Length** menu offers **Short** (30 seconds, the default), **Medium** (1:30), **Long** (5 minutes), **Auto** and **Custom**. Auto lets the agent choose a duration from the draft and directions on each run. With narration, agent designs are adjusted to end within a few seconds of the voice, whichever length you choose. Custom accepts any positive whole-second length as seconds (`750`), minutes and seconds (`12:30`), or hours, minutes and seconds (`1:02:03`). Cloud clips use the durations supported by the selected video model.
 
 For agent designs, the agent builds the animation in steps. It saves a skeleton with every scene timed, then draws one scene per edit. FineText checks each step in Film Studio and keeps the last working version if an edit fails, and the preview updates as scenes arrive. Models and agents that accept images then get one look at the rendered frames to fix layout problems. Local models, and models that can’t call tools, write the complete file in one reply instead.
+
+Agent designs longer than 90 seconds are drawn as consecutive clips of about 45 seconds. The agent first writes one shared file with the palette, fonts, backdrop and recurring subjects. Every clip uses it and starts from the closing pose of the clip before. The final review compares the frames on both sides of each join.
 
 **Auto · Agent decides** selects a compatible option at run time. The choosing agent defaults to your last rewrite model. For audio, the directing agent makes the choice when enabled. **Film Studio default** leaves the choice to Film Studio without asking an agent.
 
