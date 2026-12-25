@@ -74,7 +74,7 @@
 "flowStepAgent" = "工作流步骤";
 "reportAgent" = "已发布内容报告";
 "lastRewriteModel" = "上次使用的改写模型";
-"defaultAgentsHint" = "设为自动的工作流步骤会使用工作流智能体。每次刷新帖子时，报告智能体都会撰写一份新报告，并会收到帖子的文字和数据。";
+"defaultAgentsHint" = "设为自动的工作流步骤会使用工作流智能体。每次刷新帖子时，报告智能体都会撰写一份新报告，并会收到帖子的文字和数据、工作流的指令，以及用于比较的部分其他帖子。";
 "quickSaveFolder" = "快速保存文件夹";
 "updates" = "更新";
 "automaticallyCheckForUpdates" = "自动检查更新";

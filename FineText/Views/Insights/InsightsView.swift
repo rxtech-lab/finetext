@@ -70,7 +70,7 @@ struct InsightsView: View {
     #if os(iOS)
     .background(Color(uiColor: .systemGroupedBackground))
     #endif
-    .confirmRefresh(refreshRequest)
+    .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
     .toolbar { toolbar }
     .task {
       for post in posts where !post.isTrackingPaused {

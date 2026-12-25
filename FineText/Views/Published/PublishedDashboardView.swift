@@ -66,7 +66,7 @@ struct PublishedDashboardView: View {
           .help("Add a post published in your browser")
       }
     }
-    .confirmRefresh(refreshRequest)
+    .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
     .startTracking($startingPost, account: startingPost.flatMap(account(for:)))
     .sheet(item: $editingPost) { post in
       EditPublishedPostSheet(post: post) {

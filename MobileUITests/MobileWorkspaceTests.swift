@@ -233,15 +233,25 @@ final class MobileWorkspaceTests: XCTestCase {
     for _ in 0..<6 where !(chart.exists && chart.isHittable) { app.swipeUp() }
     XCTAssertTrue(chart.exists)
     capture("Post report")
+    let improve = app.buttons["published.improve"]
+    for _ in 0..<4 where !(improve.exists && improve.isHittable) { app.swipeUp() }
+    XCTAssertTrue(app.staticTexts["What to change"].exists)
+    capture("Post suggestions")
+    improve.tap()
+    XCTAssertTrue(app.textViews.containing(NSPredicate(format: "value CONTAINS 'Read the report for my X post'")).firstMatch.waitForExistence(timeout: 5)
+      || app.textFields.containing(NSPredicate(format: "value CONTAINS 'Read the report for my X post'")).firstMatch.exists)
+    capture("Improve with agent")
   }
 
   func testRefreshWritesReport() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("published")
-    let post = element("published.post.demo_x_2")
+    let post = element("published.post.demo_x_8")
     XCTAssertTrue(post.waitForExistence(timeout: 5))
     post.tap()
-    app.buttons["Refresh Now"].tap()
+    let refresh = app.buttons["Refresh Now"]
+    XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+    refresh.tap()
     app.swipeUp()
     XCTAssertTrue(app.staticTexts["Writing a new report…"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["Times seen"].waitForExistence(timeout: 5))

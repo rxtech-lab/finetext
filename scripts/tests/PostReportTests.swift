@@ -16,14 +16,22 @@ extension StudioWorkflowTests {
 
     let demoReply = PostReportWriter.demoReply(names: Set(facts.values.keys))
     let content = try PostReportWriter.read("Here it is:\n```json\n\(demoReply)\n```", facts: facts)
-    precondition(content.spec.elements["seen"]?.props["value"]?.numberValue == 7150)
-    precondition(content.spec.elements["growth"]?.props["items"] == facts.values["trend.impressions"])
-    func reply(_ element: String) -> String {
-      #"{"headline":"H","summary":"S","spec":{"root":"r","elements":{"r":{"type":"Stack","children":["a","c"]},"a":\#(element),"c":{"type":"LineChart","props":{"items":{"$data":"trend.likes"}}}}}}"#
+    precondition(content.spec!.elements["seen"]?.props["value"]?.numberValue == 7150)
+    precondition(content.spec!.elements["growth"]?.props["items"] == facts.values["trend.impressions"])
+    precondition(content.problems.count == 2 && content.suggestions.map(\.target) == [.draft, .flow, .next])
+    precondition(content.problems[0].evidence!.hasPrefix("Impressions: ") && content.problems[0].evidence!.contains("Your typical post: "))
+    let words = #""problems":[{"title":"P","detail":"D"}],"suggestions":[{"target":"draft","title":"T","detail":"D"}]"#
+    func reply(_ element: String, words: String = words) -> String {
+      #"{"headline":"H","summary":"S",\#(words),"spec":{"root":"r","elements":{"r":{"type":"Stack","children":["a","c"]},"a":\#(element),"c":{"type":"LineChart","props":{"items":{"$data":"trend.likes"}}}}}}"#
     }
     _ = try PostReportWriter.read(reply(#"{"type":"Text","props":{"text":"Fine"}}"#), facts: facts)
+    let text = #"{"type":"Text","props":{"text":"Fine"}}"#
     for bad in [
       "Sorry, no.",
+      reply(text, words: #""problems":[],"suggestions":[{"target":"draft","title":"T","detail":"D"}]"#),
+      reply(text, words: #""problems":[{"title":"P","detail":"D"}],"suggestions":[]"#),
+      reply(text, words: #""problems":[{"title":"P","detail":"D","metric":"followers"}],"suggestions":[{"target":"draft","title":"T","detail":"D"}]"#),
+      reply(text, words: #""problems":[{"title":"P","detail":"D"}],"suggestions":[{"target":"account","title":"T","detail":"D"}]"#),
       reply(#"{"type":"Stat","props":{"label":"Seen","value":9000}}"#),
       reply(#"{"type":"Stat","props":{"label":"Seen","value":{"$data":"latest.followers"}}}"#),
       reply(#"{"type":"Stat","props":{"label":"Seen","value":{"$data":"trend.likes"}}}"#),
@@ -38,7 +46,7 @@ extension StudioWorkflowTests {
     }
 
     // Every prefix of a reply can be shown, only ever adds to what was there, and ends as the finished report.
-    var drafts: [PostReportWriter.Draft] = []
+    var drafts: [PostReportWriter.Content] = []
     for end in demoReply.indices {
       if let draft = PostReportWriter.draft(String(demoReply[...end]), facts: facts) { drafts.append(draft) }
       else { precondition(drafts.isEmpty, "A draft must not disappear") }
@@ -46,10 +54,11 @@ extension StudioWorkflowTests {
     for (a, b) in zip(drafts, drafts.dropFirst()) {
       precondition(b.headline.hasPrefix(a.headline) && b.summary.hasPrefix(a.summary))
       precondition(Set(a.spec?.elements.keys.map(\.self) ?? []).isSubset(of: b.spec?.elements.keys.map(\.self) ?? []))
+      precondition(b.problems.count >= a.problems.count && b.suggestions.count >= a.suggestions.count)
       try b.spec?.validate()
     }
-    precondition(drafts.first!.headline == "H" && drafts.last!.spec == content.spec)
-    precondition(drafts.contains { ($0.spec?.elements.count ?? 0) > 2 && $0.spec!.elements.count < content.spec.elements.count })
+    precondition(drafts.first!.headline == "Y" && drafts.last! == content)
+    precondition(drafts.contains { ($0.spec?.elements.count ?? 0) > 2 && $0.spec!.elements.count < content.spec!.elements.count })
     precondition(PartialJSON.value(in: #"{"a":"x\u00"#)?["a"]?.stringValue == "x")
     precondition(PartialJSON.value(in: #"{"a":[1,{"b":"#)?["a"]?.arrayValue?.count == 2)
     precondition(PartialJSON.value(in: "Thinking") == nil)
@@ -78,7 +87,7 @@ extension StudioWorkflowTests {
     }
     precondition(outcome == .finished(count: 1) && prompts.count == 2 && prompts[1].contains("previous reply couldn't be used"))
     precondition(streamed && store.phase(post.id) == nil)
-    precondition(prompts[0].contains(post.caption))
+    precondition(prompts[0].contains(post.caption) && prompts[0].contains("FLOW: none"))
 
     // Refreshing many posts writes one report at a time and leaves out posts without numbers. A failure stops the rest.
     let others = posts.filter { $0.platform == .x && $0.latestSnapshot != nil && $0.id != post.id }.prefix(3)
@@ -94,15 +103,41 @@ extension StudioWorkflowTests {
     var calls = 0
     let failed = await run(Array(others), asked: false) { _, _ in
       calls += 1
-      throw PostReportWriter.Invalid(message: "Signed out")
+      throw APIError.http(0, "Signed out")
     }
-    precondition(failed == .failed("Signed out") && calls == 1 && others.allSatisfy { store.phase($0.id) == nil })
+    precondition(failed == .failed(APIError.http(0, "Signed out").localizedDescription) && calls == 1 && others.allSatisfy { store.phase($0.id) == nil })
+    // One unreadable report is asked for twice, then the others are still written.
+    calls = 0
+    let partly = await run(Array(others), asked: false) { _, _ in
+      calls += 1
+      return calls <= 2 ? "nothing" : demoReply
+    }
+    guard case .failed = partly else { preconditionFailure("A lost report must be mentioned") }
+    precondition(calls == 4, "The other reports must still be written")
     let saved = try ModelContext(context.container).fetch(FetchDescriptor<InsightReport>()).first { $0.postID == post.id }!
     precondition(saved.modelName == "Test agent" && saved.dashboard?.spec == content.spec)
+    precondition(saved.dashboard?.problems == content.problems && saved.dashboard?.suggestions == content.suggestions)
+
+    // The report agent sees the author's best posts and the flow. The studio agent sees what it can change.
+    let flow = Workflow(name: "Launch")
+    let step = WorkflowStepDefinition(kind: .rewrite, title: "Rewrite for X", branchPlatform: .x, instructions: "Keep it short.")
+    let other = WorkflowStepDefinition(kind: .rewrite, title: "Rewrite for LinkedIn", branchPlatform: .linkedin, instructions: "Be formal.")
+    flow.versions = [WorkflowVersion(workflowID: flow.id, versionNumber: 1, changeNote: "", steps: [step, other])]
+    let prompt = PostReportWriter.prompt(for: post, among: posts, flow: flow, facts: facts, language: "English")
+    precondition(prompt.contains("Keep it short.") && !prompt.contains("Be formal."))
+    let top = posts.first { $0.id == facts.comparedAudience.first?.id }!
+    precondition(prompt.contains(top.caption.prefix(60)) && facts.comparedAudience.map(\.count) == facts.comparedAudience.map(\.count).sorted(by: >))
+    let draftID = UUID()
+    let summary = PostReportWriter.agentSummary(saved, of: post, draftID: draftID, flow: flow)
+    precondition(JSONSerialization.isValidJSONObject(summary))
+    precondition(summary["draft_id"] as? String == draftID.uuidString && summary["flow_id"] as? String == flow.id.uuidString)
+    precondition((summary["suggestions"] as? [[String: String]])?.map { $0["applies_to"] } == ["draft", "flow", "next"])
+    let gone = PostReportWriter.agentSummary(saved, of: post, draftID: nil, flow: nil)
+    precondition(JSONSerialization.isValidJSONObject(gone) && gone["draft_id"] is NSNull && gone["flow_id"] is NSNull)
     // Reports from earlier versions have no visuals.
     let old = try JSONDecoder().decode(InsightDashboard.self, from: Data(#"{"title":"T","answer":"A"}"#.utf8))
-    precondition(old.spec == nil && old.answer == "A")
-    print("PASS: post reports stream, chart only measured numbers, retry once, queue after a refresh and are saved with their visuals")
+    precondition(old.spec == nil && old.problems == nil && old.answer == "A")
+    print("PASS: post reports explain problems and changes, reach the agent, stream, chart only measured numbers, retry once, queue after a refresh and are saved with their visuals")
   }
 
   @MainActor static func verifyTrackingStatus(in directory: URL) async throws {

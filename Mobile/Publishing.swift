@@ -227,7 +227,7 @@ struct PublishedList: View {
         .accessibilityIdentifier("published.addLink")
     }
     .sensoryFeedback(.selection, trigger: addingLink)
-    .confirmRefresh(refreshRequest)
+    .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
     .sheet(isPresented: $addingLink) {
       PublishedLinkSheet { _ in
         search = ""

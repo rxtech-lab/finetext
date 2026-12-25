@@ -16,7 +16,7 @@ struct PostTrackingCard: View {
     TimelineView(.everyMinute) { timeline in
       if let status = post.trackingStatus(account: account) { card(status, now: timeline.date) }
     }
-    .confirmRefresh(refreshRequest)
+    .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
     .startTracking($starting, account: account)
     .task(id: post.id) {
       remaining = nil

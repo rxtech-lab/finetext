@@ -189,7 +189,7 @@ struct PublishingRate: View {
 }
 
 extension View {
-  func confirmRefresh(_ request: RefreshConfirmation) -> some View {
+  func confirmRefresh(_ request: RefreshConfirmation, writesReports: Bool) -> some View {
     overlay {
       if request.loading { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 14)) }
     }
@@ -198,7 +198,7 @@ extension View {
         Button("Refresh") { request.action?(); request.action = nil }
         Button("Cancel", role: .cancel) { request.action = nil }
     } message: {
-      Text("Your report agent then writes a new report for each refreshed post.")
+      if writesReports { Text("Your report agent then writes a new report for each refreshed post.") }
     }
     .alert("Couldn’t load prices", isPresented: Binding(get: { request.failure != nil },
       set: { if !$0 { request.failure = nil } })) { Button("OK") {} } message: { Text(request.failure ?? "") }

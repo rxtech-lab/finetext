@@ -5,6 +5,7 @@ import SwiftUI
 struct PostReportSection: View {
   @Environment(StudioController.self) private var studio
   @Query(sort: \InsightReport.createdAt, order: .reverse) private var reports: [InsightReport]
+  @Environment(\.openWindow) private var openWindow
   let post: PublishedPost
   /// Opens the settings that choose the agent.
   let onSettings: () -> Void
@@ -32,15 +33,22 @@ struct PostReportSection: View {
         .accessibilityIdentifier("published.reportProgress")
       }
       if case .writing(let draft?) = phase {
-        PostReportContent(headline: draft.headline, summary: draft.summary, spec: draft.spec)
+        PostReportContent(content: draft)
           .animation(.smooth(duration: 0.25), value: draft.spec?.elements.count)
       } else if let report {
         InsightReportBody(report: report).opacity(phase == nil ? 1 : 0.5)
+        if phase == nil, report.dashboard?.suggestions?.isEmpty == false {
+          Button("Improve with Agent…", systemImage: "wand.and.sparkles", action: improve)
+            .labelStyle(.titleOnly)
+            .buttonStyle(.borderedProminent)
+            .help("Your agent uses this report to improve the draft and flow")
+            .accessibilityIdentifier("published.improve")
+        }
       } else if phase == nil {
         Text(post.latestSnapshot == nil ? "A report needs numbers. Refresh this post first."
-             : "Find out how this post did and what to try next. You get a new report with every refresh.")
+             : "Find out what held this post back and what to change. You get a new report with every refresh.")
           .foregroundStyle(.secondary)
-        writeButton("Write Report").buttonStyle(.borderedProminent)
+        writeButton("Write Report").labelStyle(.titleOnly).buttonStyle(.borderedProminent)
       }
     }
     #if os(macOS)
@@ -51,6 +59,20 @@ struct PostReportSection: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .sheet(isPresented: $showsAll) { InsightReportsSheet(reports: reports) }
     .sensoryFeedback(.selection, trigger: showsAll)
+  }
+
+  /// Hands the agent a request the user can change before sending.
+  private func improve() {
+    Haptics.tap()
+    let hasDraft = studio.draft(of: post) != nil, hasFlow = studio.flow(of: post) != nil
+    let work = hasDraft ? (hasFlow ? "improve its draft and flow" : "improve its draft")
+      : (hasFlow ? "write a better version as a new draft and improve its flow" : "write a better version as a new draft")
+    studio.agentPrompt = "Read the report for my \(post.platform.displayName) post “\(post.title)” (\(post.id.uuidString)). Use its suggestions to \(work), so the next post is more compelling."
+    #if os(macOS)
+    openWindow(id: AppNavigation.agentWindowID)
+    #else
+    studio.openAssistant()
+    #endif
   }
 
   @ViewBuilder private func writeButton(_ title: String) -> some View {
@@ -76,7 +98,8 @@ struct InsightReportBody: View {
   var body: some View {
     let saved = report.dashboard
     VStack(alignment: .leading, spacing: 14) {
-      PostReportContent(headline: saved?.answer ?? report.findingHeadline, summary: report.findingDetails, spec: saved?.spec)
+      PostReportContent(content: .init(headline: saved?.answer ?? report.findingHeadline, summary: report.findingDetails,
+                                       problems: saved?.problems ?? [], spec: saved?.spec, suggestions: saved?.suggestions ?? []))
         .id(report.id)
       Text("\(report.scopeSummary)\nWritten by \(report.modelName) \(report.createdAt.formatted(.relative(presentation: .named))). \(report.caveatText)")
         .font(.caption).foregroundStyle(.secondary)
@@ -87,19 +110,63 @@ struct InsightReportBody: View {
 
 /// The written part and the visuals, for a saved report or one that is still arriving.
 private struct PostReportContent: View {
-  let headline: String
-  let summary: String
-  let spec: AgentUISpec?
+  let content: PostReportWriter.Content
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 18) {
       VStack(alignment: .leading, spacing: 5) {
-        Text(headline).font(.title3.weight(.semibold))
-        if !summary.isEmpty { Text(summary).foregroundStyle(.secondary) }
+        Text(content.headline).font(.title3.weight(.semibold))
+        if !content.summary.isEmpty { Text(content.summary).foregroundStyle(.secondary) }
       }
-      .fixedSize(horizontal: false, vertical: true)
-      .textSelection(.enabled)
-      if let spec { AgentJSONUIView(spec: spec) }
+      if !content.problems.isEmpty {
+        VStack(alignment: .leading, spacing: 12) {
+          Text("What held it back").font(.headline)
+          ForEach(content.problems.enumerated(), id: \.offset) { _, problem in
+            row(problem.title, problem.detail, note: problem.evidence, symbol: "exclamationmark.circle.fill", color: .orange)
+          }
+        }
+      }
+      if let spec = content.spec { AgentJSONUIView(spec: spec) }
+      if !content.suggestions.isEmpty {
+        VStack(alignment: .leading, spacing: 12) {
+          Text("What to change").font(.headline)
+          ForEach(content.suggestions.enumerated(), id: \.offset) { _, suggestion in
+            row(suggestion.title, suggestion.detail, note: suggestion.target.label, symbol: suggestion.target.symbolName, color: .accentColor)
+          }
+        }
+      }
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .textSelection(.enabled)
+  }
+
+  private func row(_ title: String, _ detail: String, note: String?, symbol: String, color: Color) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      Image(systemName: symbol).foregroundStyle(color).frame(width: 20).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title).fontWeight(.medium)
+        if !detail.isEmpty { Text(detail).foregroundStyle(.secondary) }
+        if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
+      }
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
+private extension PostSuggestion.Target {
+  var label: String {
+    switch self {
+    case .draft: "For the draft"
+    case .flow: "For the flow"
+    case .next: "For your next post"
+    }
+  }
+
+  var symbolName: String {
+    switch self {
+    case .draft: "doc.text"
+    case .flow: "arrow.triangle.branch"
+    case .next: "lightbulb"
     }
   }
 }
@@ -108,7 +175,8 @@ extension StudioController {
   /// Refreshing writes reports by itself. Without an agent it leaves them out.
   func writeReports(for posts: [PublishedPost], asked: Bool = false) {
     guard !posts.isEmpty, let author = reportAuthor else { return }
-    postReports.write(posts, among: { [weak self] in self?.publishedPosts ?? [] }, by: author, in: context, asked: asked) { [weak self] outcome in
+    postReports.write(posts, among: { [weak self] in self?.publishedPosts ?? [] }, flow: { [weak self] in self?.flow(of: $0) },
+                      by: author, in: context, asked: asked) { [weak self] outcome in
       switch outcome {
       case .finished(let count):
         self?.showOverlay(count == 1 ? "Report ready" : "\(count) reports ready", symbol: "checkmark.circle")
@@ -116,6 +184,18 @@ extension StudioController {
         self?.showOverlay("Couldn’t write the report: \(message)", symbol: "exclamationmark.triangle", isError: true)
       }
     }
+  }
+
+  /// The draft a post came from, when it is still there.
+  func draft(of post: PublishedPost) -> ContentDraft? {
+    post.draftID.flatMap { id in drafts.first { $0.id == id } }
+  }
+
+  /// The flow that made a post, when it is still there. Posts without a run only know its name.
+  func flow(of post: PublishedPost) -> Workflow? {
+    if let id = runs.first(where: { $0.id == post.runID })?.workflowID { return activeWorkflows.first { $0.id == id } }
+    let named = activeWorkflows.filter { !post.workflowName.isEmpty && $0.name == post.workflowName }
+    return named.count == 1 ? named[0] : nil
   }
 
   /// Brings in what the server measured while the app was closed. New numbers get a new report.

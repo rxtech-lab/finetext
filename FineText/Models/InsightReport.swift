@@ -127,4 +127,23 @@ struct InsightDashboard: Codable, Sendable {
   let answer: String
   /// JSON-rendered visuals, with the numbers they had when the report was written.
   var spec: AgentUISpec?
+  /// Nil in reports from before these were written.
+  var problems: [PostProblem]?
+  var suggestions: [PostSuggestion]?
+}
+
+/// Something that may have kept a post from being seen.
+struct PostProblem: Codable, Hashable, Sendable {
+  let title: String
+  let detail: String
+  /// The measured number behind it, written by the app.
+  let evidence: String?
+}
+
+/// A change the author, or the agent for them, can make.
+struct PostSuggestion: Codable, Hashable, Sendable {
+  enum Target: String, Codable, Sendable { case draft, flow, next }
+  let target: Target
+  let title: String
+  let detail: String
 }
