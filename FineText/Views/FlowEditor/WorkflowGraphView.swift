@@ -16,7 +16,8 @@ struct WorkflowGraphView<StepContent: View>: View {
   var selectedStepID: UUID? = nil
   let addStep: ((Branch?) -> Void)?
   var editDestination: ((Branch) -> Void)? = nil
-  var editContent: ((Branch) -> Void)? = nil
+  var editContent: ((PostPlan) -> Void)? = nil
+  var addPost: ((Branch) -> Void)? = nil
   var addPlatform: (() -> Void)? = nil
   var deleteBranch: ((Branch) -> Void)? = nil
   @ViewBuilder let stepContent: (GraphStep) -> StepContent
@@ -144,7 +145,8 @@ struct WorkflowGraphView<StepContent: View>: View {
       Button("Edit Destination…", systemImage: "pencil") { editDestination(branch) }
     }
     if !branch.isPrefix, let editContent {
-      Button("Edit Post Content…", systemImage: "text.below.photo") { editContent(branch) }
+      PostContentButtons(plans: WorkflowGraphBuilder.postPlans(for: branch, in: steps), edit: editContent)
+      if let addPost { Button("Add Compose Post…", systemImage: "paperplane") { addPost(branch) } }
     }
   }
 
@@ -239,10 +241,18 @@ struct WorkflowGraphView<StepContent: View>: View {
       .padding(.top, 4)
       .padding(.leading, 8)
 
-      if let editContent, let branch, let plan = WorkflowGraphBuilder.postPlan(for: branch, in: self.steps) {
-        Divider()
-        PostContentSummary(plan: plan, platform: branch.platform, selectedStepID: selectedStepID) { editContent(branch) }
-          .background(.secondary.opacity(0.05))
+      if let editContent, let branch {
+        let plans = WorkflowGraphBuilder.postPlans(for: branch, in: self.steps)
+        if plans.isEmpty, !branch.isPrefix, let addPost {
+          Divider()
+          MissingPostSummary(title: branch.title) { addPost(branch) }
+            .background(.secondary.opacity(0.05))
+        }
+        ForEach(plans) { plan in
+          Divider()
+          PostContentSummary(plan: plan, selectedStepID: selectedStepID) { editContent(plan) }
+            .background(.secondary.opacity(0.05))
+        }
       }
     }
     .overlayPreferenceValue(GraphAnchors.self) { anchors in

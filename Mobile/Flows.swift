@@ -116,8 +116,19 @@ private struct FlowEditor: View {
           if rewrite { TextField("Rewrite instructions", text: $instructions, axis: .vertical) }
         } footer: { Text("Translation and rewriting use your text model. Leave both off to prepare posts locally.") }
       } else {
+        let composed = WorkflowGraphBuilder.addingComposePosts(to: steps)
+        if composed.count > steps.count {
+          Section {
+            Button("Add Compose Post Steps", systemImage: "paperplane") {
+              Haptics.success()
+              steps = composed
+            }
+          } footer: {
+            Text("Some platforms have no Compose Post step, so they add nothing to Composer.")
+          }
+        }
         ForEach($steps) { $step in
-          if ![.originalText, .splitByPlatform, .compose, .updateDraft, .loop].contains(step.kind) {
+          if ![.originalText, .splitByPlatform, .compose, .composePost, .updateDraft, .loop].contains(step.kind) {
             Section([step.branchPlatform?.displayName, step.displayLabel].compactMap { $0 }.joined(separator: " · ")) {
               if step.kind == .translate {
                 Picker("Language", selection: $step.targetLanguageCode) {
@@ -149,9 +160,8 @@ private struct FlowEditor: View {
         result.append(.init(kind: .rewrite, branchPlatform: platform, instructions: instructions,
                             presetID: platform.defaultPresetID))
       }
-      result.append(.init(kind: .compose, branchPlatform: platform, orderIndex: rewrite ? 1 : 0))
     }
-    return result
+    return WorkflowGraphBuilder.addingComposePosts(to: result)
   }
 
   private func save() {

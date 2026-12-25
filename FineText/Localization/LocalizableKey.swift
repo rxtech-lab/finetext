@@ -53,6 +53,8 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case summaryNarration
   case summaryScript
   case summaryCompose
+  case summaryComposePost
+  case summaryComposePosts
   case summaryRender
   case summaryNarratedVideo
   case summaryReview

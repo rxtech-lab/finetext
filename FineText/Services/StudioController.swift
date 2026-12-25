@@ -701,7 +701,7 @@ extension Workspace {
         return
       }
       let failed = run.currentResults.contains { $0.state == .failed }
-      showOverlay("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete",
+      showOverlay("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete\(run.postsNotice)",
                   symbol: failed ? "exclamationmark.triangle" : "checkmark.circle", isError: failed)
     } catch {
       if !Task.isCancelled { GenerationNotifier.shared.send(.init(flow: run, error: error)) }
@@ -760,15 +760,15 @@ extension Workspace {
   func postSources(for composition: PlatformComposition) -> (plan: PostPlan, outputs: RunOutputs)? {
     guard let run = runs.first(where: { $0.id == composition.runID }) else { return nil }
     let outputs = RunOutputs(run)
-    return WorkflowGraphBuilder.postPlan(platform: composition.platform, rewriteID: composition.rewriteStepID, in: outputs.steps)
+    return WorkflowGraphBuilder.postPlan(platform: composition.platform, postID: composition.rewriteStepID, in: outputs.steps)
       .map { ($0, outputs) }
   }
 
   func rewriteWordLimit(for composition: PlatformComposition) -> Int? {
     if let limit = composition.manualWordLimit { return limit }
     guard let run = runs.first(where: { $0.id == composition.runID }) else { return nil }
-    return WorkflowGraphBuilder.destinations(for: composition.platform, in: run.frozenSteps)
-      .first { $0.rewriteID == composition.rewriteStepID }?.rewrite?.wordLimit
+    return WorkflowGraphBuilder.source(of: composition.rewriteStepID, for: composition.platform, in: run.frozenSteps)?
+      .rewrite?.wordLimit
   }
 
   func applyRewritePreset(to composition: PlatformComposition, presetID: String, tone: Tone?,

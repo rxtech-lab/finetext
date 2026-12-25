@@ -3,7 +3,6 @@ import SwiftUI
 /// Shows which steps fill a card's post. Opens the post content sheet.
 struct PostContentSummary: View {
   let plan: PostPlan
-  let platform: PublishingPlatform
   /// The step in the inspector, so its place in the post stands out.
   var selectedStepID: UUID?
   let edit: () -> Void
@@ -12,18 +11,12 @@ struct PostContentSummary: View {
     Button(action: edit) {
       VStack(alignment: .leading, spacing: 5) {
         HStack {
-          Text("Post").font(.caption.weight(.semibold))
+          Text(plan.name).font(.caption.weight(.semibold)).lineLimit(1)
           Spacer()
           Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
         }
         .foregroundStyle(.secondary)
-        if platform.usesTitle {
-          row("Title", symbol: "textformat", steps: plan.title.map { [$0] } ?? [],
-              value: plan.title?.displayLabel ?? "Start of description", chosen: plan.title != nil)
-        }
-        row(platform.textLabel, symbol: "text.alignleft", steps: plan.text.map { [$0] } ?? [],
-            value: plan.text?.displayLabel ?? "Original draft", chosen: plan.chosenText != nil)
-        row("Media", symbol: "photo", steps: plan.chosenMedia ?? [], value: mediaLabel, chosen: plan.chosenMedia != nil)
+        PostContentRows(plan: plan, selectedStepID: selectedStepID).font(.caption)
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 9)
@@ -31,11 +24,67 @@ struct PostContentSummary: View {
     }
     .buttonStyle(.plain)
     .help("Choose which steps fill this post")
-    .accessibilityLabel("Edit post content")
+    .accessibilityLabel("Edit \(plan.name) post content")
+  }
+}
+
+/// Stands in for the post on a card that adds nothing to Composer.
+struct MissingPostSummary: View {
+  let title: String
+  let add: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Label("Not added to Composer", systemImage: "tray")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      Button("Add Compose Post…", systemImage: "plus", action: add)
+        .buttonStyle(.borderless)
+        .font(.caption.weight(.medium))
+        .help("Send this card’s text and media to Composer")
+        .accessibilityLabel("Add Compose Post to \(title)")
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 9)
+  }
+}
+
+/// Opens the content of each post on a card.
+struct PostContentButtons: View {
+  let plans: [PostPlan]
+  let edit: (PostPlan) -> Void
+
+  var body: some View {
+    ForEach(plans) { plan in
+      Button("Edit \(plan.name)…", systemImage: "text.below.photo") { edit(plan) }
+    }
+  }
+}
+
+/// The steps behind a post's title, text and media.
+struct PostContentRows: View {
+  let plan: PostPlan
+  var selectedStepID: UUID?
+  private var platform: PublishingPlatform { plan.platform }
+
+  var body: some View {
+    if platform.usesTitle {
+      row("Title", symbol: "textformat", steps: plan.title.map { [$0] } ?? [],
+          value: plan.title?.displayLabel ?? "Start of description", chosen: plan.title != nil)
+    }
+    row(platform.textLabel, symbol: "text.alignleft", steps: plan.text.map { [$0] } ?? [],
+        value: plan.text?.displayLabel ?? "Original draft", chosen: plan.chosenText != nil)
+    row("Media", symbol: "photo", steps: plan.chosenMedia ?? [], value: mediaLabel, chosen: plan.chosenMedia != nil)
   }
 
   private var mediaLabel: String {
-    guard let steps = plan.chosenMedia else { return plan.mediaSteps.isEmpty ? "None" : "Automatic" }
+    guard let steps = plan.chosenMedia else {
+      if plan.mediaSteps.isEmpty { return "None" }
+      // Name the step, so posts on the same card are easy to tell apart.
+      guard let step = plan.automaticMedia.last, step.kind != .originalText else { return "Automatic" }
+      return "Automatic · \(step.displayLabel)"
+    }
     guard let first = steps.first else { return "None" }
     return steps.count == 1 ? first.displayLabel : "\(first.displayLabel) + \(steps.count - 1)"
   }
@@ -52,7 +101,6 @@ struct PostContentSummary: View {
         .lineLimit(1)
         .truncationMode(.tail)
     }
-    .font(.caption)
     .accessibilityElement(children: .combine)
   }
 }
@@ -61,11 +109,13 @@ struct PostContentSummary: View {
 struct PostContentSheet: View {
   @Environment(\.dismiss) private var dismiss
   let title: String
-  let platform: PublishingPlatform
   let plan: PostPlan
+  let adding: Bool
   let location: (WorkflowStepDefinition) -> String
-  let onSave: (PostContent) -> Void
+  let onSave: (PostContent, String) -> Void
   @State private var content: PostContent
+  @State private var name: String
+  private var platform: PublishingPlatform { plan.platform }
 
   private enum MediaMode: String, CaseIterable {
     case automatic = "Automatic"
@@ -74,11 +124,12 @@ struct PostContentSheet: View {
   }
   @State private var mediaMode: MediaMode
 
-  init(title: String, platform: PublishingPlatform, plan: PostPlan,
-       location: @escaping (WorkflowStepDefinition) -> String, onSave: @escaping (PostContent) -> Void) {
+  init(title: String, plan: PostPlan, adding: Bool = false,
+       location: @escaping (WorkflowStepDefinition) -> String, onSave: @escaping (PostContent, String) -> Void) {
     self.title = title
-    self.platform = platform
     self.plan = plan
+    self.adding = adding
+    _name = State(initialValue: plan.composer?.postName ?? "")
     self.location = location
     self.onSave = onSave
     // Start from choices that still exist, so a removed step isn't saved again.
@@ -98,12 +149,19 @@ struct PostContentSheet: View {
   }
 
   private var preview: PostPlan {
-    PostPlan(destination: plan.destination, content: edited, steps: plan.steps)
+    var preview = PostPlan(platform: platform, destination: plan.destination, content: edited, steps: plan.steps)
+    preview.segmentStart = plan.segmentStart
+    return preview
   }
 
   var body: some View {
     VStack(spacing: 0) {
       Form {
+        Section {
+          TextField("Name", text: $name, prompt: Text(plan.composer?.postName == nil ? plan.name : platform.displayName))
+        } footer: {
+          Text("The name identifies this post in Composer. Add a Compose Post step for each post you want.")
+        }
         if platform.usesTitle {
           Section {
             stepPicker("Title", selection: $content.title, automatic: "Start of description")
@@ -146,8 +204,8 @@ struct PostContentSheet: View {
       HStack {
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-        Button("Save") {
-          onSave(edited)
+        Button(adding ? "Add Post" : "Save") {
+          onSave(edited, name.trimmed)
           dismiss()
         }
         .keyboardShortcut(.defaultAction)
@@ -155,14 +213,15 @@ struct PostContentSheet: View {
       }
       .padding()
     }
-    .frame(width: 480, height: 500)
+    .frame(width: 480, height: 580)
     .navigationTitle(title)
   }
 
   private var mediaFooter: String {
     if plan.mediaSteps.isEmpty { return "Add an image or video step to attach its output." }
     switch mediaMode {
-    case .automatic: return "Attaches the final video, or all generated media when there is no final video."
+    case .automatic:
+      return "Attaches the last video made since the previous Compose Post step, or every picture when there is no video."
     case .steps: return "Media is attached in the order you select it."
     case .none: return "You can still attach media in Composer."
     }

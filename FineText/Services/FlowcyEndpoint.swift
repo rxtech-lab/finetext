@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import ImageIO
 
 enum FlowcyEndpoint {
   static let baseURL = URL(string: "https://flowcy.dev")!
@@ -40,6 +42,12 @@ enum FlowcyError: LocalizedError, Equatable {
     return nil
   }
 
+  /// Why Flowcy refused a request before running a model. Chat completions nest the message as OpenAI does,
+  /// other endpoints return it as text. Neither contains a provider's own message.
+  static func requestMessage(_ event: [String: Any]) -> String? {
+    providerMessage(event) ?? event["error"] as? String ?? (event["error"] as? [String: Any])?["message"] as? String
+  }
+
   /// Flowcy reports a reply that reached its output limit as a bare error, with or without partial text.
   var mayBeOutputLimit: Bool {
     self == .interrupted || self == .stream || self == .provider(Self.outputLimit)
@@ -66,5 +74,81 @@ enum FlowcyError: LocalizedError, Equatable {
     case .interrupted: LocalizableKey.flowcyInterrupted.string
     case .provider(let message): "\(LocalizableKey.flowcyStreamFailed.string) \(message)"
     }
+  }
+}
+
+/// Flowcy's chat completions reject inline images. They have to be uploaded to its storage first,
+/// then referenced as `flowcy-upload:<id>`.
+actor FlowcyChatImages {
+  private static let types = ["image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/heic": "heic"]
+  private static let maximumBytes = 6_000_000
+  /// Flowcy deletes uploads after a few days.
+  private static let lifetime: TimeInterval = 86_400
+
+  private let session: URLSession
+  /// Each round of a tool-calling turn sends the same images again.
+  private var uploaded: [SHA256.Digest: (reference: String, date: Date)] = [:]
+
+  init(session: URLSession = .shared) { self.session = session }
+
+  /// Replace the inline images in a chat completions body. `requestUpload` posts to `uploads` and returns its reply.
+  func staged(_ body: Data, requestUpload: @Sendable (Data) async throws -> Data) async throws -> Data {
+    guard body.range(of: Data("\"data:image".utf8)) != nil,
+          var request = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+          var messages = request["messages"] as? [[String: Any]] else { return body }
+    for index in messages.indices {
+      guard var parts = messages[index]["content"] as? [[String: Any]] else { continue }
+      for part in parts.indices {
+        guard var image = parts[part]["image_url"] as? [String: Any],
+              let url = image["url"] as? String, url.hasPrefix("data:") else { continue }
+        image["url"] = try await reference(for: url, requestUpload: requestUpload)
+        parts[part]["image_url"] = image
+      }
+      messages[index]["content"] = parts
+    }
+    request["messages"] = messages
+    return try JSONSerialization.data(withJSONObject: request)
+  }
+
+  private func reference(for url: String, requestUpload: @Sendable (Data) async throws -> Data) async throws -> String {
+    let pieces = url.dropFirst("data:".count).split(separator: ";base64,", maxSplits: 1)
+    guard pieces.count == 2, var data = Data(base64Encoded: String(pieces[1])), !data.isEmpty else { throw Self.unreadable }
+    var type = pieces[0].lowercased()
+    if Self.types[type] == nil { (data, type) = (try Self.png(data), "image/png") }
+    guard data.count <= Self.maximumBytes else { throw APIError.http(413, "Flowcy accepts images up to 6 MB.") }
+    let digest = SHA256.hash(data: data)
+    if let saved = uploaded[digest], saved.date.timeIntervalSinceNow > -Self.lifetime { return saved.reference }
+
+    struct Upload: Decodable { let upload_url: URL; let object_key: String; let headers: [String: String] }
+    let reply = try await requestUpload(JSONSerialization.data(withJSONObject: [
+      "filename": "image.\(Self.types[type]!)", "content_type": type, "size_bytes": data.count,
+    ]))
+    let upload = try JSONDecoder().decode(Upload.self, from: reply)
+    guard let id = upload.object_key.split(separator: "/").last.flatMap({ UUID(uuidString: String($0)) }) else {
+      throw FlowcyError.stream
+    }
+    // The URL is already signed. The account's token must not go to the storage host.
+    var request = URLRequest(url: upload.upload_url, timeoutInterval: 120)
+    request.httpMethod = "PUT"
+    for (name, value) in upload.headers { request.setValue(value, forHTTPHeaderField: name) }
+    let (_, response) = try await session.upload(for: request, from: data)
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    guard (200..<300).contains(status) else { throw APIError.http(status, "The image could not be uploaded to Flowcy.") }
+
+    let reference = "flowcy-upload:\(id.uuidString.lowercased())"
+    uploaded[digest] = (reference, .now)
+    return reference
+  }
+
+  private static let unreadable = APIError.http(400, "This image can’t be read. Attach a PNG or JPEG image.")
+
+  /// Flowcy doesn't store every format the chat accepts, such as GIF. Send the first frame of those.
+  private static func png(_ data: Data) throws -> Data {
+    let output = NSMutableData()
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let destination = CGImageDestinationCreateWithData(output, "public.png" as CFString, 1, nil) else { throw unreadable }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else { throw unreadable }
+    return output as Data
   }
 }

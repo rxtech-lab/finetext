@@ -248,7 +248,8 @@ typealias StudioController = MobileStudio
       }
     }
     let flow = Workflow(name: name.trimmed.isEmpty ? "Untitled Flow" : name.trimmed, summary: summary.trimmed)
-    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, changeNote: "Created flow", steps: steps))
+    flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, changeNote: "Created flow",
+                                         steps: WorkflowGraphBuilder.addingComposePosts(to: steps)))
     context.insert(flow)
     if commit("Created flow “\(flow.name)”", symbol: "arrow.triangle.branch") { selectedWorkflowID = flow.id }
     return flow
@@ -344,7 +345,7 @@ typealias StudioController = MobileStudio
         }
         GenerationNotifier.shared.send(.init(flow: run))
         let failed = run.currentResults.contains { $0.state == .failed }
-        feedback.show("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete", error: failed)
+        feedback.show("\(run.status.displayName) · \(run.completedStepCount) of \(run.totalActiveStepCount) complete\(run.postsNotice)", error: failed)
       } catch {
         if !Task.isCancelled { GenerationNotifier.shared.send(.init(flow: run, error: error)) }
         feedback.show(Task.isCancelled ? "Flow stopped" : error.localizedDescription, error: !Task.isCancelled)

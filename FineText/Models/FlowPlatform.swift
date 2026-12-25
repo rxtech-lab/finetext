@@ -167,7 +167,8 @@ struct FlowPlatform {
   static func validate(_ steps: [WorkflowStepDefinition]) throws {
     for platform in Set(steps.compactMap(\.branchPlatform)) {
       var names = Set<String>()
-      for post in WorkflowGraphBuilder.destinations(for: platform, in: steps) {
+      let cards = WorkflowGraphBuilder.destinations(for: platform, in: steps).filter(\.composers.isEmpty)
+      for post in cards + WorkflowGraphBuilder.posts(for: platform, in: steps) {
         guard names.insert((post.alias ?? platform.displayName).lowercased()).inserted else {
           throw InvalidDestination("Give each repeated \(platform.displayName) destination a distinct alias.")
         }

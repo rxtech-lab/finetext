@@ -486,6 +486,8 @@
 "summaryNarration" = "adds narration";
 "summaryScript" = "writes a script";
 "summaryCompose" = "combines the text and media";
+"summaryComposePost" = "adds a post to Composer";
+"summaryComposePosts" = "adds %lld posts to Composer";
 "summaryRender" = "renders the final video";
 "summaryNarratedVideo" = "renders a narrated video";
 "summaryReview" = "pauses for review";

@@ -48,7 +48,10 @@ extension StudioWorkflowTests {
     try FlowPlatform(platform: .custom).configure(&edited, library: [], previous: morning)
     precondition(edited.customChoice == digest && edited.alias == "Morning")
     let engine = WorkflowExecutionEngine(context: context, executor: MockStepExecutor(sourceFileURL: directory))
-    let run = try engine.createRun(for: draft, workflow: flow, baseSteps: saved.steps)
+    precondition(WorkflowGraphBuilder.posts(for: .x, in: saved.steps).isEmpty, "Only Compose Post steps add posts")
+    let posted = WorkflowGraphBuilder.addingComposePosts(to: saved.steps)
+    try FlowPlatform.validate(posted)
+    let run = try engine.createRun(for: draft, workflow: flow, baseSteps: posted)
     let results = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(results.map(\.destinationName) == ["Short", "Long", "Morning", "Evening"])
     precondition(Set(results.compactMap(\.rewriteStepID)).count == 4)
@@ -205,8 +208,11 @@ extension StudioWorkflowTests {
     let aliases = FlowPlatform.aliases(in: steps)
     precondition(youtube.suffix(10).allSatisfy { aliases[$0.id] == "short" })
     precondition(cards[2].steps.filter { $0.isPostPart == true }.count == 4)
+    let posted = WorkflowGraphBuilder.addingComposePosts(to: steps)
+    try FlowPlatform.validate(posted)
+    precondition(WorkflowGraphBuilder.posts(for: .youtube, in: posted).count == cards.count)
     for card in cards {
-      let plan = WorkflowGraphBuilder.postPlan(for: card, in: steps)!
+      let plan = WorkflowGraphBuilder.postPlans(for: card, in: posted)[0]
       precondition(plan.title?.id == card.steps[card.steps.count - 3].id)
       precondition(plan.chosenText?.id == card.steps[card.steps.count - 2].id)
       precondition(plan.steps.filter { $0.kind == .generateVideo }.count == 1)

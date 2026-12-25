@@ -323,6 +323,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
   case generateMusic
   case splitByPlatform
   case compose
+  case composePost
   case review
   case sendEmail
   case updateDraft
@@ -353,6 +354,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .generateMusic: "Generate Music"
     case .splitByPlatform: "Split by Platform"
     case .compose: "Compose"
+    case .composePost: "Compose Post"
     case .review: "Review"
     case .sendEmail: "Send Email"
     case .updateDraft: "Update Draft"
@@ -382,7 +384,8 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .generateNarration: "Converts a script into spoken audio through Film Studio."
     case .generateMusic: "Creates background music through Film Studio."
     case .splitByPlatform: "Creates independent versions for selected destinations."
-    case .compose: "Combines text and selected media into a platform-specific post."
+    case .compose: "Combines generated clips, narration and music into one finished video."
+    case .composePost: "Adds a post to Composer from the outputs you choose. Replaces the automatic post."
     case .review: "Presents the finished content for approval."
     case .sendEmail: "Sends the step's text via a connected Gmail or Outlook account."
     case .updateDraft: "Saves the text to this draft, another draft or a new one, with any sources found."
@@ -413,6 +416,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .generateMusic: "music.note"
     case .splitByPlatform: "arrow.triangle.branch"
     case .compose: "square.stack.3d.up"
+    case .composePost: "paperplane"
     case .review: "checkmark.circle"
     case .sendEmail: "envelope.fill"
     case .updateDraft: "square.and.pencil"
@@ -426,7 +430,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .text
     case .generateImage, .generateVideo, .translateVideo, .exportCaptions, .generateAudio, .generateNarrative, .generateNarration, .generateMusic:
       return .filmStudio
-    case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop:
+    case .originalText, .splitByPlatform, .compose, .composePost, .review, .sendEmail, .updateDraft, .loop:
       return .workflow
     }
   }
@@ -435,7 +439,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     switch self {
     case .findReferences, .factCheck, .grammarFix, .webCheck, .sourcePageCheck, .newsCheck, .referenceCheck, .translate, .rewrite, .humanize, .generateNarrative, .translateVideo: .text
     case .generateImage: .image
-    case .originalText, .splitByPlatform, .compose, .review, .sendEmail, .updateDraft, .loop,
+    case .originalText, .splitByPlatform, .compose, .composePost, .review, .sendEmail, .updateDraft, .loop,
          .exportCaptions, .generateVideo, .generateAudio, .generateNarration, .generateMusic: nil
     }
   }
@@ -454,7 +458,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
 
   var isPaidOrExternal: Bool {
     switch self {
-    case .originalText, .splitByPlatform, .compose, .review, .updateDraft, .exportCaptions:
+    case .originalText, .splitByPlatform, .compose, .composePost, .review, .updateDraft, .exportCaptions:
       return false
     default:
       return true
@@ -479,7 +483,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
       return .narration
     case .generateMusic:
       return .music
-    case .splitByPlatform, .compose:
+    case .splitByPlatform, .compose, .composePost:
       return .composition
     }
   }
@@ -605,6 +609,12 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
   /// A rewrite for part of its post, such as the title, instead of another post.
   var isPostPart: Bool?
   var startsPost: Bool { kind == .rewrite && isPostPart != true }
+
+  /// The name a Compose Post step gives its post. Nil uses the platform's name.
+  var postName: String? {
+    guard kind == .composePost else { return nil }
+    return stepAlias ?? (title.trimmed.isEmpty || title == kind.title ? nil : title.trimmed)
+  }
 
   mutating func setStepAlias(_ name: String) {
     stepAlias = name.trimmed.isEmpty ? nil : name.trimmed
@@ -853,6 +863,11 @@ struct WorkflowStepDefinition: Codable, Identifiable, Hashable, Sendable {
       emailSubject ?? "",
     ]
     if kind == .exportCaptions { values.append(captionFormat.rawValue) }
+    if kind == .composePost {
+      // The chosen outputs and the name are all this step does. Rerunning it is free.
+      let media = postContent?.media.map { $0.map(\.uuidString).joined(separator: ",") } ?? "auto"
+      values += [postContent?.title?.uuidString ?? "", postContent?.text?.uuidString ?? "", media, postName ?? ""]
+    }
     if kind == .translateVideo {
       values.append(translatedParts.map(\.rawValue).sorted().joined(separator: ","))
     }
@@ -1053,8 +1068,15 @@ enum WorkflowGraphBuilder {
     let steps: [WorkflowStepDefinition]
     var platformAlias: String?
     var sharesPrefix = false
-    var alias: String? { rewrite?.alias ?? rewrite?.customChoice?.name ?? platformAlias }
+    /// The Compose Post step that fills this post. Nil for a card.
+    var composer: WorkflowStepDefinition?
+    var composerName: String?
+    /// Matches `PlatformComposition.rewriteStepID`.
+    var postID: UUID? { composer?.id ?? rewriteID }
+    var alias: String? { composerName ?? rewrite?.alias ?? rewrite?.customChoice?.name ?? platformAlias }
     var rewrite: WorkflowStepDefinition? { steps.last(where: \.startsPost) }
+
+    var composers: [WorkflowStepDefinition] { publishingSteps.filter { $0.kind == .composePost } }
 
     // A platform prefix can feed several posts. Its settings must not overwrite a sibling's account.
     var publishingSteps: ArraySlice<WorkflowStepDefinition> {
@@ -1064,6 +1086,7 @@ enum WorkflowGraphBuilder {
 
     var preferredAccountID: UUID? {
       guard rewrite?.publishURL == nil else { return nil }
+      if let composer { return composer.preferredAccountID }
       return publishingSteps.last { $0.preferredAccountID != nil }?.preferredAccountID
     }
   }
@@ -1090,6 +1113,51 @@ enum WorkflowGraphBuilder {
                                sharesPrefix: starts.count > 1))
     }
     return posts
+  }
+
+  /// The posts a platform adds to Composer. Each Compose Post step makes one from the steps
+  /// before it on its card. A card without the step makes none.
+  static func posts(for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> [Destination] {
+    destinations(for: platform, in: steps).flatMap { card -> [Destination] in
+      let composers = card.composers
+      return composers.enumerated().map { index, composer in
+        var post = Destination(
+          rewriteID: card.rewriteID,
+          steps: card.steps.prefix { $0.id != composer.id }.filter { $0.kind != .composePost } + [composer],
+          platformAlias: card.platformAlias, sharesPrefix: card.sharesPrefix)
+        post.composer = composer
+        post.composerName = composer.postName
+          ?? (composers.count > 1 ? "\(card.alias ?? platform.displayName) \(index + 1)" : card.alias)
+        return post
+      }
+    }
+  }
+
+  /// The steps behind a post in Composer. Older runs made one post per card, keyed by its rewrite.
+  static func source(of postID: UUID?, for platform: PublishingPlatform, in steps: [WorkflowStepDefinition]) -> Destination? {
+    posts(for: platform, in: steps).first { $0.postID == postID }
+      ?? destinations(for: platform, in: steps).first { $0.rewriteID == postID }
+  }
+
+  /// Ends every card that has no post with a Compose Post step.
+  static func addingComposePosts(to original: [WorkflowStepDefinition],
+                                 for selected: Set<PublishingPlatform>? = nil) -> [WorkflowStepDefinition] {
+    var steps = original
+    var platforms = steps.first { $0.kind == .splitByPlatform }?.splitPlatforms ?? []
+    for platform in steps.compactMap(\.branchPlatform) where !platforms.contains(platform) { platforms.append(platform) }
+    for platform in platforms where selected?.contains(platform) ?? true {
+      for card in destinations(for: platform, in: steps) where card.composers.isEmpty {
+        let composer = WorkflowStepDefinition(kind: .composePost, branchPlatform: platform)
+        var lane = steps.filter { $0.branchPlatform == platform }.sorted { $0.orderIndex < $1.orderIndex }
+        lane.insert(composer, at: lane.firstIndex { $0.id == card.steps.last?.id }.map { $0 + 1 } ?? lane.count)
+        steps.append(composer)
+        for (order, step) in lane.enumerated() {
+          if let index = steps.firstIndex(where: { $0.id == step.id }) { steps[index].orderIndex = order }
+        }
+        prepareComposer(composer.id, in: &steps)
+      }
+    }
+    return steps
   }
 
   /// A graph card owns each editable step exactly once, even when several
@@ -1239,11 +1307,12 @@ enum WorkflowGraphBuilder {
       for destination in destinations(for: platform, in: steps) {
         var previous = splitAnchor
         for step in destination.steps {
-          let input = orderOnly || step.usesPreviousOutput ? previous : splitAnchor
+          let input = orderOnly || step.usesPreviousOutput || step.kind == .composePost ? previous : splitAnchor
           if let parent = input, connected.insert(step.id).inserted {
             edges.append(WorkflowEdge(fromStepID: parent.id, toStepID: step.id, dataType: parent.kind.outputType))
           }
-          previous = step
+          // Later steps read past a Compose Post step, so adding one never changes their input.
+          if step.kind != .composePost { previous = step }
         }
       }
     }

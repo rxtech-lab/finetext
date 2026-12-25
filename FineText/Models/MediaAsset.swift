@@ -181,6 +181,34 @@ struct FilmTrackPart: Codable, Hashable, Sendable {
   func fileExists(in baseDirectory: URL = ManagedMediaStore.defaultDirectory) -> Bool {
     FileManager.default.fileExists(atPath: localURL(in: baseDirectory).path)
   }
+
+  /// Resolve the whole selection before editing a post. A live project can only reuse an existing export.
+  static func savedPostFiles(_ ids: [UUID], for draftID: UUID, in library: [MediaAsset],
+                             directory: URL = ManagedMediaStore.defaultDirectory) throws -> [UUID] {
+    try ids.map { id in
+      guard let asset = library.first(where: { $0.id == id && $0.draftID == draftID }),
+            asset.kind == .image || asset.kind.isVideoCompatible else {
+        throw AttachmentError("No image or video \(id) belongs to this draft.")
+      }
+      if asset.isLiveMotion {
+        guard let movie = library.first(where: {
+          $0.draftID == draftID && $0.kind == .renderedVideo && $0.filmStudioAssetID == "live:" + id.uuidString
+            && $0.fileExists(in: directory)
+        }) else { throw AttachmentError("No saved render for \(asset.title).") }
+        return movie.id
+      }
+      guard !asset.relativeFilePath.isEmpty, asset.fileExists(in: directory) else {
+        throw AttachmentError("The saved file for \(asset.title) is missing.")
+      }
+      return asset.id
+    }
+  }
+
+  private struct AttachmentError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+  }
 }
 
 #if canImport(AppKit)

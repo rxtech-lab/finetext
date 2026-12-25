@@ -137,6 +137,14 @@ enum WorkflowRunStatus: String, CaseIterable, Codable, Sendable {
     activeSteps.count
   }
 
+  /// Explains a finished run that leaves Composer as it was.
+  var postsNotice: String {
+    let steps = activeSteps
+    guard status == .completed, steps.contains(where: { $0.branchPlatform != nil || $0.kind == .splitByPlatform }),
+          !steps.contains(where: { $0.kind == .composePost }) else { return "" }
+    return ". Add a Compose Post step to send posts to Composer."
+  }
+
   var activeSteps: [WorkflowStepDefinition] {
     let enabled = Set(enabledPlatforms)
     return frozenSteps.filter { step in
@@ -165,7 +173,7 @@ struct WorkflowRerunRequest: Identifiable {
 extension StepKind {
   var canRefineOutput: Bool {
     switch self {
-    case .originalText, .splitByPlatform, .exportCaptions, .compose, .review, .sendEmail, .updateDraft, .loop: false
+    case .originalText, .splitByPlatform, .exportCaptions, .compose, .composePost, .review, .sendEmail, .updateDraft, .loop: false
     default: true
     }
   }

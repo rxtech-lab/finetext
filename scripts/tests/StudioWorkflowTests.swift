@@ -839,8 +839,8 @@ actor SendCounter {
     var edited = a
     edited.customPlatform?.instruction = "Updated"
     precondition(edited.configurationFingerprint != a.configurationFingerprint)
-    let steps = [WorkflowStepDefinition(kind: .originalText),
-                 WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.custom]), a, b]
+    let steps = WorkflowGraphBuilder.addingComposePosts(to: [WorkflowStepDefinition(kind: .originalText),
+                 WorkflowStepDefinition(kind: .splitByPlatform, orderIndex: 1, splitPlatforms: [.custom]), a, b])
     let executor = LiveWorkflowStepExecutor(textGenerator: { prompt, _ in
       precondition(prompt.contains("Keep the day") && prompt.contains("Friday launch"))
       if prompt.contains("Bulletin · Brief") {
@@ -855,8 +855,8 @@ actor SendCounter {
     let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
     let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(posts.count == 2 && run.frozenSteps == steps)
-    let brief = posts.first { $0.rewriteStepID == a.id }!
-    let digest = posts.first { $0.rewriteStepID == b.id }!
+    let brief = posts.first { $0.rewrite(in: steps)?.id == a.id }!
+    let digest = posts.first { $0.rewrite(in: steps)?.id == b.id }!
     precondition(brief.caption == "Friday 🚀" && brief.captionLimit == 9 && brief.isManual && brief.destinationSymbol == "newspaper")
     precondition(run.result(for: a.id)?.rewriteHistory?.attempts == ["Friday launch"])
     precondition(digest.caption == "Join us on Friday" && digest.captionLimit == 80 && digest.destinationName == long.name)
@@ -896,7 +896,7 @@ actor SendCounter {
     let rewrite = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 1,
                                          instructions: "Keep the date", targetLanguageCode: "en", wordLimit: 3)
     let sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin, wordLimit: 8)
-    let steps = [source, split, prior, rewrite, sibling]
+    let steps = WorkflowGraphBuilder.addingComposePosts(to: [source, split, prior, rewrite, sibling])
     var edited = rewrite
     edited.wordLimit = 4
     precondition(edited.configurationFingerprint != rewrite.configurationFingerprint)
@@ -907,7 +907,7 @@ actor SendCounter {
     } catch WorkflowValidationError.invalidWordLimit {}
     let temporary = TemporaryBranchOverride(platform: .threads, wordLimit: 7)
     let merged = WorkflowExecutionEngine.effectiveSteps(from: steps, enabledPlatforms: [.threads], temporaryBranches: [temporary])
-    precondition(merged.last?.wordLimit == 7 && merged.last?.kind == .rewrite)
+    precondition(merged.last { $0.kind == .rewrite }?.wordLimit == 7 && merged.last?.kind == .composePost)
 
     let calls = Mutex([String]())
     let first = "First version is much too long."
@@ -1059,10 +1059,10 @@ actor SendCounter {
     let draft = ContentDraft(title: "Video", originalText: "Draft", enabledPlatforms: [.youtube])
     context.insert(draft)
     let final = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 3)
-    let sequence = try engine.createRun(for: draft, workflow: nil, baseSteps: [
+    let sequence = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [
       video, WorkflowStepDefinition(kind: .generateNarration, branchPlatform: .youtube, orderIndex: 1),
       WorkflowStepDefinition(kind: .generateMusic, branchPlatform: .youtube, orderIndex: 2), final
-    ])
+    ]))
     let posts = try await engine.execute(run: sequence, originalText: "Draft", storageHealth: .persistent)
     let assets = try context.fetch(FetchDescriptor<MediaAsset>())
     // Rendering confirms the staged project again, and never creates a second one.
@@ -1144,9 +1144,9 @@ actor SendCounter {
       return ("cloud/action\n", "chooser", nil)
     }, imageGenerator: { _, _, _ in preconditionFailure() })
     let modelEngine = WorkflowExecutionEngine(context: context, executor: chooser, mediaDirectory: tempDir)
-    let modelRun = try modelEngine.createRun(for: draft, workflow: nil, baseSteps: [
+    let modelRun = try modelEngine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [
       cloud, WorkflowStepDefinition(kind: .generateNarration, branchPlatform: .youtube, orderIndex: 1), final
-    ])
+    ]))
     let modelPosts = try await modelEngine.execute(run: modelRun, originalText: "Draft", storageHealth: .persistent)
     precondition(modelRun.result(for: cloud.id)?.generationLocation == .cloud)
     precondition(modelRun.result(for: cloud.id)?.modelID == "cloud/action")
@@ -1288,7 +1288,7 @@ actor SendCounter {
     let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: tempDir)
     let draft = ContentDraft(title: "Motion", originalText: "Draft", enabledPlatforms: [.youtube])
     context.insert(draft)
-    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [still, speech, score, shot, motion, compose])
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [still, speech, score, shot, motion, compose]))
     let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
     precondition(run.status == .completed && run.result(for: motion.id)?.modelID == "director")
     let tracks = await transport.tracks
@@ -1627,7 +1627,7 @@ actor SendCounter {
     precondition(silent != motion.configurationFingerprint)
     precondition(motion.exportsVideoCaptions)
     let compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .youtube, orderIndex: 1)
-    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [motion, compose])
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [motion, compose]))
 
     await transport.setFailRender(true)
     _ = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
@@ -1734,8 +1734,8 @@ actor SendCounter {
     for format in CaptionFormat.allCases {
       step.captionFormat = format
       precondition((step.configurationFingerprint == fingerprint) == (format == .both))
-      let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [source, step])
-      precondition(run.frozenSteps.last?.captionFormat == format)
+      let run = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [source, step]))
+      precondition(run.frozenSteps.first { $0.id == step.id }?.captionFormat == format)
       let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
       let result = run.result(for: step.id)!
       let movie = try context.fetch(FetchDescriptor<MediaAsset>()).first { $0.runID == run.id }!
@@ -1802,7 +1802,7 @@ actor SendCounter {
     let engine = WorkflowExecutionEngine(context: context, executor: executor, mediaDirectory: tempDir)
     let draft = ContentDraft(title: "Film", originalText: "Draft", enabledPlatforms: [.youtube])
     context.insert(draft)
-    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [video, translation])
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [video, translation]))
     let posts = try await engine.execute(run: run, originalText: "Draft", storageHealth: .persistent)
     let result = run.result(for: translation.id)!
     precondition(result.state == .completed && result.outputText == "Borrador" && result.modelID == "translator")
@@ -1846,6 +1846,11 @@ actor SendCounter {
         precondition(types.isSuperset(of: ["script", "narration"]) == parts.contains(.narration))
         let words = ["script": "Borrador", "narration": "Nueva voz.", "caption": "Subtítulo.", "screen": "Abre la ventana."]
         return (VideoTranslationTests.reply(to: prompt) { words[$0.type]! }, "translator", nil)
+      }, motionDesigner: { _, turn, _ in
+        precondition(parts.contains(.remotion))
+        precondition(turn.prompt.contains("Keep the animation and timing unchanged") == !parts.contains(.narration))
+        precondition(turn.prompt.contains("00:00:40,000\nNueva voz.") == parts.contains(.narration))
+        return .init(text: "Done")
       }, imageGenerator: { _, _, _ in nil })
       let before = await transport.generated.count
       let response = try await partial.execute(StepExecutionInput(runID: run.id, draftID: draft.id,
@@ -1865,6 +1870,8 @@ actor SendCounter {
     let spanish = Mutex(0), reviews = Mutex(0)
     let copied = await transport.copies
     let recorded = await transport.generated.count
+    // A shorter recording must drive the animation review, even though subtitles still span 40s.
+    await transport.setNumbersTakes(true)
     let reviewer = LiveWorkflowStepExecutor(filmStudio: FilmStudioClient(transport: transport), textGenerator: { prompt, _ in
       let original = await transport.compositions["item"]?["compositionSource"].map(MotionSource.body)
       let copy = await transport.compositions["spanish"]?["compositionSource"].map(MotionSource.body)
@@ -1875,7 +1882,10 @@ actor SendCounter {
       reviews.withLock { $0 += 1 }
       precondition(turn.sheets.count == 2 && turn.sheets.allSatisfy { NSImage(data: $0) != nil } && turn.prompt.contains("Spanish (es)") && turn.prompt.contains("Use informal Spanish"))
       precondition(turn.prompt.contains("Abre la ventana.") && turn.prompt.contains("18 frames") && !session.hasCutaways)
-      _ = try await session.edit("Abre la ventana.", with: "Abre ya.", summary: "Shorter title")
+      precondition(turn.prompt.contains("00:00:00,000 --> 00:00:15,000\nAbre la ventana."))
+      precondition(turn.prompt.contains("shorten or extend the animation") && turn.prompt.contains("41s at 30 fps (1230 frames)"))
+      _ = try await session.edit([MotionEdit(old: "Abre la ventana.", new: "Abre ya."),
+                                  MotionEdit(old: "frame / 30", new: "frame / 15")], summary: "Shorter title and fade")
       return .init(text: "Done")
     }, imageGenerator: { _, _, _ in nil })
     let request = StepExecutionInput(runID: run.id, draftID: draft.id, originalText: "Draft", upstreamText: "Draft", step: subset,
@@ -1891,7 +1901,8 @@ actor SendCounter {
     let copies = await transport.copies, voices = await transport.generated.count
     precondition(copies == copied + 1 && voices == recorded + 1 && spanish.withLock { $0 } == 1 && reviews.withLock { $0 } == 2)
     let polished = await transport.compositions["spanish"]?["compositionSource"]
-    precondition(polished?.contains("Abre ya.") == true && reviewed.text == "Borrador")
+    precondition(polished?.contains("Abre ya.") == true && polished?.contains("frame / 15") == true && reviewed.text == "Borrador")
+    await transport.setNumbersTakes(false)
     let source = await transport.compositions["item"]
     precondition(source == untouched, "The original project never changes")
 
@@ -1907,7 +1918,7 @@ actor SendCounter {
         return (motionSample, "director", nil)
       }, imageGenerator: { _, _, _ in nil })
     let editor = WorkflowExecutionEngine(context: context, executor: captionsOnly, mediaDirectory: tempDir)
-    let second = try editor.createRun(for: draft, workflow: nil, baseSteps: [video, subset, compose])
+    let second = try editor.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [video, subset, compose]))
     let localized = try await editor.execute(run: second, originalText: "Draft", storageHealth: .persistent)
     precondition(second.status == .completed && localized.first?.caption == "Draft")
     let originalVoice = second.result(for: video.id)!.outputMediaAssetIDs.first!
@@ -2007,7 +2018,8 @@ actor SendCounter {
     context.insert(draft)
     let step = WorkflowStepDefinition(kind: .grammarFix, orderIndex: 1)
     let run = try engine.createRun(for: draft, workflow: nil, baseSteps: [
-      WorkflowStepDefinition(kind: .originalText), step, WorkflowStepDefinition(kind: .compose, orderIndex: 2)
+      WorkflowStepDefinition(kind: .originalText), step, WorkflowStepDefinition(kind: .compose, orderIndex: 2),
+      WorkflowStepDefinition(kind: .composePost, branchPlatform: .x)
     ])
     try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     let result = run.result(for: step.id)!
@@ -2020,9 +2032,11 @@ actor SendCounter {
     let sourceDraft = ContentDraft(title: "Check evidence", originalText: draftText, enabledPlatforms: [.x])
     context.insert(sourceDraft)
     let check = WorkflowStepDefinition(kind: .sourcePageCheck, orderIndex: 1, instructions: url.absoluteString)
-    let review = try engine.createRun(for: sourceDraft, workflow: nil, baseSteps: [WorkflowStepDefinition(kind: .originalText), check])
+    let review = try engine.createRun(for: sourceDraft, workflow: nil, baseSteps: [
+      WorkflowStepDefinition(kind: .originalText), check, WorkflowStepDefinition(kind: .composePost, branchPlatform: .x)
+    ])
     let before = try await engine.execute(run: review, originalText: draftText, storageHealth: .persistent)
-    precondition(before.first?.unresolvedClaimCount == 1 && before.first?.caption == draftText)
+    precondition(before.isEmpty && review.status == .needsReview, "A post waits for the review before it")
     engine.approveReviewStep(in: review, stepID: check.id, markup: review.result(for: check.id)?.correctionMarkup)
     let after = try await engine.execute(run: review, originalText: draftText, storageHealth: .persistent)
     precondition(after.first?.unresolvedClaimCount == 0 && after.first?.caption == source.passage)
@@ -2135,7 +2149,7 @@ actor SendCounter {
     let engine = WorkflowExecutionEngine(context: context, executor: MockStepExecutor(sourceFileURL: directory))
     let draft = ContentDraft(originalText: "Start", enabledPlatforms: [.x, .linkedin])
     context.insert(draft)
-    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: steps))
     let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(posts.count == 2 && Set(posts.map(\.destinationName)) == ["Newsletter", "Team"])
     precondition(posts.first { $0.platform == .x }?.accountID == rewrite.preferredAccountID)
@@ -2206,13 +2220,15 @@ actor SendCounter {
     precondition(WorkflowGraphBuilder.removingBranch(pair[1], from: [unnamed, long]) == [unnamed])
     precondition(WorkflowGraphBuilder.removingBranch(cards[1], from: steps) == [source, split, prefix, short, article])
     let workflow = Workflow(name: "Three X posts")
-    let version = WorkflowVersion(workflowID: workflow.id, versionNumber: 1, steps: steps)
+    let posted = WorkflowGraphBuilder.addingComposePosts(to: steps)
+    let version = WorkflowVersion(workflowID: workflow.id, versionNumber: 1, steps: posted)
     workflow.versions.append(version)
     context.insert(workflow)
     let run = try engine.createRun(for: draft, workflow: workflow, baseSteps: version.steps)
     precondition(run.enabledPlatforms == [.x] && draft.enabledPlatforms == [.linkedin])
-    precondition(run.frozenSteps == steps)
-    precondition(WorkflowGraphValidator.downstreamStepIDs(from: long.id, edges: run.frozenEdges) == [follow.id])
+    precondition(run.frozenSteps == posted)
+    let composers = Set(posted.filter { $0.kind == .composePost }.map(\.id))
+    precondition(WorkflowGraphValidator.downstreamStepIDs(from: long.id, edges: run.frozenEdges).subtracting(composers) == [follow.id])
     await executor.setOffline(short.id)
     let initial = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(initial.map(\.destinationName) == ["x.long post", "x.article"])
@@ -2225,7 +2241,7 @@ actor SendCounter {
     let service = PublishingService(context: context)
     var exports = Set<URL>()
     for (post, step) in zip(posts, [long, short, article]) {
-      precondition(post.rewriteStepID == step.id && post.destinationName == step.alias)
+      precondition(post.rewrite(in: posted)?.id == step.id && post.destinationName == step.alias)
       let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post))!
       precondition(plan.url.absoluteString == step.publishURL && plan.copiesTextToClipboard && !plan.prefillsTextInURL)
       precondition(plan.composedText == post.caption)
@@ -2241,11 +2257,11 @@ actor SendCounter {
     let saved = try reopened.container.mainContext.fetch(FetchDescriptor<PlatformComposition>())
     precondition(saved.count == 3 && saved.first { $0.id == initial[0].id }?.caption == "Manual edit")
     precondition(Set(saved.compactMap(\.publishURL)).count == 3)
-    precondition(saved.first { $0.rewriteStepID == long.id }?.lastPresetID == "xLongPost")
-    precondition(saved.first { $0.rewriteStepID == short.id }?.lastPresetID == "x")
+    precondition(saved.first { $0.rewrite(in: posted)?.id == long.id }?.lastPresetID == "xLongPost")
+    precondition(saved.first { $0.rewrite(in: posted)?.id == short.id }?.lastPresetID == "x")
     let versions = try reopened.container.mainContext.fetch(FetchDescriptor<WorkflowVersion>())
     let restored = WorkflowGraphBuilder.branches(for: [.x], in: versions.first!.steps)
-    precondition(restored.map(\.steps) == cards.dropLast().map(\.steps))
+    precondition(restored.map { $0.steps.filter { $0.kind != .composePost }.map(\.id) } == cards.dropLast().map { $0.steps.map(\.id) })
     precondition(restored.compactMap { $0.rewrite?.wordLimit } == [35])
     for raw in ["file:///tmp", "http://example.org", "https://user:password@example.org", "https://"] {
       precondition(BrowserSharePlan.browserURL(raw) == nil)
@@ -2381,7 +2397,9 @@ actor SendCounter {
     let image = WorkflowStepDefinition(kind: .generateImage, branchPlatform: .x, orderIndex: 1)
     let sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin)
     let disabled = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .youtube)
-    let steps = [source, split, rewrite, image, sibling, disabled]
+    let post = WorkflowStepDefinition(kind: .composePost, branchPlatform: .x, orderIndex: 2)
+    let siblingPost = WorkflowStepDefinition(kind: .composePost, branchPlatform: .linkedin, orderIndex: 1)
+    let steps = [source, split, rewrite, image, post, sibling, siblingPost, disabled]
     flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 1, steps: steps))
     context.insert(flow)
     context.insert(draft)
@@ -2394,12 +2412,13 @@ actor SendCounter {
     let media = run.result(for: image.id)!.outputMediaAssetIDs
     precondition(media.count == 1)
     let before = await executor.executedStepIDs.count
-    let references = WorkflowStepDefinition(kind: .findReferences, branchPlatform: .x, orderIndex: 2)
-    var alias = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 3)
+    let references = WorkflowStepDefinition(kind: .findReferences, branchPlatform: .x, orderIndex: 3)
+    var alias = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .x, orderIndex: 4)
     alias.destinationAlias = "long.post"
-    let edited = steps + [references, alias]
+    let aliasPost = WorkflowStepDefinition(kind: .composePost, branchPlatform: .x, orderIndex: 5)
+    let edited = steps + [references, alias, aliasPost]
     let preview = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: edited)
-    precondition(preview?.added == [references.id, alias.id] && preview?.outdated.isEmpty == true)
+    precondition(preview?.added == [references.id, alias.id, aliasPost.id] && preview?.outdated.isEmpty == true)
     precondition(run.status == .completed && run.frozenSteps == steps && run.result(for: alias.id) == nil)
     flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 2, steps: edited))
     flow.currentVersionNumber = 2
@@ -2409,22 +2428,24 @@ actor SendCounter {
     let calls = await executor.executedStepIDs.dropFirst(before)
     precondition(calls.count == 2 && Set(calls) == [references.id, alias.id])
     precondition(run.status == .completed && run.result(for: rewrite.id)?.id == resultID && run.result(for: disabled.id) == nil)
-    precondition(original.rewriteStepID == rewrite.id && untouched.caption == "Manual edit")
+    precondition(original.rewriteStepID == post.id && untouched.caption == "Manual edit")
     precondition(original.mediaAssetIDs == media && run.result(for: references.id)?.outputMediaAssetIDs == media)
     precondition(WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: edited) == nil)
     let reopened = StudioPersistence.makeContainer(url: url)
     let saved = try reopened.container.mainContext.fetch(FetchDescriptor<WorkflowRun>()).first!
     let savedPosts = try reopened.container.mainContext.fetch(FetchDescriptor<PlatformComposition>())
-    precondition(saved.workflowVersionNumber == 2 && saved.completedStepCount == 7 && saved.status == .completed)
-    precondition(savedPosts.count == 3 && savedPosts.contains { $0.rewriteStepID == alias.id && $0.mediaAssetIDs.isEmpty })
+    precondition(saved.workflowVersionNumber == 2 && saved.completedStepCount == 10 && saved.status == .completed)
+    precondition(savedPosts.count == 3 && savedPosts.contains { $0.rewriteStepID == aliasPost.id && $0.mediaAssetIDs.isEmpty })
     precondition(flow.sortedVersions.last?.steps == steps)
 
     let inserted = WorkflowStepDefinition(kind: .translate, branchPlatform: .linkedin)
     var moved = sibling
     moved.orderIndex = 1
-    let next = edited.filter { $0.id != sibling.id } + [inserted, moved]
+    var movedPost = siblingPost
+    movedPost.orderIndex = 2
+    let next = edited.filter { $0.id != sibling.id && $0.id != siblingPost.id } + [inserted, moved, movedPost]
     let plan = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: next)
-    precondition(plan?.outdated == [sibling.id])
+    precondition(plan?.outdated == [sibling.id, siblingPost.id])
     draft.originalText = "Different draft text"
     precondition(WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: next) == nil)
     draft.originalText = "Start"
@@ -2462,7 +2483,7 @@ actor SendCounter {
     precondition(run.status == .failed && run.result(for: image.id)?.state == .failed)
     // Removed results no longer count, even when they failed.
     run.result(for: alias.id)?.state = .failed
-    let trimmed = restyled.filter { $0.id != alias.id && $0.branchPlatform != .linkedin }
+    let trimmed = restyled.filter { $0.id != alias.id && $0.id != aliasPost.id && $0.branchPlatform != .linkedin }
     let removal = WorkflowExecutionEngine.flowExtension(for: run, draft: draft, workflow: flow, steps: trimmed, allowingEdits: true)
     precondition(removal?.added.isEmpty == true && removal?.outdated.isEmpty == true && removal?.enabled.contains(.linkedin) == false)
     flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 5, steps: trimmed))
@@ -2477,7 +2498,7 @@ actor SendCounter {
     precondition(run.status == .completed && run.completedStepCount == run.totalActiveStepCount)
     let keptIDs = Set(try context.fetch(FetchDescriptor<PlatformComposition>()).map(\.id))
     precondition(keptIDs == postIDs)
-    precondition(original.rewriteStepID == nil && !untouched.caption.isEmpty)
+    precondition(original.rewriteStepID == post.id && !untouched.caption.isEmpty)
     // Restoring the earlier version brings the saved results back without another row or request.
     let siblingResult = run.result(for: sibling.id)!.id
     flow.versions.append(WorkflowVersion(workflowID: flow.id, versionNumber: 6, steps: restyled))
@@ -2679,7 +2700,7 @@ actor SendCounter {
     let compose = WorkflowStepDefinition(kind: .compose, branchPlatform: .x, orderIndex: 1)
     let sibling = WorkflowStepDefinition(kind: .rewrite, branchPlatform: .linkedin, orderIndex: 0)
     let steps = [source, split, rewrite, compose, sibling]
-    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: steps)
+    let run = try engine.createRun(for: draft, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: steps))
     await executor.setOffline(rewrite.id)
     let posts = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     let untouched = posts.first { $0.platform == .linkedin }!
@@ -3281,7 +3302,7 @@ actor SendCounter {
     // A frozen branch preference seeds its own output, without overwriting a later Composer choice.
     let preferredX = UUID()
     var branchSteps = mlWorkflow.currentVersion!.steps
-    let xIndex = branchSteps.firstIndex { $0.branchPlatform == .x }!
+    let xIndex = branchSteps.firstIndex { $0.branchPlatform == .x && $0.kind == .composePost }!
     branchSteps[xIndex].preferredAccountID = preferredX
     let run = try engine.createRun(for: draft, workflow: mlWorkflow, baseSteps: branchSteps)
     precondition(mlWorkflow.targetPlatforms == savedPlatformsBefore, "Saved workflow must remain unchanged after adding temporary draft branch")
@@ -3319,7 +3340,7 @@ actor SendCounter {
     precondition(importedAssets[0].fileExists(in: mediaDir), "Deleting original Film Studio asset must leave FineText's local copy usable")
 
     // Resume interrupted run: completed steps (like X rewrite & shared translate) must NOT re-execute!
-    _ = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
+    let comps2 = try await engine.execute(run: run, originalText: draft.originalText, storageHealth: .persistent)
     precondition(xOutput.accountID == overrideX)
     xOutput.accountID = nil
     let executedAfterResume = await mockExecutor.executedStepIDs.count
@@ -3508,7 +3529,7 @@ actor SendCounter {
     precondition(blockedDuplicate, "Ambiguous acceptance must block automatic resubmission")
 
     // Confirmed rejection allows retry
-    let liComp = comps1.first(where: { $0.platform == .linkedin })!
+    let liComp = comps2.first(where: { $0.platform == .linkedin })!
     let liAccount = PublishingAccount(platform: .linkedin, handle: "Alex", displayName: "Alex", analyticsPermission: .noAccess)
     context.insert(liAccount)
     let rejectService = PublishingService(
@@ -3886,4 +3907,11 @@ private func testFilmCLI(in directory: URL) async throws {
   try await cli.uninstall(support: directory, moveToTrash: moveToTrash)
   precondition((try? manager.destinationOfSymbolicLink(atPath: launcher.path)) == "/usr/bin/true")
   print("PASS: CLI removal, reinstall, media preservation and launcher ownership")
+}
+
+extension PlatformComposition {
+  /// The rewrite on the card this post came from.
+  func rewrite(in steps: [WorkflowStepDefinition]) -> WorkflowStepDefinition? {
+    WorkflowGraphBuilder.source(of: rewriteStepID, for: platform, in: steps)?.rewrite
+  }
 }

@@ -49,6 +49,8 @@ Select a highlighted correction to inspect the explanation, choose an alternativ
 - **Version History**, in the draft's menu, lists every change made by the assistant or a flow. Restoring a version adds a new one.
 - **Previous chats** are saved in the assistant window.
 - **Update Draft** saves a flow's text to the input draft, a chosen draft or a new one. **Loop** repeats the writing, check, review and Update Draft steps before it for 2 to 10 passes. With a goal, a model checks each pass and tells the next one what to improve. Each pass uses your models again.
+- **Compose Post** sends a platform's text and media to Composer. Only these steps create posts, so a platform card without one adds nothing. Choose **Add Compose Post** on the card, then its title, text and media. When a card makes several videos, images or captions, add a step after each. Adding one never reruns the steps before it. Flows saved before this change need the step on each card that should post. Posts already in Composer stay there until you delete them.
+- After editing a flow, ask the assistant to **fill missing Composer posts from the previous run**. It can inspect local runs and apply all or selected Compose Post steps using saved text, translations, images and videos. Existing posts keep their edits unless you request a refresh. Published posts stay locked. Missing files are reported without starting generation or rendering. You can also ask the assistant to attach saved media from the same draft to a post.
 
 The iPhone and iPad app runs these steps. On iPhone, open **Draft Actions** to find **References** and **Version History**.
 

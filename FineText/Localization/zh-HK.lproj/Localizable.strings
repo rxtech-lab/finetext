@@ -486,6 +486,8 @@
 "summaryNarration" = "加入旁白";
 "summaryScript" = "撰寫腳本";
 "summaryCompose" = "整合文案和素材";
+"summaryComposePost" = "將帖子加入「編輯器」";
+"summaryComposePosts" = "將 %lld 篇帖子加入「編輯器」";
 "summaryRender" = "合成最終影片";
 "summaryNarratedVideo" = "合成附旁白的影片";
 "summaryReview" = "等待審核";

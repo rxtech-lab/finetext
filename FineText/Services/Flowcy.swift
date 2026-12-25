@@ -46,6 +46,8 @@ import RxAuthSwift
 
   let manager: OAuthManager
   private let storage: KeychainTokenStorage
+  /// Uploads belong to the signed-in account.
+  private var chatImages = FlowcyChatImages()
   private(set) var models: [Model] = []
   private(set) var loadingModels = false
   private(set) var modelError: String?
@@ -97,6 +99,7 @@ import RxAuthSwift
   }
 
   func didSignIn() {
+    chatImages = FlowcyChatImages()
     Task {
       await loadModels()
       await loadUsage()
@@ -105,6 +108,7 @@ import RxAuthSwift
 
   func signOut() async {
     await manager.logout()
+    chatImages = FlowcyChatImages()
     models = []
     modelError = nil
     usage = []
@@ -196,6 +200,10 @@ import RxAuthSwift
   /// Sends a non-streaming OpenAI-compatible `/api/v1/chat/completions` request billed to the Flowcy plan.
   /// Used by the dedicated Agent Chat window so Flowcy models support full multi-round tool calling.
   func chatCompletions(body: Data) async throws -> Data {
+    let body = try await chatImages.staged(body) { upload in
+      let (bytes, _) = try await self.send("uploads", body: upload, accept: "application/json")
+      return try await Self.collect(bytes, limit: 64_000)
+    }
     let (bytes, _) = try await send("chat/completions", body: body, accept: "application/json")
     return try await Self.collect(bytes, limit: 8_000_000)
   }
@@ -230,7 +238,7 @@ import RxAuthSwift
         if http.statusCode == 429 { throw FlowcyError.limitReached }
         let data = (try? await Self.collect(bytes, limit: 64_000)) ?? Data()
         let event = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        let message = path == "agent/chat" ? FlowcyError.providerMessage(event) : event["error"] as? String
+        let message = path == "agent/chat" ? FlowcyError.providerMessage(event) : FlowcyError.requestMessage(event)
         throw APIError.http(http.statusCode, message ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
       }
       return (bytes, http)

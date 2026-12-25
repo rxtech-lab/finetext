@@ -118,6 +118,8 @@ import SwiftUI
     print("PASS: slash filtering, block edits, selection generation, image persistence, library reuse and paste")
     try await checkBackgroundMedia(png, draft: draft, context: context)
     try await checkFlowcy(png)
+    verifyFlowcyStreamErrors()
+    try await verifyFlowcyChatImages()
     try await checkVideo(draft, context, directory, png)
   }
 
@@ -260,7 +262,7 @@ import SwiftUI
     context.insert(draftPost)
     draftPost.replaceInlineImages([id: png])
     let engine = WorkflowExecutionEngine(context: context, executor: studio)
-    let run = try engine.createRun(for: draftPost, workflow: nil, baseSteps: [original, split, x, linked])
+    let run = try engine.createRun(for: draftPost, workflow: nil, baseSteps: WorkflowGraphBuilder.addingComposePosts(to: [original, split, x, linked]))
     let posts = try await engine.execute(run: run, originalText: draftPost.textMarkdown, storageHealth: .persistent)
     let inputs = run.result(for: original.id)!.outputMediaAssetIDs
     precondition(inputs.count == 2 && inputs.last == live.id)

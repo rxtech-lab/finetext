@@ -215,6 +215,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     )
                 )
             }
+            // A draft's own branch has no step editor, so it brings its post along.
+            result = WorkflowGraphBuilder.addingComposePosts(to: result, for: [temp.platform])
         }
 
         return result
@@ -371,6 +373,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     post.rewriteStepID = nil
                 }
             }
+            Self.movePosts(posts, from: old, to: plan.steps)
             run.frozenSteps = plan.steps
             run.frozenEdges = plan.edges
             run.enabledPlatformsRaw = plan.enabled.map(\.rawValue).joined(separator: ",")
@@ -393,6 +396,27 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             run.status = .paused
             run.completedAt = nil
             run.updatedAt = .now
+        }
+    }
+
+    /// Runs made before posts needed a Compose Post step have one post per card. The card's first
+    /// Compose Post step takes it over, so edits in Composer survive and no duplicate stays behind.
+    private static func movePosts(_ posts: [PlatformComposition], from old: [WorkflowStepDefinition], to new: [WorkflowStepDefinition]) {
+        for platform in Set(posts.map(\.platform)) {
+            let current = WorkflowGraphBuilder.posts(for: platform, in: new)
+            let siblings = posts.filter { $0.platform == platform }
+            for card in WorkflowGraphBuilder.destinations(for: platform, in: old) where card.composers.isEmpty {
+                // Naming the card in the same edit has already given its post the rewrite's ID.
+                guard let post = siblings.first(where: {
+                    $0.rewriteStepID == card.rewriteID || ($0.rewriteStepID != nil && $0.rewriteStepID == card.rewrite?.id)
+                }) else { continue }
+                let taken = Set(siblings.map(\.rewriteStepID))
+                let next = current.first { candidate in
+                    !taken.contains(candidate.postID) && (candidate.rewriteID == card.rewriteID
+                        || candidate.steps.contains { $0.startsPost && $0.id == card.rewrite?.id })
+                }
+                if let next { post.rewriteStepID = next.postID }
+            }
         }
     }
 
@@ -646,6 +670,16 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 result.outputText = originalText
                 result.inputVersionHash = inputHash
                 result.configFingerprint = step.configurationFingerprint
+                result.state = .completed
+                result.completedAt = .now
+                try? context.save()
+                return
+            }
+            if step.kind == .composePost {
+                // The post itself is written with the others once the run stops. This step has no output of its own.
+                result.inputVersionHash = inputHash
+                result.configFingerprint = step.configurationFingerprint
+                result.errorMessage = nil
                 result.state = .completed
                 result.completedAt = .now
                 try? context.save()
@@ -1087,7 +1121,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         do {
             let compositions = try await materializeCompositions(
                 for: run, originalText: originalText, affectedPlatforms: affectedPlatforms, executed: executed,
-                previousDraftMedia: previousDraftMedia, replacedMedia: replacedMedia, storageHealth: storageHealth
+                previousDraftMedia: previousDraftMedia, replacedMedia: replacedMedia, mode: .flow(storageHealth)
             )
             try context.save()
             return compositions
@@ -1184,17 +1218,94 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         try? context.save()
     }
 
+    final class Recomposition {
+        var created: [PlatformComposition] = []
+        var updated: [PlatformComposition] = []
+        var skipped: [UUID: String] = [:]
+    }
+
+    private enum CompositionMode {
+        case flow(StorageHealth)
+        case savedOnly(Recomposition)
+
+        var refreshTitle: Bool {
+            if case .savedOnly = self { return true }
+            return false
+        }
+    }
+
+    /// A local pass over saved results. Never enter the scheduler, resume jobs or render a live movie.
+    func recomposePosts(run: WorkflowRun, draft: ContentDraft, workflow: Workflow,
+                        stepIDs: Set<UUID>? = nil, updateExisting: Bool = false) async throws -> Recomposition {
+        guard run.status != .running, !workflow.isDeleted, let version = workflow.currentVersion,
+              version.versionNumber == workflow.currentVersionNumber, version.versionNumber >= run.workflowVersionNumber,
+              let plan = Self.flowExtension(for: run, draft: draft, workflow: workflow, steps: version.steps, allowingEdits: true)
+        else { throw WorkflowEngineError.incompatibleFlow }
+        let composers = Set(plan.steps.filter {
+            $0.kind == .composePost && (plan.enabled.isEmpty || $0.branchPlatform.map(plan.enabled.contains) == true)
+        }.map(\.id))
+        let targets = stepIDs ?? composers
+        guard !targets.isEmpty, targets.isSubset(of: composers) else { throw WorkflowEngineError.unavailableStep }
+        // Do not invalidate saved generation results while bringing in new Compose Post steps.
+        let reviewed = Set(run.frozenSteps.filter(\.requiresReview).map(\.id))
+        for step in plan.steps where step.kind != .composePost {
+            if let saved = run.result(for: step.id), saved.state == .completed,
+               plan.outdated.contains(step.id) || (step.requiresReview && !reviewed.contains(step.id)) {
+                throw WorkflowEngineError.incompatibleFlow
+            }
+        }
+        let prior = try context.fetch(FetchDescriptor<PlatformComposition>()).filter { $0.runID == run.id }
+        let existing = Set(prior.map(\.id))
+        try applyLatestSettings(to: run, draft: draft, workflow: workflow)
+        let report = Recomposition()
+        var ready = targets
+        for post in prior {
+            guard let id = post.rewriteStepID, targets.contains(id) else { continue }
+            if post.isLockedAfterPublish || !updateExisting {
+                ready.remove(id)
+                report.skipped[id] = post.isLockedAfterPublish ? "Published post is locked." : "Existing post kept."
+            }
+        }
+        let source = run.currentResults.first { $0.stepKind == .originalText }
+        let original = source?.outputText ?? ""
+        let posts = try await materializeCompositions(
+            for: run, originalText: original, affectedPlatforms: nil, executed: ready,
+            previousDraftMedia: source?.outputMediaAssetIDs ?? [], replacedMedia: [], mode: .savedOnly(report)
+        )
+        for post in posts {
+            guard let id = post.rewriteStepID, let step = plan.steps.first(where: { $0.id == id }),
+                  let result = run.result(for: id) else { continue }
+            let parents = plan.edges.filter { $0.toStepID == id }.compactMap { run.result(for: $0.fromStepID) }
+            result.inputVersionHash = Self.hashInputs(text: parents.last { !$0.outputText.isEmpty }?.outputText ?? original,
+                mediaIDs: parents.flatMap(\.outputMediaAssetIDs), stepConfig: step.configurationFingerprint)
+            result.configFingerprint = step.configurationFingerprint
+            result.errorMessage = nil
+            result.state = .completed
+            result.completedAt = .now
+            ready.remove(id)
+            if existing.contains(post.id) { report.updated.append(post) } else { report.created.append(post) }
+        }
+        for id in ready where report.skipped[id] == nil { report.skipped[id] = "Required saved step output unavailable." }
+        if !posts.isEmpty && run.currentResults.allSatisfy({ $0.state == .completed || $0.state == .skipped }) {
+            run.status = .completed
+            if run.completedAt == nil { run.completedAt = .now }
+        }
+        if !posts.isEmpty { run.updatedAt = .now }
+        try context.save()
+        return report
+    }
+
     private func materializeCompositions(
         for run: WorkflowRun, originalText: String,
         affectedPlatforms: Set<PublishingPlatform>?, executed: Set<UUID>, previousDraftMedia: [UUID],
-        replacedMedia: Set<UUID>, storageHealth: StorageHealth
+        replacedMedia: Set<UUID>, mode: CompositionMode
     ) async throws -> [PlatformComposition] {
         let platforms = run.enabledPlatforms.isEmpty
             ? Array(Set(run.frozenSteps.compactMap(\.branchPlatform)))
             : run.enabledPlatforms
         let refs = fetchReferences(for: run.id)
 
-        let existingComps = ((try? context.fetch(FetchDescriptor<PlatformComposition>())) ?? [])
+        let existingComps = try context.fetch(FetchDescriptor<PlatformComposition>())
             .filter { $0.runID == run.id }
 
         let draftMedia = run.stepResults.first { $0.stepKind == .originalText }?.outputMediaAssetIDs ?? []
@@ -1215,16 +1326,19 @@ enum WorkflowEngineError: LocalizedError, Sendable {
         let shared = steps.filter { $0.branchPlatform == nil }.sorted { $0.orderIndex < $1.orderIndex }
         let sharedResults = shared.compactMap { run.result(for: $0.id) }
         let destinations = platforms.filter { affectedPlatforms?.contains($0) ?? true }.flatMap { platform in
-            WorkflowGraphBuilder.destinations(for: platform, in: steps).map { (platform, $0) }
+            WorkflowGraphBuilder.posts(for: platform, in: steps).map { (platform, $0) }
         }
         var output: [PlatformComposition] = []
         for (platform, destination) in destinations {
-            let branchSteps = destination.steps
+            guard let composer = destination.composer else { continue }
+            if case .savedOnly = mode, !executed.contains(composer.id) { continue }
+            let plan = WorkflowGraphBuilder.postPlan(for: destination, platform: platform, in: steps)
+            let branchSteps = plan.requiredSteps(edges: run.frozenEdges)
             let branchResults = branchSteps.compactMap { run.result(for: $0.id) }
             let path = shared + branchSteps
             let pathIDs = Set(path.map(\.id))
             let unresolvedCount = refs.filter { pathIDs.contains($0.stepID) && $0.requiresAttention }.count
-            let existing = existingComps.first { $0.platform == platform && $0.rewriteStepID == destination.rewriteID }
+            let existing = existingComps.first { $0.platform == platform && $0.rewriteStepID == composer.id }
             // Never substitute upstream text when a required rewrite hasn't succeeded.
             if path.contains(where: {
                 $0.kind == .rewrite && $0.wordLimit != nil && run.result(for: $0.id)?.state != .completed
@@ -1232,9 +1346,21 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             if branchSteps.contains(where: {
                 $0.kind == .rewrite && $0.targetLanguageCode != nil && run.result(for: $0.id)?.state != .completed
             }) { continue }
-            if let rewriteID = destination.rewriteID {
+            if case .savedOnly(let report) = mode {
+                let id = composer.id
+                // A missing saved choice must never silently select a different language or take.
+                if let missing = path.first(where: { $0.id != id && run.result(for: $0.id)?.state != .completed }) {
+                    report.skipped[id] = "Incomplete input: \(missing.displayLabel) (\(missing.id))."
+                    continue
+                }
+                guard plan.title?.id == plan.content.title, plan.chosenText?.id == plan.content.text,
+                      plan.chosenMedia?.map(\.id) == plan.content.media else {
+                    report.skipped[id] = "A selected step is missing or belongs to another post."
+                    continue
+                }
+            } else {
                 guard branchResults.allSatisfy({ $0.state == .completed || $0.state == .skipped }),
-                      run.result(for: rewriteID)?.state == .completed else { continue }
+                      run.result(for: composer.id)?.state == .completed else { continue }
                 if let existing, executed.isDisjoint(with: pathIDs) {
                     output.append(existing)
                     continue
@@ -1242,12 +1368,12 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             }
 
             // Leave the last composition intact until its replacement is ready.
-            if (sharedResults + branchResults).contains(where: {
+            if case .flow = mode, (sharedResults + branchResults).contains(where: {
                 $0.state == .outdated || (existing != nil && $0.hasSavedOutput && $0.state != .completed && $0.state != .skipped)
             }) { continue }
-            let plan = WorkflowGraphBuilder.postPlan(for: destination, platform: platform, in: steps)
             // A step picked in Composer outlasts reruns.
             let textStep = plan.textStep(existing?.captionStepID) ?? plan.chosenText
+                ?? plan.automaticTexts.last { outputs.text(of: $0.id) != nil } ?? plan.automaticText
             let titleStep = plan.textStep(existing?.titleStepID) ?? plan.title
             // Never fill a post with other text while its chosen step is unfinished.
             if let textStep, outputs.text(of: textStep.id) == nil { continue }
@@ -1265,7 +1391,9 @@ enum WorkflowEngineError: LocalizedError, Sendable {
             )
             let latestText = PlatformFormattingPolicy.normalizeOutput(rawLatestText, for: resolvedFormat)
             let results = sharedResults + branchResults
-            let allIDs = Set(results.flatMap(\.outputMediaAssetIDs))
+            // A Compose Post step can replace any output of this platform, including media an older post collected.
+            let ownResults = sharedResults + steps.filter { $0.branchPlatform == platform }.compactMap { run.result(for: $0.id) }
+            let allIDs = Set(ownResults.flatMap(\.outputMediaAssetIDs))
             // Intermediate takes stay in the library. Publish only the finished sequence.
             let final = results.last { $0.stepKind == .compose && $0.externalItemID != nil && $0.state == .completed }
             if results.contains(where: { $0.stepKind == .translateVideo && $0.state != .completed }) { continue }
@@ -1275,20 +1403,35 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 continue
             }
             let motionResult = results.last { $0.stepKind.outputType == .video && $0.state == .completed }
-            let isAgentMovie = run.frozenSteps.contains { $0.id == motionResult?.stepID && $0.usesMotionAgent }
             let localized = motionResult?.stepKind == .translateVideo
-            let movie = isAgentMovie || localized ? motionResult?.outputMediaAssetIDs.last : nil
-            let generated = results.flatMap(\.outputMediaAssetIDs).filter {
-                !sourceIDs.contains($0) && (mediaKinds[$0] == .image || mediaKinds[$0]?.isVideoCompatible == true)
+            let chosenMedia = plan.chosenMedia ?? plan.automaticMedia
+            var mediaIDs = chosenMedia.flatMap { outputs.postMedia(from: $0, kinds: mediaKinds) }
+            switch mode {
+            case .savedOnly(let report):
+                let id = composer.id
+                if let titleStep, outputs.text(of: titleStep.id) == nil { continue }
+                if let text = plan.text, outputs.text(of: text.id) == nil { continue }
+                if let missing = chosenMedia.first(where: { step in
+                    let files = outputs.postMedia(from: step, kinds: mediaKinds)
+                    if step.kind.outputType == .video { return !files.contains { mediaKinds[$0]?.isVideoCompatible == true } }
+                    return step.kind != .originalText && files.isEmpty
+                }) {
+                    report.skipped[id] = "Missing saved media: \(missing.displayLabel) (\(missing.id))."
+                    continue
+                }
+                do {
+                    mediaIDs = try MediaAsset.savedPostFiles(mediaIDs, for: run.draftID, in: library, directory: mediaDirectory)
+                } catch {
+                    report.skipped[id] = error.localizedDescription
+                    continue
+                }
+            case .flow(let storageHealth):
+                #if os(macOS)
+                if existing?.isLockedAfterPublish != true {
+                    mediaIDs = try await postFiles(mediaIDs, runID: run.id, storageHealth: storageHealth)
+                }
+                #endif
             }
-            let automatic = sourceIDs.isEmpty ? results.flatMap(\.outputMediaAssetIDs) : (generated.isEmpty ? draftMedia : generated)
-            var mediaIDs = plan.chosenMedia.map { $0.flatMap { outputs.postMedia(from: $0, kinds: mediaKinds) } }
-                ?? final?.outputMediaAssetIDs ?? movie.map { [$0] } ?? automatic
-            #if os(macOS)
-            if existing?.isLockedAfterPublish != true {
-                mediaIDs = try await postFiles(mediaIDs, runID: run.id, storageHealth: storageHealth)
-            }
-            #endif
             let title = titleStep.map { outputs.text(of: $0.id).map(PostContent.title) ?? "" }
 
             let textPath = textStep.flatMap { step in path.firstIndex { $0.id == step.id } }.map { path[...$0] } ?? path[...]
@@ -1303,17 +1446,16 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     existing.caption = latestText
                     existing.customPlatform = destination.rewrite?.customPlatform
                     existing.rewriteTone = destination.rewrite?.toneRaw
-                    if platform == .custom {
-                        existing.destinationAlias = destination.rewrite?.alias
-                        existing.publishURL = destination.rewrite?.publishURL
-                    }
+                    existing.destinationAlias = destination.alias
+                    if platform == .custom { existing.publishURL = destination.rewrite?.publishURL }
                     existing.lastPresetID = destination.rewrite?.customPlatform == nil ? rewrite?.presetID : destination.rewrite?.presetID
-                    if let title, let titleStep, !title.isEmpty, existing.title.isEmpty || executed.contains(titleStep.id) {
+                    if let title, let titleStep, !title.isEmpty,
+                       existing.title.isEmpty || executed.contains(titleStep.id) || mode.refreshTitle {
                         existing.title = title
                     }
                     let sources = existing.mediaAssetIDs.map { liveSources[$0] ?? $0 }
                     let followsDraft = sources == previousDraftMedia && draftMedia != previousDraftMedia
-                    let refreshed = plan.chosenMedia?.contains { executed.contains($0.id) } == true
+                    let refreshed = (chosenMedia.contains { executed.contains($0.id) } || executed.contains(composer.id))
                         && Set(sources).isSubset(of: allIDs.union(replacedMedia))
                     if sources.isEmpty || followsDraft || refreshed || ((final != nil || localized) && Set(sources).isSubset(of: allIDs)) {
                         existing.mediaAssetIDs = mediaIDs
@@ -1339,8 +1481,8 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                 )
                 comp.customPlatform = destination.rewrite?.customPlatform
                 if platform == .custom { comp.selectedForPublish = false }
-                comp.rewriteStepID = destination.rewriteID
-                comp.destinationAlias = platform == .custom ? destination.rewrite?.alias : destination.alias
+                comp.rewriteStepID = composer.id
+                comp.destinationAlias = destination.alias
                 comp.rewriteTone = destination.rewrite?.toneRaw
                 comp.publishURL = destination.rewrite?.publishURL
                 comp.lastPresetID = destination.rewrite?.customPlatform == nil ? rewrite?.presetID : destination.rewrite?.presetID
@@ -1694,7 +1836,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
     func execute(_ input: StepExecutionInput) async throws -> StepExecutionOutput {
         let step = input.step
         switch step.kind {
-        case .originalText, .splitByPlatform, .exportCaptions:
+        case .originalText, .splitByPlatform, .exportCaptions, .composePost:
             return StepExecutionOutput(state: .completed, text: input.upstreamText)
 
         case .findReferences, .factCheck, .webCheck, .newsCheck, .sourcePageCheck, .referenceCheck, .grammarFix:
@@ -2023,7 +2165,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         }
         let scriptPieces = translateScript ? VideoTranslator.pieces(input.upstreamText) : []
         let scriptRange = add(scriptPieces, as: .script)
-        // Each recorded part is translated on its own and starts where the original did, so chapters stay with their picture and music.
+        // Each translated part can start later if the previous recording runs long.
         var passages = [(pieces: [String], range: Range<Int>, start: Double)]()
         if recordSpeech, let speech {
             var narration = speech.parts.map { FilmStudioClient.Passage(text: $0.text, start: $0.start) }
@@ -2086,6 +2228,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
                                                    script: script, language: language, visuals: visuals)
         var audio = [FilmStudioClip]()
         var tracks = [GeneratedMediaPayload]()
+        var narrationCues: String?
         if recordSpeech, let speech {
             let script = narration.map(\.text).joined(separator: "\n\n")
             let saved = await soundtracks.entry(key).flatMap { $0.plan.narration == script ? $0.tracks : nil } ?? []
@@ -2099,7 +2242,9 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
             guard sound.clip.filmID == video.filmID else { throw FilmStudioError.filmUnavailable(video.filmID) }
             let duration = sound.clip.duration ?? Double(project.seconds)
             if duration > Double(project.seconds) { try translated.fit(narration: duration) }
-            tracks = try Self.payloads(sound.clip, takes: sound.takes, title: step.displayLabel + " narration", captions: sound.clip.srt(trim: duration))
+            // The translated subtitles retain source timings. Align motion to the new recording instead.
+            narrationCues = try sound.clip.srt(trim: duration)
+            tracks = Self.payloads(sound.clip, takes: sound.takes, title: step.displayLabel + " narration", captions: narrationCues)
             audio.append(sound.clip)
         } else if let speech {
             audio.append(speech)
@@ -2113,7 +2258,8 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         do { try await filmStudio.checkComposition(staged) } catch FilmStudioError.invalidComposition(let reason) { problem = reason }
         if let code {
             let session = MotionDesignSession(translated: translated, code: code, clip: staged, problem: problem, language: language,
-                                              preferences: step.instructions, filmStudio: filmStudio, audio: audio, visuals: visuals, model: step.modelRef?.modelID ?? "",
+                                              preferences: step.instructions, narrationCues: narrationCues, filmStudio: filmStudio,
+                                              audio: audio, visuals: visuals, model: step.modelRef?.modelID ?? "",
                                               activity: await MainActor.run { AgentActivity.current })
             try await reviewTranslation(session, step: step)
             problem = await session.unfinished
@@ -2132,7 +2278,7 @@ final class LiveWorkflowStepExecutor: WorkflowStepExecutor {
         return output
     }
 
-    /// Let the agent repair the copy if it doesn't render, then look at its frames for text that no longer fits.
+    /// Repair the copy if needed, then check text layout and alignment with the new voice track.
     /// A model without tools or images leaves the copy as translated.
     private func reviewTranslation(_ session: MotionDesignSession, step: WorkflowStepDefinition) async throws {
         guard let motionDesigner else { return }
