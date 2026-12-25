@@ -96,6 +96,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/DraftMediaStore.swift',
         'FineText/Services/DraftAutosave.swift',
         'FineText/Views/LazyMenu.swift',
+        'FineText/Views/Published/PostPoints.swift',
         'FineText/Views/Drafts/DraftReferenceEditor.swift',
         'FineText/Models/ContentDraft.swift',
         'FineText/Models/DraftReference.swift',
@@ -160,6 +161,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Insights/InsightQuery.swift',
         'FineText/Services/Insights/InsightDashboardStore.swift',
         'FineText/Services/Insights/InsightPresets.swift',
+        'FineText/Services/Insights/PostReport.swift',
         'FineText/Services/Agent/AgentActivity.swift',
         'FineText/Services/Agent/FilmPreview.swift',
         'FineText/Services/Agent/AgentUISpec.swift',
@@ -178,6 +180,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'scripts/tests/DraftStatisticsTests.swift',
         'scripts/tests/AgentPlatformTests.swift',
         'scripts/tests/InsightDashboardTests.swift',
+        'scripts/tests/PostReportTests.swift',
         'scripts/tests/LinkedInPublishingTests.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]

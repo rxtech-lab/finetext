@@ -8,6 +8,7 @@ enum StarterFlows {
   @MainActor static func populateDemo(in context: ModelContext) {
     seedIfNeeded(in: context)
     PerformanceTrackingService.seedDemoDataIfNeeded(in: context)
+    PostReportWriter.seedDemo(in: context)
     let accounts = (try? context.fetch(FetchDescriptor<PublishingAccount>())) ?? []
     let workflows = (try? context.fetch(FetchDescriptor<Workflow>())) ?? []
     let starter = workflows.first { $0.name == "Multilingual Launch" }

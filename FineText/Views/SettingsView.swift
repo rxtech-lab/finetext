@@ -26,6 +26,7 @@ struct SettingsView: View {
 
 struct GeneralSettingsView: View {
   @Environment(AppUpdater.self) private var updater
+  @Environment(Preferences.self) private var preferences
   @AppStorage(DefaultsKey.maxParallelSteps, store: DefaultsKey.store)
   private var maxParallelSteps = DefaultsKey.defaultMaxParallelSteps
   @AppStorage(DefaultsKey.analyticsEnabled) private var analyticsEnabled = true
@@ -47,6 +48,11 @@ struct GeneralSettingsView: View {
           LabeledContent(LocalizableKey.maxParallelSteps.string, value: maxParallelSteps.formatted())
         }
         Text(LocalizableKey.parallelStepsHint.string).font(.caption).foregroundStyle(.secondary)
+      }
+      Section(LocalizableKey.defaultAgents.string) {
+        agentPicker(LocalizableKey.flowStepAgent.string, for: .flowStep)
+        agentPicker(LocalizableKey.reportAgent.string, for: .report)
+        Text(LocalizableKey.defaultAgentsHint.string).font(.caption).foregroundStyle(.secondary)
       }
       Section("Film Studio") {
         LabeledContent("Command-line tools") {
@@ -70,6 +76,14 @@ struct GeneralSettingsView: View {
       }
     }
     .formStyle(.grouped)
+  }
+
+  private func agentPicker(_ title: String, for task: Preferences.AgentTask) -> some View {
+    StepModelPicker(kind: .text, purpose: .rewrite, selected: preferences.defaultAgent(task), inline: true, label: title,
+                    defaultTitle: LocalizableKey.lastRewriteModel.string, showsStepDefault: false) {
+      preferences.setDefaultAgent($0, for: task)
+      Haptics.success()
+    }
   }
 }
 

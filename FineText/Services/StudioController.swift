@@ -31,8 +31,7 @@ extension Workspace {
   let insights = InsightDashboardStore()
   /// Text for the agent's composer, handed over by another page.
   var agentPrompt: String?
-  /// Opens Reports the next time Insights is on screen.
-  var showsInsightReports = false
+  let postReports = PostReportStore()
 
   private var selections = StudioDraftSelections()
   var selectedDestination: StudioDestination = .insights {
@@ -87,7 +86,6 @@ extension Workspace {
   private(set) var accounts: [PublishingAccount] = []
   private(set) var attempts: [PublicationAttempt] = []
   private(set) var publishedPosts: [PublishedPost] = []
-  private(set) var insightReports: [InsightReport] = []
   private(set) var researchReferences: [ResearchReference] = []
 
   init(
@@ -165,7 +163,7 @@ extension Workspace {
           filmStudioDocumentID: nil, filmStudioAssetID: nil)
         return StepExecutionOutput(text: input.upstreamText, mediaAssets: [payload])
       }
-      guard let model = step.modelRef ?? self.preferences.lastModel(.rewrite) else {
+      guard let model = step.modelRef ?? self.preferences.agent(for: .flowStep) else {
         throw WorkflowEngineError.modelUnavailable("Video refinement")
       }
       let revised = try await self.refineMotion(asset, instructions: changes, model: model)
@@ -218,7 +216,6 @@ extension Workspace {
     accounts = (try? StudioPersistence.accounts(in: context, session: .current)) ?? []
     attempts = (try? context.fetch(FetchDescriptor<PublicationAttempt>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
     publishedPosts = (try? StudioPersistence.posts(in: context, session: .current)) ?? []
-    insightReports = (try? context.fetch(FetchDescriptor<InsightReport>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
     researchReferences = (try? context.fetch(FetchDescriptor<ResearchReference>(sortBy: [SortDescriptor(\.createdAt, order: .forward)]))) ?? []
   }
 
@@ -998,8 +995,13 @@ extension Workspace {
     return publishedPosts.filter { $0.draftID == id }
   }
 
-  var analyticsReports: [InsightReport] {
-    insightReports.filter { $0.draftID == selections.analyticsDraftID }
+  /// The report agent from Settings. Nil when it can't run.
+  var reportAuthor: PostReportStore.Author? {
+    if FineTextSession.current == .demo { return PostReportWriter.demoAuthor }
+    guard let agent = preferences.agent(for: .report), workspace.providers.isAvailable(agent) else { return nil }
+    return .init(name: workspace.providers.displayName(agent), isLocal: agent.isLocal) { [workspace] prompt, onDelta in
+      try await Self.runTextGeneration(workspace: workspace, prompt: prompt, modelRef: agent, onText: onDelta).text
+    }
   }
 
   func deletePublishedPost(_ post: PublishedPost) async -> Bool {
@@ -1008,6 +1010,8 @@ extension Workspace {
       // Preserve unrelated edits before starting the deletion transaction.
       try context.save()
       try context.transaction {
+        let id = post.id
+        for report in try context.fetch(FetchDescriptor<InsightReport>(predicate: #Predicate { $0.postID == id })) { context.delete(report) }
         context.delete(post)
       }
       reloadAll()
@@ -1023,6 +1027,9 @@ extension Workspace {
     showOverlay("Refreshing analytics snapshots…", symbol: "arrow.clockwise", isWorking: true)
     let count = await performanceService.refreshDuePosts(posts: analyticsPosts, accounts: accounts, manual: manual)
     reloadAll()
+    // The post on screen gets its report first.
+    let refreshed = performanceService.refreshedPosts
+    writeReports(for: refreshed.filter { $0.id == selectedPublishedPostID } + refreshed.filter { $0.id != selectedPublishedPostID })
     if let error = performanceService.lastError {
       showOverlay("Refreshed \(count). \(error)", symbol: "exclamationmark.triangle", isError: true)
       return
@@ -1031,34 +1038,28 @@ extension Workspace {
     showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")", symbol: "checkmark.circle")
   }
 
-  func setTrackingPaused(_ paused: Bool, for post: PublishedPost) async {
-    do {
-      if paused { try await PerformanceTrackingService.stop(post) }
-      try performanceService.setTrackingPaused(paused, for: post)
-      showOverlay(paused ? "Tracking paused" : "Tracking resumed", symbol: paused ? "pause.circle" : "play.circle")
-    } catch {
-      showOverlay("Couldn’t update tracking: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
-    }
-  }
-
   // MARK: - Provider bridge
 
   static func runTextGeneration(
     workspace: Workspace,
     prompt: String,
-    modelRef: ModelRef?
+    modelRef: ModelRef?,
+    onText: @escaping @MainActor @Sendable (String) -> Void = { _ in }
   ) async throws -> (text: String, modelID: String?, costUSD: Double?) {
     let providers = workspace.providers
-    let preferred = modelRef ?? workspace.preferences.lastModel(.rewrite)
-    guard let resolved = preferred, providers.isAvailable(resolved) else {
-      if let modelRef { throw WorkflowEngineError.modelUnavailable(modelRef.modelID) }
+    let chosen = modelRef ?? workspace.preferences.defaultAgent(.flowStep)
+    guard let resolved = chosen ?? workspace.preferences.lastModel(.rewrite), providers.isAvailable(resolved) else {
+      if let modelRef = chosen { throw WorkflowEngineError.modelUnavailable(modelRef.modelID) }
       return ("", nil, nil)
     }
     let messages = [ChatMessage(role: "user", content: prompt)]
     // Show the exchange live in the step inspector.
     let activity = AgentActivity.shared
     let reply = activity.request(prompt, model: resolved.modelID)
-    let onDelta: @MainActor @Sendable (String) -> Void = { activity.stream($0, into: reply) }
+    let onDelta: @MainActor @Sendable (String) -> Void = {
+      activity.stream($0, into: reply)
+      onText($0)
+    }
     do {
       let text: String
       var cost: Double?

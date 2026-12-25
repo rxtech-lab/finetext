@@ -30,6 +30,8 @@ enum PostServer {
     let snapshots: [Observation]?
     let remaining: Int
     let expiresAt: Double?
+    /// When the server refreshes the post next. Nil without a schedule.
+    let nextRefreshAt: Double?
   }
 
   struct Pack: Decodable, Identifiable, Sendable {

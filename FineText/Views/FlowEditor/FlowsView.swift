@@ -2627,6 +2627,8 @@ struct StepModelPicker: View {
   var inline = false
   var label: String?
   var defaultTitle = "Automatic"
+  /// Off where the picker sets the default itself, or needs a model.
+  var showsStepDefault = true
   var agentChooses = false
   var onAuto: (() -> Void)?
   let onPick: (ModelRef?) -> Void
@@ -2653,7 +2655,8 @@ struct StepModelPicker: View {
   }
 
   private var menu: some View {
-    let fallback = onAuto == nil ? defaultTitle : "Last rewrite model"
+    let standard = showsStepDefault && kind == .text ? preferences.defaultAgent(.flowStep) : nil
+    let fallback = standard.map { "Default · \(providers.displayName($0))" } ?? (onAuto == nil ? defaultTitle : "Last rewrite model")
     let automatic = "Auto · Agent decides"
     return LazyPullDownMenu(title: agentChooses ? automatic : selected.map(providers.displayName) ?? fallback) {
       let menu = ModelMenuEntries(providers: providers, preferences: preferences, openSettings: openSettings)

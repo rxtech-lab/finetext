@@ -21,7 +21,7 @@ struct DraftMediaSheet: View {
   private typealias Engine = DraftMediaChoices.Engine
   private typealias Length = DraftMediaChoices.Length
   private var options: DraftVideoOptions { choices.options }
-  private var selectedDesigner: ModelRef? { choices.designModel ?? studio.workspace.preferences.lastModel(.rewrite) }
+  private var selectedDesigner: ModelRef? { choices.designModel ?? studio.workspace.preferences.agent(for: .flowStep) }
   private var needsSound: Bool { options.narration || options.music }
   @State private var catalogError: String?
   @State private var refresh = 0
@@ -66,7 +66,7 @@ struct DraftMediaSheet: View {
     }
   }
   private var timingModel: ModelRef? {
-    options.timingModel ?? studio.workspace.preferences.lastModel(.rewrite)
+    options.timingModel ?? studio.workspace.preferences.agent(for: .flowStep)
   }
   private var canGenerate: Bool {
     guard !prompt.trimmed.isEmpty else { return false }

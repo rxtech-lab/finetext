@@ -142,12 +142,15 @@ private struct AccountDetail: View {
 struct PublishedList: View {
   @Environment(\.modelContext) private var context
   @Environment(Feedback.self) private var feedback
+  @Environment(MobileStudio.self) private var studio
   @Query(sort: \PublishedPost.publishedAt, order: .reverse) private var posts: [PublishedPost]
   @Query private var accounts: [PublishingAccount]
   @State private var search = ""
   @State private var addingLink = false
+  @State private var showsSettings = false
   @State private var refreshRequest = RefreshConfirmation()
   @State private var recording: PublishedPost?
+  @State private var editingPost: PublishedPost?
 
   var body: some View {
     List(posts.filter { search.isEmpty || $0.caption.localizedStandardContains(search) ||
@@ -174,30 +177,24 @@ struct PublishedList: View {
               Button("Record \(metric.displayName)", systemImage: "plus") { recording = post }
             }
           } else {
-            Section {
-              LabeledContent("Access", value: post.analyticsState.displayName)
-              if let snapshot = post.latestSnapshot {
+            let account = accounts.first { $0.id == post.accountID && $0.platform == post.platform }
+            Section("Tracking") {
+              PostTrackingCard(post: post, account: account, onChooseAccount: { editingPost = post }, onReconnect: { studio.destination = .accounts })
+            }
+            if let snapshot = post.latestSnapshot {
+              Section("Numbers") {
                 ForEach(MetricKey.nativeKeys(for: post.platform)) { key in
                   LabeledContent(key.displayName, value: snapshot.formattedValue(for: key))
                 }
               }
-              if let account = accounts.first(where: { $0.id == post.accountID }) {
-                ServerTrackingButton(post: post, account: account)
-              }
-              if post.canPauseTracking {
-                let paused = post.isTrackingPaused
-                Button(paused ? "Resume Tracking" : "Pause Tracking", systemImage: paused ? "play" : "pause") {
-                  Task { await setTrackingPaused(!paused, for: post) }
-                }
-                .accessibilityIdentifier("published.tracking")
-              }
-            } header: {
-              Text("Analytics")
-            } footer: {
-              if post.isTrackingPaused { Text(post.trackingPauseReason) }
             }
           }
+          if !post.platform.isEmail {
+            Section { PostReportSection(post: post) { showsSettings = true } }
+          }
         }
+        .buttonStyle(.borderless)
+        .sheet(isPresented: $showsSettings) { MobileSettings() }
         .navigationTitle(post.platform.displayName)
         .sheet(item: $recording) { item in
           RecordAudienceSheet(post: item) { feedback.show("Count saved") }
@@ -207,13 +204,22 @@ struct PublishedList: View {
         VStack(alignment: .leading, spacing: 5) {
           Label(post.accountHandle, systemImage: post.platform.symbolName).font(.headline)
           Text(post.title.isEmpty ? post.caption : post.title).lineLimit(2)
-          HStack(spacing: 4) {
-            Text(post.publishedAt, style: .date)
-            if post.isTrackingPaused { Text("· Paused") }
-          }.font(.caption).foregroundStyle(.secondary)
+          Text(post.publishedAt, style: .date).font(.caption).foregroundStyle(.secondary)
+          if let status = post.trackingStatus(account: accounts.first { $0.id == post.accountID && $0.platform == post.platform }) {
+            PostTrackingLabel(status: status)
+          }
         }.padding(.vertical, 4)
       }
       .accessibilityIdentifier("published.post.\(post.remotePostID)")
+      .contextMenu {
+        if post.canEditTrackingAccount {
+          Button("Edit…", systemImage: "pencil") { editingPost = post }
+        }
+      }
+    }
+    .sensoryFeedback(.selection, trigger: editingPost?.id)
+    .sheet(item: $editingPost) { post in
+      EditPublishedPostSheet(post: post) { feedback.show("Analytics account updated") }
     }
     .toolbar {
       TopUpButton()
@@ -238,22 +244,13 @@ struct PublishedList: View {
           Task {
             let service = PerformanceTrackingService(context: context)
             let count = await service.refreshDuePosts(posts: posts, accounts: accounts, manual: true)
+            studio.writeReports(for: service.refreshedPosts)
             if let error = service.lastError { feedback.show(error, error: true); return }
             let paused = posts.count(where: \.isTrackingPaused)
             feedback.show("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")")
           }
         }
       }
-    }
-  }
-
-  private func setTrackingPaused(_ paused: Bool, for post: PublishedPost) async {
-    do {
-      if paused { try await PerformanceTrackingService.stop(post) }
-      try PerformanceTrackingService(context: context).setTrackingPaused(paused, for: post)
-      feedback.show(paused ? "Tracking paused" : "Tracking resumed", symbol: paused ? "pause.circle.fill" : "play.circle.fill")
-    } catch {
-      feedback.show(error.localizedDescription, error: true)
     }
   }
 }

@@ -137,7 +137,7 @@ extension StudioAgentTools {
     AnyAgentTool.dynamic(
       name: "analyze_posts",
       description: """
-      Compare published posts 24 hours after publishing and save the result to Reports in Insights. The question chooses the \
+      Compare published posts 24 hours after publishing and save the result with the reports in Published. The question chooses the \
       comparison: translation order, video or image, flow, or opening length (the default). Returns the groups, exclusions, \
       caveats and sometimes a suggested flow change. Use query_insights for anything else.
       """,
@@ -168,7 +168,7 @@ extension StudioAgentTools {
       "groups": report.comparisons.map { ["name": $0.groupName, "posts": $0.postCount, "metric": $0.metricLabel, "value": $0.formattedValue] as [String: Any] },
       "comparable_posts": report.comparablePostCount,
       "excluded": report.exclusionReasons.map { "\($0.count) \($0.reason)" },
-      "caveat": report.caveatText, "saved_to": "Insights > Reports",
+      "caveat": report.caveatText, "saved_to": "Published > Reports",
     ]
     if report.hasSuggestedRevision {
       payload["suggested_flow_change"] = [

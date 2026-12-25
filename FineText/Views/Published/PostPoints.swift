@@ -136,107 +136,18 @@ private struct PostPointsSheet: View {
     defer { busy = false }
     do {
       let url = try await PostServer.checkout(pack.id)
-      openURL(url) { opened in if !opened { failure = "Unable to open checkout." } }
+      if !(await openCheckoutURL(url, using: openURL.callAsFunction)) {
+        failure = "Unable to open checkout."
+      }
     } catch { failure = error.localizedDescription }
   }
 }
 
-struct ServerTrackingButton: View {
-  let post: PublishedPost
-  let account: PublishingAccount
-  @State private var showing = false
-
-  var body: some View {
-    if !account.isSimulated && account.analyticsPermission.canCollectAnalytics && post.canPauseTracking {
-      Button("Server Tracking", systemImage: "clock.arrow.circlepath") { showing = true }
-        .sensoryFeedback(.selection, trigger: showing)
-        .sheet(isPresented: $showing) { TrackingSheet(post: post, account: account) }
-        .task(id: post.id) { _ = try? await PerformanceTrackingService.sync(post) }
-    }
-  }
-}
-
-private struct TrackingSheet: View {
-  let post: PublishedPost
-  let account: PublishingAccount
-  @Environment(\.dismiss) private var dismiss
-  @State private var history: PostServer.History?
-  @State private var price: Int?
-  @State private var busy = false
-  @State private var failure: String?
-  @State private var count = 4
-  @State private var confirming = false
-
-  var body: some View {
-    NavigationStack {
-      Form {
-        Section("Post") {
-          Text(post.title).lineLimit(2)
-          LabeledContent(account.platform.displayName, value: account.handle)
-        }
-        if let history, history.remaining > 0 {
-          Section("Scheduled refreshes") {
-            LabeledContent("Remaining", value: String(history.remaining))
-            if let expiry = history.expiresAt {
-              LabeledContent("Ends by", value: Date(timeIntervalSince1970: expiry).formatted())
-            }
-            Button("Stop Schedule", role: .destructive) { Task { await update(stop: true) } }
-          }
-        } else if let price, history != nil {
-          Section {
-            Stepper("Up to \(count) refreshes", value: $count, in: 1...12)
-            LabeledContent("Maximum cost", value: "\(count * price) points")
-            Button("Schedule Refreshes") { confirming = true }
-              .disabled(post.isTrackingPaused || account.isBudgetExhausted)
-          } header: { Text("Every six hours") } footer: {
-            Text(post.isTrackingPaused ? "Resume tracking before scheduling." : "FineText uses your connected account until the schedule ends or you disconnect. Refreshes run while the app is closed. Each successful refresh costs \(price) \(price == 1 ? "point" : "points").")
-          }
-        }
-      }
-      .formStyle(.grouped)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .navigationTitle("Server Tracking")
-      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-      .disabled(busy)
-      .interactiveDismissDisabled(busy)
-      .overlay { if busy { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
-      .confirmationDialog("Schedule up to \(count) paid refreshes?", isPresented: $confirming, titleVisibility: .visible) {
-        Button("Schedule") { Task { await update(stop: false) } }
-      }
-      .alert("Tracking unavailable", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-        Button("OK", role: .cancel) {}
-      } message: { Text(failure ?? "") }
-    }
-    #if os(macOS)
-    .frame(width: 470, height: 440)
-    #endif
-    .sensoryFeedback(.selection, trigger: count)
-    .sensoryFeedback(.success, trigger: history?.remaining) { old, new in old != nil && old != new }
-    .task {
-      busy = true
-      defer { busy = false }
-      do {
-        history = try await PerformanceTrackingService.sync(post, force: true)
-        if history?.remaining == 0 { price = try await PostServer.prices()["analytics"] }
-      } catch { failure = error.localizedDescription }
-    }
-  }
-
-  private func update(stop: Bool) async {
-    busy = true
-    defer { busy = false }
-    do {
-      if stop {
-        try await PerformanceTrackingService.stop(post)
-        dismiss()
-      } else {
-        guard let price else { return }
-        try PerformanceTrackingService.registerOwner(post)
-        history = try await PostServer.observe(postID: post.id, remoteID: post.remotePostID, publishedAt: post.publishedAt,
-          account: PublishingAccountSnapshot(account), schedule: count, sixHourly: true, expectedPrice: price,
-          deadline: post.trackingPausedByUser == nil ? post.publishedAt.addingTimeInterval(PublishedPost.trackingPeriod) : nil)
-      }
-    } catch { failure = error.localizedDescription }
+// AppKit can deliver SwiftUI's openURL completion on a background queue.
+@MainActor
+func openCheckoutURL(_ url: URL, using open: (URL, @escaping @Sendable (Bool) -> Void) -> Void) async -> Bool {
+  await withCheckedContinuation { continuation in
+    open(url) { accepted in continuation.resume(returning: accepted) }
   }
 }
 
@@ -286,6 +197,8 @@ extension View {
       set: { if !$0 { request.prompt = nil } }), titleVisibility: .visible) {
         Button("Refresh") { request.action?(); request.action = nil }
         Button("Cancel", role: .cancel) { request.action = nil }
+    } message: {
+      Text("Your report agent then writes a new report for each refreshed post.")
     }
     .alert("Couldn’t load prices", isPresented: Binding(get: { request.failure != nil },
       set: { if !$0 { request.failure = nil } })) { Button("OK") {} } message: { Text(request.failure ?? "") }

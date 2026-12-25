@@ -1,0 +1,141 @@
+import Foundation
+import SwiftData
+
+extension StudioWorkflowTests {
+  @MainActor static func verifyPostReports(posts: [PublishedPost], in context: ModelContext) async throws {
+    let data = InsightDataset(posts)
+    let post = posts.first { $0.title == "Reusable multilingual flows" }!
+    let facts = PostReportFacts(postID: post.id, data: data)!
+    precondition(facts.values["latest.impressions"]?.numberValue == 7150)
+    precondition(facts.values["trend.impressions"]?.arrayValue?.count == 6)
+    precondition(facts.comparedPostIDs.count > 5 && !facts.comparedPostIDs.contains(post.id))
+    precondition(facts.values["ranking.likes"]!.arrayValue!.contains { $0["label"]?.stringValue == "This post" })
+    precondition(facts.values["latest.saves"] == nil, "An unavailable number must not look like zero")
+    let unmeasured = posts.first { $0.title == "Quick release tip #1" }!
+    precondition(PostReportFacts(postID: unmeasured.id, data: data) == nil)
+
+    let demoReply = PostReportWriter.demoReply(names: Set(facts.values.keys))
+    let content = try PostReportWriter.read("Here it is:\n```json\n\(demoReply)\n```", facts: facts)
+    precondition(content.spec.elements["seen"]?.props["value"]?.numberValue == 7150)
+    precondition(content.spec.elements["growth"]?.props["items"] == facts.values["trend.impressions"])
+    func reply(_ element: String) -> String {
+      #"{"headline":"H","summary":"S","spec":{"root":"r","elements":{"r":{"type":"Stack","children":["a","c"]},"a":\#(element),"c":{"type":"LineChart","props":{"items":{"$data":"trend.likes"}}}}}}"#
+    }
+    _ = try PostReportWriter.read(reply(#"{"type":"Text","props":{"text":"Fine"}}"#), facts: facts)
+    for bad in [
+      "Sorry, no.",
+      reply(#"{"type":"Stat","props":{"label":"Seen","value":9000}}"#),
+      reply(#"{"type":"Stat","props":{"label":"Seen","value":{"$data":"latest.followers"}}}"#),
+      reply(#"{"type":"Stat","props":{"label":"Seen","value":{"$data":"trend.likes"}}}"#),
+      reply(#"{"type":"BarChart","props":{"items":[{"label":"X","value":1}]}}"#),
+      reply(#"{"type":"Text","props":{"text":{"$data":"latest.likes"}}}"#),
+      reply(#"{"type":"Image","props":{"url":"https://example.com/a.png"}}"#),
+    ] {
+      do {
+        _ = try PostReportWriter.read(bad, facts: facts)
+        preconditionFailure("Invalid report accepted: \(bad)")
+      } catch { precondition(!error.localizedDescription.isEmpty) }
+    }
+
+    // Every prefix of a reply can be shown, only ever adds to what was there, and ends as the finished report.
+    var drafts: [PostReportWriter.Draft] = []
+    for end in demoReply.indices {
+      if let draft = PostReportWriter.draft(String(demoReply[...end]), facts: facts) { drafts.append(draft) }
+      else { precondition(drafts.isEmpty, "A draft must not disappear") }
+    }
+    for (a, b) in zip(drafts, drafts.dropFirst()) {
+      precondition(b.headline.hasPrefix(a.headline) && b.summary.hasPrefix(a.summary))
+      precondition(Set(a.spec?.elements.keys.map(\.self) ?? []).isSubset(of: b.spec?.elements.keys.map(\.self) ?? []))
+      try b.spec?.validate()
+    }
+    precondition(drafts.first!.headline == "H" && drafts.last!.spec == content.spec)
+    precondition(drafts.contains { ($0.spec?.elements.count ?? 0) > 2 && $0.spec!.elements.count < content.spec.elements.count })
+    precondition(PartialJSON.value(in: #"{"a":"x\u00"#)?["a"]?.stringValue == "x")
+    precondition(PartialJSON.value(in: #"{"a":[1,{"b":"#)?["a"]?.arrayValue?.count == 2)
+    precondition(PartialJSON.value(in: "Thinking") == nil)
+    // A draft follows the same rules, and a loop in the tree can't hang it.
+    let typed = PostReportWriter.draft(reply(#"{"type":"Stat","props":{"label":"Seen","value":9000}}"#), facts: facts)
+    precondition(typed?.spec?.elements["a"] == nil && typed?.spec?.elements["c"] != nil)
+    let looped = PostReportWriter.draft(#"{"headline":"H","spec":{"root":"r","elements":{"r":{"type":"Stack","children":["t","r"]},"t":{"type":"Text","props":{"text":"T"},"children":["r"]}}}}"#, facts: facts)
+    precondition(looped?.spec?.elements["r"]?.children == ["t"])
+
+    // A rejected reply is corrected once, and the saved report keeps its numbers.
+    let store = PostReportStore()
+    var prompts: [String] = []
+    var streamed = false
+    func run(_ posts: [PublishedPost], asked: Bool = true, _ generate: @escaping PostReportWriter.Generate) async -> PostReportStore.Outcome {
+      await withCheckedContinuation { done in
+        store.write(posts, among: { allPosts }, by: .init(name: "Test agent", isLocal: true, generate: generate), in: context, asked: asked) { done.resume(returning: $0) }
+      }
+    }
+    let allPosts = posts
+    let outcome = await run([post]) { prompt, onDelta in
+      prompts.append(prompt)
+      guard prompts.count > 1 else { return "nothing" }
+      onDelta(demoReply)
+      if case .writing(let draft?) = store.phase(post.id) { streamed = draft.spec == content.spec }
+      return demoReply
+    }
+    precondition(outcome == .finished(count: 1) && prompts.count == 2 && prompts[1].contains("previous reply couldn't be used"))
+    precondition(streamed && store.phase(post.id) == nil)
+    precondition(prompts[0].contains(post.caption))
+
+    // Refreshing many posts writes one report at a time and leaves out posts without numbers. A failure stops the rest.
+    let others = posts.filter { $0.platform == .x && $0.latestSnapshot != nil && $0.id != post.id }.prefix(3)
+    var running = 0
+    let batch = await run([unmeasured] + others, asked: false) { _, _ in
+      running += 1
+      precondition(running == 1 && others.contains { store.phase($0.id) == .writing(nil) })
+      try await Task.sleep(for: .milliseconds(5))
+      running -= 1
+      return demoReply
+    }
+    precondition(batch == .finished(count: 3))
+    var calls = 0
+    let failed = await run(Array(others), asked: false) { _, _ in
+      calls += 1
+      throw PostReportWriter.Invalid(message: "Signed out")
+    }
+    precondition(failed == .failed("Signed out") && calls == 1 && others.allSatisfy { store.phase($0.id) == nil })
+    let saved = try ModelContext(context.container).fetch(FetchDescriptor<InsightReport>()).first { $0.postID == post.id }!
+    precondition(saved.modelName == "Test agent" && saved.dashboard?.spec == content.spec)
+    // Reports from earlier versions have no visuals.
+    let old = try JSONDecoder().decode(InsightDashboard.self, from: Data(#"{"title":"T","answer":"A"}"#.utf8))
+    precondition(old.spec == nil && old.answer == "A")
+    print("PASS: post reports stream, chart only measured numbers, retry once, queue after a refresh and are saved with their visuals")
+  }
+
+  @MainActor static func verifyTrackingStatus(in directory: URL) async throws {
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "tracking-status.store")).container
+    let context = store.mainContext
+    let account = PublishingAccount(platform: .x, handle: "@demo", displayName: "Demo", isSimulated: true)
+    let post = PublishedPost(platform: .x, accountID: account.id, accountHandle: "@demo", title: "Old", caption: "",
+                             publishedURL: "https://x.com/demo/status/9", remotePostID: "9", publishedAt: .now.addingTimeInterval(-30 * 86400))
+    context.insert(account)
+    context.insert(post)
+    let service = PerformanceTrackingService(context: context)
+    precondition(post.trackingStatus(account: account) == .off && post.trackingStatus(account: nil) == .chooseAccount)
+    try await service.startTracking(post, account: account)
+    guard case .on(let next) = post.trackingStatus(account: account) else { preconditionFailure("Starting must turn tracking on") }
+    precondition(next > .now && PublishedPost.TrackingStatus.on(next: next).label().hasPrefix("Next refresh in"))
+    precondition(PublishedPost.TrackingStatus.on(next: .now).label() == "Refreshing soon")
+    try service.setTrackingPaused(true, for: post)
+    precondition(post.trackingStatus(account: account) == .off)
+    post.analyticsState = .reconnectRequired
+    precondition(post.trackingStatus(account: account) == .reconnect)
+    print("PASS: tracking starts, shows the next refresh and stops")
+  }
+
+  @MainActor static func verifyDefaultAgents() {
+    let preferences = Preferences()
+    let last = ModelRef(providerID: UUID(), modelID: "last"), chosen = ModelRef(providerID: UUID(), modelID: "chosen")
+    preferences.remember(last, for: .rewrite)
+    precondition(preferences.agent(for: .report) == last && preferences.agent(for: .flowStep) == last)
+    preferences.setDefaultAgent(chosen, for: .flowStep)
+    precondition(preferences.agent(for: .flowStep) == chosen && preferences.agent(for: .report) == last)
+    precondition(Preferences().defaultAgent(.flowStep) == chosen, "The choice must be saved")
+    preferences.setDefaultAgent(nil, for: .flowStep)
+    precondition(preferences.defaultAgent(.flowStep) == nil && preferences.agent(for: .flowStep) == last)
+    print("PASS: default agents for flow steps and reports")
+  }
+}

@@ -197,6 +197,11 @@ enum LocalizableKey: String, CaseIterable, Sendable {
   case flows
   case maxParallelSteps
   case parallelStepsHint
+  case defaultAgents
+  case flowStepAgent
+  case reportAgent
+  case lastRewriteModel
+  case defaultAgentsHint
   case updates
   case automaticallyCheckForUpdates
   case version

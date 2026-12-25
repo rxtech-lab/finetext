@@ -1,6 +1,90 @@
 import SwiftData
 import SwiftUI
 
+struct EditPublishedPostSheet: View {
+  let post: PublishedPost
+  let onSave: () -> Void
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.modelContext) private var context
+  @Query(sort: \PublishingAccount.connectedAt) private var accounts: [PublishingAccount]
+  @State private var selectedID: UUID?
+  @State private var saving = false
+  @State private var failure: String?
+
+  private var eligible: [PublishingAccount] { accounts.filter { post.acceptsTrackingAccount($0) } }
+  private var selected: PublishingAccount? { eligible.first { $0.id == selectedID } }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          Label(post.platform.displayName, systemImage: post.platform.symbolName).font(.headline)
+          Text(post.title.isEmpty ? post.caption : post.title).lineLimit(2)
+          LabeledContent("Published", value: post.publishedAt.formatted(date: .abbreviated, time: .shortened))
+        }
+        Section {
+          if post.accountID != nil && !eligible.contains(where: { $0.id == post.accountID }) {
+            Label("\(post.accountHandle) is unavailable for analytics.", systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.secondary)
+          }
+          Picker("Account", selection: $selectedID) {
+            Text("Choose Account").tag(UUID?.none)
+            ForEach(eligible) { account in
+              Text(account.accountLabel).tag(Optional(account.id))
+            }
+          }
+          .disabled(eligible.isEmpty)
+          .accessibilityIdentifier("published.edit.account")
+        } header: {
+          Text("Analytics")
+        } footer: {
+          if eligible.isEmpty {
+            Text("Connect a \(post.platform.displayName) account with analytics access in Accounts, then edit this post again.")
+          } else {
+            Text("Choose the account that published this post. Changing accounts keeps your history and stops any scheduled refreshes.")
+          }
+        }
+      }
+      .formStyle(.grouped)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .navigationTitle("Edit Published Post")
+      #if os(iOS)
+      .navigationBarTitleDisplayMode(.inline)
+      #endif
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            guard let selected else { return }
+            saving = true
+            Task {
+              defer { saving = false }
+              do {
+                try await PerformanceTrackingService(context: context).changeTrackingAccount(for: post, to: selected)
+                dismiss()
+                onSave()
+              } catch { failure = error.localizedDescription }
+            }
+          }
+          .disabled(selected == nil || selectedID == post.accountID)
+        }
+      }
+      .disabled(saving)
+      .interactiveDismissDisabled(saving)
+      .overlay { if saving { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
+      .alert("Couldn’t change account", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        Button("OK", role: .cancel) {}
+      } message: { Text(failure ?? "") }
+    }
+    #if os(macOS)
+    .frame(width: 480, height: 390)
+    #endif
+    .onAppear { selectedID = eligible.first { $0.id == post.accountID }?.id }
+    .sensoryFeedback(.selection, trigger: selectedID)
+    .sensoryFeedback(.error, trigger: failure) { _, new in new != nil }
+  }
+}
+
 /// Published starts at the draft list. Composer already knows the draft and post.
 struct PublishedLinkSheet: View {
   var source: PlatformComposition?

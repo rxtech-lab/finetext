@@ -55,7 +55,7 @@ struct DraftRefinementSheet: View {
           .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
           .focused($editing).accessibilityLabel("Refinement instructions")
         StepModelPicker(kind: motion ? .text : .image, purpose: motion ? .rewrite : .image,
-                        selected: model, inline: true, defaultTitle: "Choose model") { model = $0 }
+                        selected: model, inline: true, defaultTitle: "Choose model", showsStepDefault: false) { model = $0 }
         if motion {
           FilmStudioInstallButton()
           Text("Edits the animation and keeps its timing and sound.").foregroundStyle(.secondary)
