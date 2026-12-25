@@ -381,7 +381,7 @@ enum PostContentTests {
 
     // A post from before Compose Post steps has already been edited in Composer. Installing the
     // first Compose Post must not create an eighth post or overwrite those edits.
-    let secondFlow = Workflow(name: "Automatic post")
+    let secondFlow = Workflow(name: "Older post")
     let old = [source, split, movie]
     secondFlow.versions.append(WorkflowVersion(workflowID: secondFlow.id, versionNumber: 1, steps: old))
     context.insert(secondFlow)

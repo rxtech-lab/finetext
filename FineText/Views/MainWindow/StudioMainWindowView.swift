@@ -115,6 +115,7 @@ struct StudioMainWindowView: View {
     @Bindable var studio = studio
     return List(selection: $studio.selectedDestination) {
       Section("Workspace") {
+        sidebarItem(.insights)
         sidebarItem(.drafts, count: studio.drafts.count)
         sidebarItem(.flows, count: studio.activeWorkflows.count)
         sidebarItem(.mediaLibrary, count: studio.libraryAssets.count)
@@ -122,7 +123,6 @@ struct StudioMainWindowView: View {
       Section("Publishing") {
         sidebarItem(.composer, count: studio.compositions(for: studio.activeRun?.id).count)
         sidebarItem(.published, count: studio.analyticsPosts.count)
-        sidebarItem(.insights)
         HStack {
           sidebarItem(.accounts)
           if studio.accounts.contains(where: { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }) {

@@ -28,7 +28,7 @@ import SwiftData
     account: PublishingAccount?,
     manual: Bool = false
   ) async -> MetricSnapshot? {
-    guard post.modelContext != nil else { return nil }
+    guard post.modelContext != nil, post.manualAudienceMetric == nil, !post.isTrackingPaused else { return nil }
     let now = Date.now
     post.lastRefreshAttemptedAt = now
 
@@ -118,11 +118,21 @@ import SwiftData
     }
   }
 
+  /// Paused posts keep their history but collect nothing. A resumed post stays active until paused again.
+  func setTrackingPaused(_ paused: Bool, for post: PublishedPost) throws {
+    guard post.modelContext === context, post.canPauseTracking else { return }
+    try context.save()
+    try context.transaction {
+      post.trackingPausedByUser = paused
+      post.nextRefreshAt = nil
+    }
+  }
+
   /// Refreshes all due posts for eligible accounts while respecting request budgets and schedule intervals.
   func refreshDuePosts(posts: [PublishedPost], accounts: [PublishingAccount], manual: Bool = false) async -> Int {
     let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
     var refreshedCount = 0
-    for post in posts where post.modelContext != nil {
+    for post in posts where post.modelContext != nil && !post.isTrackingPaused {
       let account = post.accountID.flatMap { accountByID[$0] }
       if !manual {
         guard let account, account.canAutoRefreshAnalytics else { continue }
@@ -226,7 +236,7 @@ import SwiftData
         (1, 0.08, false),
         (6, 0.24, false),
         (24, 0.57, false),
-        (48, 0.0, sample.hasGap),
+        (48, 0.74, sample.hasGap),
         (72, 0.86, false),
         (96, 1.0, false),
       ]

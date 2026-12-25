@@ -28,10 +28,14 @@ extension Workspace {
   var draftMediaJobs: [DraftMediaJob] = []
   let publishingService: PublishingService
   let performanceService: PerformanceTrackingService
-  let insightsService: InsightsAgentService
+  let insights = InsightDashboardStore()
+  /// Text for the agent's composer, handed over by another page.
+  var agentPrompt: String?
+  /// Opens Reports the next time Insights is on screen.
+  var showsInsightReports = false
 
   private var selections = StudioDraftSelections()
-  var selectedDestination: StudioDestination = .drafts {
+  var selectedDestination: StudioDestination = .insights {
     didSet {
       switch selectedDestination {
       case .drafts:
@@ -146,7 +150,6 @@ extension Workspace {
     self.workflowEngine = WorkflowExecutionEngine(context: container.mainContext, executor: liveExecutor)
     self.publishingService = PublishingService(context: container.mainContext)
     self.performanceService = PerformanceTrackingService(context: container.mainContext)
-    self.insightsService = InsightsAgentService(context: container.mainContext)
 
     reloadAll()
 
@@ -1014,49 +1017,17 @@ extension Workspace {
     showOverlay("Refreshing analytics snapshots…", symbol: "arrow.clockwise", isWorking: true)
     let count = await performanceService.refreshDuePosts(posts: analyticsPosts, accounts: accounts, manual: manual)
     reloadAll()
-    showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")", symbol: "checkmark.circle")
+    let paused = analyticsPosts.count(where: \.isTrackingPaused)
+    showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")", symbol: "checkmark.circle")
   }
 
-  func runInsightQuery(
-    question: String,
-    platformFilter: PublishingPlatform?,
-    daysWindow: Int,
-    modelMode: InsightModelMode,
-    conversationID: UUID,
-    modelName: String,
-    generator: (@Sendable (String) async throws -> String)? = nil
-  ) async -> InsightReport {
-    showOverlay("Analyzing comparable posts…", symbol: "sparkles", isWorking: true)
-    let ws = workspace
-    let cloudGenerator: (@Sendable (String) async throws -> String)?
-    if let generator {
-      cloudGenerator = generator
-    } else if modelMode == .cloud {
-      cloudGenerator = { @Sendable prompt in
-        try await Self.runTextGeneration(workspace: ws, prompt: prompt, modelRef: nil).text
-      }
-    } else {
-      cloudGenerator = nil
+  func setTrackingPaused(_ paused: Bool, for post: PublishedPost) {
+    do {
+      try performanceService.setTrackingPaused(paused, for: post)
+      showOverlay(paused ? "Tracking paused" : "Tracking resumed", symbol: paused ? "pause.circle" : "play.circle")
+    } catch {
+      showOverlay("Couldn’t update tracking: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
     }
-    let report = await insightsService.analyze(
-      question: question,
-      posts: publishedPosts,
-      workflows: workflows,
-      draftID: selections.analyticsDraftID,
-      platformFilter: platformFilter,
-      daysWindow: daysWindow,
-      modelMode: modelMode,
-      modelName: modelName,
-      conversationID: conversationID,
-      history: analyticsReports.filter { ($0.conversationID ?? $0.id) == conversationID }
-        .prefix(4).reversed().map { "\($0.question) — \($0.dashboard?.answer ?? $0.findingHeadline)" }
-        .joined(separator: "\n"),
-      cloudSummaryGenerator: cloudGenerator
-    )
-    guard !Task.isCancelled else { clearOverlay(); return report }
-    reloadAll()
-    showOverlay("Insight report ready (\(report.comparablePostCount) comparable posts)", symbol: "sparkles")
-    return report
   }
 
   // MARK: - Provider bridge

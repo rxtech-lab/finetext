@@ -77,6 +77,8 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
   var lastRefreshAttemptedAt: Date?
   var lastRefreshSucceededAt: Date?
   var nextRefreshAt: Date?
+  /// Nil follows the 7-day limit. Pausing or resuming replaces it.
+  var trackingPausedByUser: Bool?
   @Relationship(deleteRule: .cascade, inverse: \MetricSnapshot.post) var snapshots: [MetricSnapshot] = []
 
   init(
@@ -137,6 +139,27 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
   var analyticsState: PostAnalyticsState {
     get { PostAnalyticsState(rawValue: analyticsStateRaw) ?? .unavailable }
     set { analyticsStateRaw = newValue.rawValue }
+  }
+
+  /// Account-free browser receipts can track a count without claiming API access.
+  var manualAudienceMetric: MetricKey? {
+    guard attemptID == nil, accountID == nil, !platform.isEmail, !publishedURL.isEmpty else { return nil }
+    return MetricKey.nativeKeys(for: platform).first ?? .views
+  }
+
+  static let trackingPeriod: TimeInterval = 7 * 86400
+
+  /// Browser receipts and emails have no automatic collection to pause.
+  var canPauseTracking: Bool {
+    manualAudienceMetric == nil && !platform.isEmail
+  }
+
+  var isTrackingPaused: Bool {
+    canPauseTracking && (trackingPausedByUser ?? (Date.now.timeIntervalSince(publishedAt) >= Self.trackingPeriod))
+  }
+
+  var trackingPauseReason: String {
+    trackingPausedByUser == true ? "Tracking paused" : "Tracking paused 7 days after publishing"
   }
 
   var sortedSnapshots: [MetricSnapshot] {

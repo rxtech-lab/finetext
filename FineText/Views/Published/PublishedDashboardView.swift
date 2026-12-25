@@ -2,7 +2,7 @@ import Charts
 import SwiftUI
 
 /// Section 6 Published dashboard with multi-axis filters, native platform KPIs (0 vs — vs Processing),
-/// Swift Charts time-series engagement curves preserving missed-observation gaps, and Agent Insights preview.
+/// Swift Charts time-series engagement curves preserving missed-observation gaps, and the latest report.
 struct PublishedDashboardView: View {
   @Environment(StudioController.self) private var studio
   @State private var platformFilter: PublishingPlatform? = nil
@@ -12,6 +12,8 @@ struct PublishedDashboardView: View {
   @State private var daysFilter: Int = 30
   @State private var selectedMetric: MetricKey = .impressions
   @State private var pendingDeletion: PublishedPost?
+  @State private var addingLink = false
+  @State private var recording: PublishedPost?
 
   private var availableFlows: [String] {
     ["All"] + Array(Set(studio.analyticsPosts.map(\.workflowName).filter { !$0.isEmpty })).sorted()
@@ -51,6 +53,35 @@ struct PublishedDashboardView: View {
           .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
       }
     }
+    .toolbar {
+      ToolbarItem(placement: .primaryAction) {
+        Button("Add Link", systemImage: "link.badge.plus") { addingLink = true }
+          .labelStyle(.titleAndIcon)
+          .help("Add a post published in your browser")
+      }
+    }
+    .sheet(isPresented: $addingLink) {
+      PublishedLinkSheet(draftID: studio.analyticsDraft?.id) { post in
+        studio.reloadAll()
+        if let current = studio.analyticsDraft, current.id != post.draftID {
+          studio.analyticsDraft = studio.drafts.first { $0.id == post.draftID }
+        }
+        if !filteredPosts.contains(where: { $0.id == post.id }) {
+          platformFilter = nil
+          flowFilter = "All"
+          languageFilter = "All"
+          mediaFilter = "All"
+          daysFilter = 3650
+        }
+        studio.selectedPublishedPostID = post.id
+        studio.showOverlay("Added to Published", symbol: "link.badge.plus")
+      }
+    }
+    .sheet(item: $recording) { post in
+      RecordAudienceSheet(post: post) {
+        studio.showOverlay("Count saved", symbol: "chart.line.uptrend.xyaxis")
+      }
+    }
     .onChange(of: studio.analyticsDraft?.id) {
       if !availableFlows.contains(flowFilter) { flowFilter = "All" }
       if !availableLanguages.contains(languageFilter) { languageFilter = "All" }
@@ -58,7 +89,7 @@ struct PublishedDashboardView: View {
     .onChange(of: selectedPost?.id, initial: true) {
       studio.selectedPublishedPostID = selectedPost?.id
       if let post = selectedPost {
-        let keys = MetricKey.nativeKeys(for: post.platform)
+        let keys = post.manualAudienceMetric.map { [$0] } ?? MetricKey.nativeKeys(for: post.platform)
         if !keys.contains(selectedMetric), let first = keys.first {
           selectedMetric = first
         }
@@ -70,7 +101,7 @@ struct PublishedDashboardView: View {
     HStack(spacing: 8) {
       Picker("Platform", selection: $platformFilter) {
         Text("All Platforms").tag(Optional<PublishingPlatform>.none)
-        ForEach(PublishingPlatform.socialPlatforms) { p in Text(p.displayName).tag(Optional(p)) }
+        ForEach(PublishingPlatform.socialPlatforms + [.custom]) { p in Text(p.displayName).tag(Optional(p)) }
       }
       .labelsHidden()
       .frame(width: 128)
@@ -85,7 +116,7 @@ struct PublishedDashboardView: View {
 
       Picker("Language", selection: $languageFilter) {
         ForEach(availableLanguages, id: \.self) { l in
-          Text(l == "All" ? "All Languages" : l.uppercased()).tag(l)
+          Text(l == "All" ? "All Languages" : l == "und" ? "Unknown" : l.uppercased()).tag(l)
         }
       }
       .labelsHidden()
@@ -147,7 +178,11 @@ struct PublishedDashboardView: View {
           .font(.callout.weight(.semibold))
           .lineLimit(1)
 
-        if post.analyticsState == .reconnectRequired {
+        if let key = post.manualAudienceMetric {
+          Text(post.latestSnapshot.map { "\($0.formattedValue(for: key)) \(key.displayName.lowercased())" } ?? "Manual tracking")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        } else if post.analyticsState == .reconnectRequired {
           HStack {
             Text("Access expired")
               .font(.caption2)
@@ -163,11 +198,11 @@ struct PublishedDashboardView: View {
             .foregroundStyle(.secondary)
         } else if let latest = post.latestSnapshot,
                   let primaryKey = MetricKey.nativeKeys(for: post.platform).first {
-          Text("\(latest.formattedValue(for: primaryKey)) \(primaryKey.displayName.lowercased())")
+          Text("\(latest.formattedValue(for: primaryKey)) \(primaryKey.displayName.lowercased())\(post.isTrackingPaused ? " · Paused" : "")")
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
         } else {
-          Text("Collecting snapshots…")
+          Text(post.isTrackingPaused ? "Tracking paused" : "Collecting snapshots…")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
@@ -178,6 +213,10 @@ struct PublishedDashboardView: View {
     .listStyle(.inset)
     .contextMenu(forSelectionType: UUID.self) { ids in
       if let post = filteredPosts.first(where: { ids.contains($0.id) }) {
+        if post.canPauseTracking {
+          trackingButton(for: post)
+          Divider()
+        }
         Button("Delete…", systemImage: "trash", role: .destructive) {
           pendingDeletion = post
         }
@@ -205,6 +244,13 @@ struct PublishedDashboardView: View {
     }
   }
 
+  private func trackingButton(for post: PublishedPost) -> some View {
+    let paused = post.isTrackingPaused
+    return Button(paused ? "Resume Tracking" : "Pause Tracking", systemImage: paused ? "play" : "pause") {
+      studio.setTrackingPaused(!paused, for: post)
+    }
+  }
+
   private func accountLabel(for post: PublishedPost) -> String {
     studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }?.accountLabel
       ?? post.accountHandle
@@ -213,7 +259,7 @@ struct PublishedDashboardView: View {
   @ViewBuilder
   private var postDetailColumn: some View {
     if let post = selectedPost {
-      let nativeKeys = MetricKey.nativeKeys(for: post.platform)
+      let nativeKeys = post.manualAudienceMetric.map { [$0] } ?? MetricKey.nativeKeys(for: post.platform)
       let latest = post.latestSnapshot
       let unavailableNames = nativeKeys.filter { latest?.value(for: $0) == nil }.map(\.displayName)
 
@@ -230,12 +276,18 @@ struct PublishedDashboardView: View {
                   .foregroundStyle(.secondary)
               }
               Text(accountLabel(for: post)).font(.callout.weight(.medium))
-              Text("\(post.workflowName) v\(post.workflowVersionNumber) · \(post.languageCode.uppercased()) · \(post.translationTiming.displayName) · \(post.mediaKindRaw.capitalized)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+              if post.runID == nil && post.workflowName == "Browser" {
+                Text("Published \(post.publishedAt.formatted())")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              } else {
+                Text("\(post.workflowName) v\(post.workflowVersionNumber) · \(post.languageCode.uppercased()) · \(post.translationTiming.displayName) · \(post.mediaKindRaw.capitalized)")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
             }
             Spacer()
-            if let url = URL(string: post.publishedURL), !post.publishedURL.isEmpty {
+            if let url = BrowserSharePlan.browserURL(post.publishedURL) {
               Link(destination: url) {
                 Label("Open Post", systemImage: "arrow.up.right.square")
               }
@@ -243,42 +295,56 @@ struct PublishedDashboardView: View {
             }
           }
 
-          // KPI Strip
-          HStack(spacing: 12) {
-            ForEach(nativeKeys) { key in
+          if let metric = post.manualAudienceMetric {
+            HStack {
               VStack(alignment: .leading, spacing: 4) {
-                Text(key.displayName)
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                if post.analyticsState == .reconnectRequired {
-                  Text("Reconnect")
-                    .font(.headline)
-                    .foregroundStyle(.orange)
-                } else if post.analyticsState == .unavailable || post.analyticsState == .revoked {
-                  Text("—")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                } else {
-                  Text(latest?.formattedValue(for: key) ?? "—")
-                    .font(.title3.weight(.semibold).monospacedDigit())
-                }
+                Text(metric.displayName).font(.callout).foregroundStyle(.secondary)
+                Text(latest?.formattedValue(for: metric) ?? "—").font(.title.bold().monospacedDigit())
               }
-              .padding(12)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-              .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5)))
+              Spacer()
+              Button("Record \(metric.displayName)", systemImage: "plus") { recording = post }
+                .buttonStyle(.borderedProminent)
             }
-          }
+            .padding(16)
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+          } else {
+            // KPI Strip
+            HStack(spacing: 12) {
+              ForEach(nativeKeys) { key in
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(key.displayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                  if post.analyticsState == .reconnectRequired {
+                    Text("Reconnect")
+                      .font(.headline)
+                      .foregroundStyle(.orange)
+                  } else if post.analyticsState == .unavailable || post.analyticsState == .revoked {
+                    Text("—")
+                      .font(.title3.weight(.semibold))
+                      .foregroundStyle(.secondary)
+                  } else {
+                    Text(latest?.formattedValue(for: key) ?? "—")
+                      .font(.title3.weight(.semibold).monospacedDigit())
+                  }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5)))
+              }
+            }
 
-          HStack {
-            Text("\(latest?.periodKind.displayName ?? "Cumulative totals")\(unavailableNames.isEmpty ? "" : " · \(unavailableNames.joined(separator: ", ")) unavailable")")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-            Spacer()
-            if post.remoteStatus == .deletedRemotely {
-              Label("Deleted remotely", systemImage: "trash.slash")
+            HStack {
+              Text("\(latest?.periodKind.displayName ?? "Cumulative totals")\(unavailableNames.isEmpty ? "" : " · \(unavailableNames.joined(separator: ", ")) unavailable")")
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(.secondary)
+              Spacer()
+              if post.remoteStatus == .deletedRemotely {
+                Label("Deleted remotely", systemImage: "trash.slash")
+                  .font(.caption)
+                  .foregroundStyle(.orange)
+              }
             }
           }
 
@@ -288,11 +354,13 @@ struct PublishedDashboardView: View {
               Text("\(selectedMetric.displayName) over time")
                 .font(.headline)
               Spacer()
-              Picker("Metric", selection: $selectedMetric) {
-                ForEach(nativeKeys) { k in Text(k.displayName).tag(k) }
+              if nativeKeys.count > 1 {
+                Picker("Metric", selection: $selectedMetric) {
+                  ForEach(nativeKeys) { k in Text(k.displayName).tag(k) }
+                }
+                .labelsHidden()
+                .frame(width: 150)
               }
-              .labelsHidden()
-              .frame(width: 150)
             }
 
             let segments = chartSegments(for: post, metric: selectedMetric)
@@ -345,52 +413,64 @@ struct PublishedDashboardView: View {
               .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
             }
 
-            HStack {
-              if let lastOK = post.lastRefreshSucceededAt {
-                Text("Last refreshed \(lastOK.formatted(.relative(presentation: .named)))")
-              } else {
-                Text("Not yet refreshed")
-              }
-              if let next = post.nextRefreshAt {
-                Text("· Next refresh \(next.formatted(.relative(presentation: .named)))")
-              }
-              Spacer()
-              Button("Refresh This Post") {
-                let acct = studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }
-                Task {
-                  let snapshot = await studio.performanceService.refresh(post: post, account: acct, manual: true)
-                  studio.reloadAll()
-                  guard post.modelContext != nil else { return }
-                  guard snapshot != nil else {
-                    studio.showOverlay("Couldn’t refresh this post. Check its original account and analytics access.", symbol: "exclamationmark.triangle", isError: true)
-                    return
-                  }
-                  studio.showOverlay("Captured new local snapshot for \(post.title)", symbol: "chart.line.uptrend.xyaxis")
+            if post.manualAudienceMetric != nil {
+              Text(latest.map { "Last recorded \($0.capturedAt.formatted())" } ?? "Open the post and record the current total to start the chart.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else {
+              HStack {
+                if let lastOK = post.lastRefreshSucceededAt {
+                  Text("Last refreshed \(lastOK.formatted(.relative(presentation: .named)))")
+                } else {
+                  Text("Not yet refreshed")
                 }
+                if post.isTrackingPaused {
+                  Text("· \(post.trackingPauseReason)")
+                } else if let next = post.nextRefreshAt {
+                  Text("· Next refresh \(next.formatted(.relative(presentation: .named)))")
+                }
+                Spacer()
+                if post.canPauseTracking {
+                  trackingButton(for: post)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Button("Refresh This Post") {
+                  let acct = studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }
+                  Task {
+                    let snapshot = await studio.performanceService.refresh(post: post, account: acct, manual: true)
+                    studio.reloadAll()
+                    guard post.modelContext != nil else { return }
+                    guard let snapshot, !snapshot.isGap else {
+                      studio.showOverlay("Couldn’t refresh this post. Check its original account and analytics access.", symbol: "exclamationmark.triangle", isError: true)
+                      return
+                    }
+                    studio.showOverlay("Captured new local snapshot for \(post.title)", symbol: "chart.line.uptrend.xyaxis")
+                  }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(post.isTrackingPaused)
               }
-              .buttonStyle(.bordered)
-              .controlSize(.small)
+              .font(.caption)
+              .foregroundStyle(.secondary)
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
           }
 
-          // Agent Insights feedback card (matching Section 6 mockup)
           VStack(alignment: .leading, spacing: 10) {
-            Text("AGENT INSIGHTS")
+            Text("INSIGHTS")
               .font(.caption.weight(.semibold))
               .foregroundStyle(.secondary)
             Text(studio.analyticsReports.first?.findingHeadline ?? "Explore how your posts performed.")
               .font(.callout.weight(.medium))
-            Text("Compare matched 24h windows across your published history and generate a reviewable flow revision.")
+            Text("Reports compare posts 24 hours after publishing and can suggest a change to your flow.")
               .font(.caption)
               .foregroundStyle(.secondary)
             HStack(spacing: 10) {
-              Button("View Evidence") {
-                studio.selectedDestination = .insights
-              }
-              .buttonStyle(.bordered)
-              Button("Create Flow Revision") {
+              Button("Open Insights") { studio.selectedDestination = .insights }
+                .buttonStyle(.bordered)
+              Button("View Reports") {
+                studio.showsInsightReports = true
                 studio.selectedDestination = .insights
               }
               .buttonStyle(.borderedProminent)

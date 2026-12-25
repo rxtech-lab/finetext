@@ -14,7 +14,10 @@ final class MobileWorkspaceTests: XCTestCase {
     app = XCUIApplication(bundleIdentifier: identifier)
     app.launchArguments = ["-FineTextDemo"] + arguments
     app.launch()
-    XCTAssertTrue(app.staticTexts["Demo session"].waitForExistence(timeout: 20))
+    // Insights opens first. On iPhone the sidebar is one step back.
+    XCTAssertTrue(element("insights.period").waitForExistence(timeout: 20))
+    if !isPad { app.navigationBars.buttons.firstMatch.tap() }
+    XCTAssertTrue(app.staticTexts["Demo session"].waitForExistence(timeout: 5))
   }
 
   private func capture(_ title: String) {
@@ -42,6 +45,150 @@ final class MobileWorkspaceTests: XCTestCase {
     let editor = app.textViews["draftEditor"]
     XCTAssertTrue(editor.waitForExistence(timeout: 5))
     return editor
+  }
+
+  func testInsightsDashboard() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("insights")
+    let audience = element("insights.widget.audience"), interactions = element("insights.widget.interactions")
+    XCTAssertTrue(audience.waitForExistence(timeout: 5))
+    capture("Insights dashboard")
+
+    element("insights.options").tap()
+    app.buttons["Customize Dashboard"].tap()
+    let handle = element("insights.move.audience")
+    XCTAssertTrue(handle.waitForExistence(timeout: 5))
+    XCTAssertLessThan(audience.frame.minX, interactions.frame.minX)
+    let center = CGVector(dx: 0.5, dy: 0.5)
+    handle.coordinate(withNormalizedOffset: center).press(forDuration: 0.1,
+      thenDragTo: element("insights.move.interactions").coordinate(withNormalizedOffset: center), withVelocity: .slow, thenHoldForDuration: 0.3)
+    expect { audience.frame.minX > interactions.frame.minX }
+    capture("Moved component")
+
+    let size = audience.frame.size
+    let corner = element("insights.resize.audience").coordinate(withNormalizedOffset: center)
+    corner.press(forDuration: 0.1, thenDragTo: corner.withOffset(CGVector(dx: 0, dy: 150)), withVelocity: .slow, thenHoldForDuration: 0.3)
+    expect { audience.frame.height > size.height + 100 }
+    capture("Resized component")
+    app.buttons["Undo"].firstMatch.tap()
+    expect { abs(audience.frame.height - size.height) < 2 }
+    element("insights.remove.audience").tap()
+    XCTAssertTrue(audience.waitForNonExistence(timeout: 5))
+    element("insights.done").tap()
+
+    element("insights.add").tap()
+    let preset = element("insights.add.audience")
+    for _ in 0..<4 where !(preset.exists && preset.isHittable) { app.swipeUp() }
+    capture("Add Component")
+    preset.tap()
+    app.buttons["Done"].firstMatch.tap()
+    XCTAssertTrue(audience.waitForExistence(timeout: 5))
+
+    element("insights.options").tap()
+    app.buttons["Choose a Layout…"].tap()
+    XCTAssertTrue(element("insights.layout.engagement").waitForExistence(timeout: 5))
+    capture("Layouts")
+    element("insights.layout.engagement").tap()
+    app.buttons["Replace Dashboard"].tap()
+    XCTAssertTrue(element("insights.widget.reply-rate").waitForExistence(timeout: 5))
+    capture("Engagement layout")
+  }
+
+  private func expect(_ condition: @escaping () -> Bool, file: StaticString = #filePath, line: UInt = #line) {
+    let met = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [met], timeout: 5), .completed, file: file, line: line)
+  }
+
+  func testPublishedLink() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    element("published.addLink").tap()
+    let draft = element("published.draft.Product announcement")
+    XCTAssertTrue(draft.waitForExistence(timeout: 5))
+    let url = app.textFields["published.url"]
+    XCTAssertFalse(url.exists)
+    capture("Choose Draft")
+    draft.tap()
+    let post = element("published.choice.X")
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
+    XCTAssertTrue(element("published.choice.YouTube").exists)
+    XCTAssertFalse(url.exists)
+    capture("Choose Post")
+    post.tap()
+    XCTAssertTrue(url.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Save"].isEnabled)
+    capture("Selected Composer post")
+    url.tap()
+    url.typeText("https://x.com/demo/status/123456789")
+    XCTAssertTrue(app.buttons["Save"].isEnabled)
+    capture("Add Published Link")
+    app.buttons["Save"].tap()
+    let receipt = element("published.post.123456789")
+    XCTAssertTrue(receipt.waitForExistence(timeout: 5))
+    receipt.tap()
+    app.buttons["Record Impressions"].tap()
+    let count = app.textFields["published.count"]
+    count.tap()
+    count.typeText("1234")
+    app.buttons["Save"].tap()
+    XCTAssertTrue(app.buttons["Record Impressions"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Count saved"].waitForNonExistence(timeout: 5))
+    let total = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '1,234' OR value CONTAINS '1,234'"))
+    XCTAssertTrue(total.firstMatch.waitForExistence(timeout: 5))
+    capture("Browser post tracking")
+    app.navigationBars.buttons.firstMatch.tap()
+    open("composer")
+    element("post.x").tap()
+    XCTAssertTrue(element("composer.published").waitForExistence(timeout: 5))
+  }
+
+  func testComposerBrowserLink() throws {
+    try launch(["-AppleLanguages", "(en)", "-FineTextMockBrowser"])
+    open("composer")
+    element("post.x").tap()
+    let share = element("composer.browser")
+    let published = element("composer.published")
+    let url = app.textFields["published.url"]
+    XCTAssertTrue(share.waitForExistence(timeout: 5))
+    XCTAssertFalse(published.exists)
+    share.tap()
+    XCTAssertTrue(url.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Save"].isEnabled)
+    capture("Browser link prompt")
+    app.buttons["Cancel"].tap()
+    XCTAssertTrue(url.waitForNonExistence(timeout: 5))
+    XCTAssertFalse(published.exists)
+    share.tap()
+    XCTAssertTrue(url.waitForExistence(timeout: 5))
+    url.tap()
+    url.typeText("https://x.com/demo/status/789456123")
+    app.buttons["Save"].tap()
+    XCTAssertTrue(published.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Marked as published"].waitForNonExistence(timeout: 6))
+    capture("Published in Composer")
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(element("post.x").waitForExistence(timeout: 5))
+    XCTAssertTrue(element("post.x").label.contains("Published"))
+    capture("Published Composer list")
+  }
+
+  func testTrackingPause() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    let post = element("published.post.demo_yt_1")
+    for _ in 0..<6 where !(post.exists && post.isHittable) { app.swipeUp() }
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
+    capture("Paused posts")
+    post.tap()
+    let button = element("published.tracking")
+    XCTAssertTrue(button.waitForExistence(timeout: 5))
+    XCTAssertEqual(button.label, "Resume Tracking")
+    XCTAssertTrue(app.staticTexts["Tracking paused 7 days after publishing"].exists)
+    capture("Tracking paused")
+    button.tap()
+    XCTAssertTrue(app.staticTexts["Tracking resumed"].waitForExistence(timeout: 5))
+    XCTAssertEqual(button.label, "Pause Tracking")
+    capture("Tracking resumed")
   }
 
   func testPlatformSummaries() throws {

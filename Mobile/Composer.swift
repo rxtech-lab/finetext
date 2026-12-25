@@ -41,7 +41,10 @@ struct CompositionLink: View {
         HStack {
           Label(post.destinationName, systemImage: post.destinationSymbol).font(.headline)
           Spacer()
-          if post.isLockedAfterPublish { Image(systemName: "checkmark.seal.fill").foregroundStyle(.green) }
+          if post.isLockedAfterPublish {
+            Label("Published", systemImage: "checkmark.seal.fill")
+              .font(.caption.weight(.medium)).foregroundStyle(.green)
+          }
         }
         Text(post.title.isEmpty ? post.caption : post.title).lineLimit(3).font(.subheadline)
         Text(post.updatedAt, style: .relative).font(.caption).foregroundStyle(.secondary)
@@ -149,6 +152,7 @@ struct PostEditor: View {
 
 struct PostDetail: View {
   let post: PlatformComposition
+  @Environment(\.openURL) private var openURL
   @Environment(\.modelContext) private var context
   @Environment(\.storageHealth) private var health
   @Environment(Feedback.self) private var feedback
@@ -158,7 +162,6 @@ struct PostDetail: View {
   @State private var editing = false
   @State private var sharing = false
   @State private var attaching = false
-  @State private var url = ""
   @State private var confirming = false
   @State private var publishing = false
 
@@ -189,6 +192,17 @@ struct PostDetail: View {
         if missing { Text("An attachment is missing. Edit this post before sharing.").foregroundStyle(.red) }
       }
       Section {
+        if post.isLockedAfterPublish {
+          Label("Published", systemImage: "checkmark.seal.fill")
+            .foregroundStyle(.green)
+            .accessibilityIdentifier("composer.published")
+        }
+        if post.supportsBrowser,
+           let plan = BrowserSharePlan.make(for: PlatformCompositionSnapshot(post), hasMedia: !media.isEmpty) {
+          Button("Share in Browser", systemImage: "safari") { shareInBrowser(plan) }
+            .disabled(missing)
+            .accessibilityIdentifier("composer.browser")
+        }
         Button("Share Post", systemImage: "square.and.arrow.up") { sharing = true }.disabled(missing)
         Button("Add Published Link", systemImage: "link") { attaching = true }
       }
@@ -197,9 +211,7 @@ struct PostDetail: View {
           ForEach(issues) { issue in Text(issue.message) }
           if account.isSimulated {
             Text("Demo account").foregroundStyle(.secondary)
-          } else if post.isLockedAfterPublish {
-            Label("Published", systemImage: "checkmark.seal")
-          } else if account.publishingPermission.canDirectPublish {
+          } else if !post.isLockedAfterPublish && account.publishingPermission.canDirectPublish {
             Button("Publish", systemImage: "paperplane") { confirming = true }
               .disabled(!health.isPersistent || missing || issues.contains { $0.severity == .blocker })
               .confirmationDialog("Publish to \(account.accountLabel) now?", isPresented: $confirming, titleVisibility: .visible) {
@@ -216,15 +228,21 @@ struct PostDetail: View {
     .sheet(isPresented: $editing) { PostEditor(post: post) }
     .sheet(isPresented: $sharing) { SharePost(text: text, files: media.map { $0.localURL() }) }
     .sheet(isPresented: $attaching) {
-      EditorSheet(title: "Add Published Link", disabled: BrowserSharePlan.browserURL(url) == nil, save: {
-        guard let link = BrowserSharePlan.browserURL(url) else { return }
-        service.attachLivePostURL(url: link.absoluteString, remotePostID: link.lastPathComponent,
-                                  for: post, account: account, workflowName: run?.workflowName ?? "Manual",
-                                  workflowVersionNumber: run?.workflowVersionNumber ?? 1)
-        attaching = false
-        url = ""
-        feedback.show("Added to Published")
-      }) { TextField("Post URL", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled() }
+      PublishedLinkSheet(source: post) { _ in feedback.show("Marked as published") }
+    }
+  }
+
+  private func shareInBrowser(_ plan: BrowserSharePlan) {
+    Haptics.select()
+    if plan.copiesTextToClipboard && !plan.composedText.isEmpty {
+      UIPasteboard.general.string = plan.composedText
+    }
+    openURL(plan.url) { opened in
+      if opened {
+        attaching = true
+      } else {
+        feedback.show("Couldn’t open \(post.destinationName) in your browser", error: true)
+      }
     }
   }
 

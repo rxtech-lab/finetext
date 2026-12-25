@@ -177,7 +177,9 @@ targets:
       - FineText/Services/Agent/AgentUISpec.swift
       - FineText/Services/Agent/StudioAgentChat.swift
       - FineText/Services/Agent/StudioAgentTools.swift
+      - FineText/Services/Agent/InsightAgentTools.swift
       - FineText/Views/Agent/AgentJSONUIView.swift
+      - FineText/Views/Agent/AgentUIChartView.swift
       - FineText/Views/Agent/AgentPromptSuggestion.swift
       - FineText/Views/Agent/AgentQuestionCardView.swift
       - FineText/Views/Agent/DraftChangeViews.swift
@@ -185,6 +187,8 @@ targets:
       - FineText/Views/Drafts/DraftReferenceEditor.swift
       - FineText/Views/Drafts/FlowExplanationText.swift
       - FineText/Views/FlowEditor/WorkflowRerunSheet.swift
+      - FineText/Views/Published/PublishedLinkSheet.swift
+      - FineText/Views/Insights
       - FineText/Views/GrammarCorrectionsView.swift
       - FineText/Views/WritingEvidenceRow.swift
       - path: AppIcon.icon

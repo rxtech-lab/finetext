@@ -24,6 +24,14 @@ struct FineTextMobileApp: App {
   var body: some Scene {
     WindowGroup {
       MobileWorkspace()
+        #if DEBUG
+        .transformEnvironment(\.openURL) { action in
+          if FineTextSession.current == .demo && CommandLine.arguments.contains("-FineTextMockBrowser") {
+            // Exercise the share completion without opening another app or sending a caption.
+            action = OpenURLAction { _ in .handled }
+          }
+        }
+        #endif
         .environment(studio)
         .environment(chat)
         .environment(studio.feedback)
@@ -135,6 +143,7 @@ private struct MobileWorkspace: View {
     NavigationSplitView(columnVisibility: $studio.sidebar, preferredCompactColumn: $studio.column) {
       List(selection: $studio.destination) {
         Section("Workspace") {
+          link(.insights)
           link(.drafts, drafts.count)
           link(.flows, flows.count)
           link(.mediaLibrary, media.count)
@@ -143,7 +152,6 @@ private struct MobileWorkspace: View {
         Section("Publishing") {
           link(.composer, compositions.count)
           link(.published, posts.count)
-          link(.insights)
           link(.accounts)
         }
       }
@@ -175,7 +183,7 @@ private struct MobileWorkspace: View {
           case .menuBarHistory: QuickEditHistory()
           case .composer: Composer()
           case .published: PublishedList()
-          case .insights: Insights()
+          case .insights: InsightsView()
           case .accounts: Accounts()
           case nil: ContentUnavailableView("Select a section", systemImage: "sidebar.left")
           }

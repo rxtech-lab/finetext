@@ -138,6 +138,95 @@ struct BrowserSharePlan: Sendable, Equatable {
   }
 }
 
+/// A public permalink and the identifier used by the platform's analytics API can differ.
+struct PublishedLink {
+  let url: URL
+  let platform: PublishingPlatform
+  let remoteID: String?
+
+  static func postsByDraft(_ posts: [PlatformComposition]) -> [UUID: [PlatformComposition]] {
+    Dictionary(grouping: posts.filter { !$0.platform.isEmail }, by: \.draftID)
+  }
+
+  init?(_ raw: String, platform: PublishingPlatform, apiID: String = "") {
+    guard let url = BrowserSharePlan.browserURL(raw), !platform.isEmail,
+          let host = url.host?.lowercased(), !url.path.isEmpty, url.path != "/" else { return nil }
+    let parts = url.path.split(separator: "/").map(String.init)
+    func after(_ component: String) -> String? {
+      guard let i = parts.firstIndex(of: component), i + 1 < parts.count else { return nil }
+      return parts[i + 1]
+    }
+    func query(_ key: String) -> String? {
+      URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == key }?.value
+    }
+    func matches(_ domains: String...) -> Bool {
+      domains.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    let candidate: String?
+    let pattern: String
+    switch platform {
+    case .x:
+      guard matches("x.com", "twitter.com"), let status = after("status") else { return nil }
+      candidate = status
+      pattern = "^[0-9]+$"
+    case .youtube:
+      guard matches("youtube.com", "youtu.be") else { return nil }
+      candidate = matches("youtu.be") ? parts.first : (query("v") ?? after("shorts") ?? after("live"))
+      guard candidate != nil else { return nil }
+      pattern = "^[a-zA-Z0-9_-]+$"
+    case .tiktok:
+      guard matches("tiktok.com") else { return nil }
+      candidate = after("video") ?? after("photo")
+      pattern = "^[0-9]+$"
+    case .linkedin:
+      guard matches("linkedin.com"), parts != ["feed"] else { return nil }
+      candidate = after("update")
+      pattern = "^urn:li:(share|ugcPost|activity):[0-9]+$"
+    case .facebook:
+      guard matches("facebook.com", "fb.watch") else { return nil }
+      candidate = query("story_fbid") ?? after("posts") ?? (parts.count == 1 && url.path.contains("_") ? parts.first : nil)
+      pattern = "^[0-9]+(_[0-9]+)?$"
+    case .instagram, .threads:
+      if platform == .instagram {
+        guard matches("instagram.com"), ["p", "reel", "reels", "tv", "share"].contains(where: { after($0) != nil }) else {
+          return nil
+        }
+      } else {
+        guard matches("threads.net", "threads.com"), after("post") != nil || after("t") != nil else { return nil }
+      }
+      // Public shortcodes aren't Graph API media IDs.
+      candidate = nil
+      pattern = "^[0-9]+$"
+    case .custom:
+      candidate = nil
+      pattern = "^$"
+    case .gmail, .outlook:
+      return nil
+    }
+    let id = apiID.trimmed.isEmpty ? candidate : apiID.trimmed
+    remoteID = id.flatMap { $0.range(of: pattern, options: .regularExpression) != nil ? $0 : nil }
+    if platform == .x || platform == .youtube || !apiID.trimmed.isEmpty {
+      guard remoteID != nil else { return nil }
+    }
+    self.url = url
+    self.platform = platform
+  }
+}
+
+enum PublishedLinkError: LocalizedError {
+  case duplicate, invalidAccount, invalidCount, invalidSource
+
+  var errorDescription: String? {
+    switch self {
+    case .duplicate: "This post is already in Published."
+    case .invalidAccount: "Choose an account with analytics access and enter a valid post ID."
+    case .invalidCount: "Enter a whole number of zero or more for a manually tracked post."
+    case .invalidSource: "Choose a matching Composer post and a publication date in the past."
+    }
+  }
+}
+
 struct AnalyticsFetchOutcome: Sendable {
   let metrics: [MetricKey: Int?]
   let periodKind: MetricPeriodKind
@@ -603,39 +692,73 @@ struct PublishingConnectorRegistry: Sendable {
     return exportDir
   }
 
-  /// Attaches a manually published live URL so the user can track analytics if authorized.
-  @discardableResult
+  /// Confirm this revision without submitting it again or changing its publishing account.
   func attachLivePostURL(
-    url: String,
-    remotePostID: String,
+    _ link: PublishedLink,
     for composition: PlatformComposition,
     account: PublishingAccount?,
     workflowName: String,
-    workflowVersionNumber: Int
-  ) -> PublishedPost {
+    workflowVersionNumber: Int,
+    publishedAt: Date = .now
+  ) throws -> PublishedPost {
+    guard publishedAt <= .now, composition.modelContext === context, !composition.isDeleted,
+          composition.platform == link.platform, composition.publishURL?.trimmed != link.url.absoluteString else {
+      throw PublishedLinkError.invalidSource
+    }
+    if let account {
+      guard account.platform == link.platform, account.analyticsPermission.canCollectAnalytics,
+            link.remoteID != nil else { throw PublishedLinkError.invalidAccount }
+    }
+    let existing = try StudioPersistence.posts(in: context, session: .current)
+    guard !existing.contains(where: {
+      $0.publishedURL == link.url.absoluteString ||
+        ($0.platform == link.platform && link.remoteID != nil && $0.remotePostID == link.remoteID)
+    }) else { throw PublishedLinkError.duplicate }
+
+    let caption = composition.outputCaption
+    let label = composition.title.trimmed
     let post = PublishedPost(
       draftID: composition.draftID,
       runID: composition.runID,
       compositionID: composition.id,
-      platform: composition.platform,
+      platform: link.platform,
       accountID: account?.id,
-      accountHandle: account?.handle ?? "@manual",
+      accountHandle: account?.handle ?? "Browser",
       workflowName: workflowName,
       workflowVersionNumber: workflowVersionNumber,
       translationTiming: TranslationTiming(rawValue: composition.translationTimingRaw) ?? .none,
       languageCode: composition.languageCode,
       mediaKindRaw: composition.mediaAssetIDs.isEmpty ? "text" : "media",
-      title: composition.title.isEmpty ? String(composition.caption.prefix(48)) : composition.title,
-      caption: composition.outputCaption,
+      title: label.isEmpty ? (caption.isEmpty ? link.url.absoluteString : String(caption.prefix(48))) : label,
+      caption: caption,
       approvedContentHash: composition.contentHash,
-      publishedURL: url,
-      remotePostID: remotePostID,
-      publishedAt: .now,
-      analyticsState: account?.analyticsPermission.canCollectAnalytics == true ? .active : .unavailable
+      publishedURL: link.url.absoluteString,
+      remotePostID: link.remoteID ?? "",
+      publishedAt: publishedAt,
+      analyticsState: account == nil ? .unavailable : .active
     )
-    context.insert(post)
-    try? context.save()
+    // Linking an older post to an account is a request to track it.
+    if post.isTrackingPaused { post.trackingPausedByUser = false }
+    try context.save()
+    try context.transaction {
+      context.insert(post)
+      composition.approvedContentHash = post.approvedContentHash
+      composition.isLockedAfterPublish = true
+      composition.selectedForPublish = false
+    }
     return post
+  }
+
+  func recordAudience(_ count: Int, for post: PublishedPost) throws {
+    guard let metric = post.manualAudienceMetric, count >= 0, post.modelContext === context else {
+      throw PublishedLinkError.invalidCount
+    }
+    let now = Date.now
+    let snapshot = MetricSnapshot(postID: post.id, capturedAt: now,
+                                  hoursSincePublish: max(0, now.timeIntervalSince(post.publishedAt) / 3600),
+                                  metrics: [metric: count])
+    try context.save()
+    try context.transaction { post.snapshots.append(snapshot) }
   }
 
   private func finalize(

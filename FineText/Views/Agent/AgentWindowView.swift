@@ -77,6 +77,7 @@ struct AgentWindowView: View {
       if open { discoverClients = true }
     }
     .onChange(of: chat.videoModel) { chat.useVideoModel() }
+    .onChange(of: studio.agentPrompt, initial: true) { chat.takePrompt() }
     .task(id: discoverClients || chat.source == .local ? chat.local.configuration : nil) {
       if discoverClients || chat.source == .local {
         await chat.local.prepare()

@@ -19,6 +19,10 @@ typealias StudioController = MobileStudio
   let providers = ProviderStore()
   let evidence: EvidenceClient
   let publishingService: PublishingService
+  let insights = InsightDashboardStore()
+  /// Text for the assistant's composer, handed over by another page.
+  var agentPrompt: String?
+  var showsInsightReports = false
 
   var destination: StudioDestination?
   var column = NavigationSplitViewColumn.sidebar
@@ -47,7 +51,8 @@ typealias StudioController = MobileStudio
     publishingService = PublishingService(context: context)
     let flowcy = providers.flowcy
     evidence = .flowcy(isSignedIn: { flowcy.isSignedIn }, postSearch: { try await flowcy.webSearch(body: $0) })
-    destination = FineTextSession.current != .normal && UIDevice.current.userInterfaceIdiom == .phone ? nil : .drafts
+    destination = .insights
+    column = .detail
     if let first = drafts.first { select(first) }
   }
 
@@ -360,6 +365,13 @@ typealias StudioController = MobileStudio
   }
 
   // MARK: - Publishing
+
+  func refreshPublishedAnalytics() async {
+    showOverlay("Refreshing analytics…", symbol: "arrow.clockwise", isWorking: true)
+    let posts = publishedPosts, paused = posts.count(where: \.isTrackingPaused)
+    let count = await PerformanceTrackingService(context: context).refreshDuePosts(posts: posts, accounts: accounts, manual: true)
+    showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")", symbol: "checkmark.circle")
+  }
 
   func publishSelected(_ selected: [(composition: PlatformComposition, accountID: UUID)]) async {
     showOverlay("Publishing \(selected.count) post\(selected.count == 1 ? "" : "s")…", symbol: "paperplane.fill", isWorking: true)

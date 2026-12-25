@@ -52,6 +52,7 @@ struct AgentPanel: View {
     .animation(.snappy, value: chat.pendingQuestion?.id)
     .animation(.snappy, value: chat.queue)
     .task { await chat.refreshFlowcy() }
+    .onChange(of: studio.agentPrompt, initial: true) { chat.takePrompt() }
     .onChange(of: chat.busy) { _, busy in if !busy { Haptics.success() } }
     .sheet(isPresented: $showsSessions) { AgentSessions(chat: chat) }
     .sheet(item: $chat.sheet) { _ in DismissableStack(title: "Flowcy") { FlowcyAccountView() } }

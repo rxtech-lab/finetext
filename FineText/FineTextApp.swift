@@ -303,18 +303,11 @@ import SwiftUI
 
     let previewInsights = ProcessInfo.processInfo.arguments.contains("-FineTextInsightPreview")
     if previewInsights {
-      let thread = UUID()
-      let firstQuestion = "Which flow gets the most engagement?"
-      _ = await studio.runInsightQuery(question: firstQuestion,
-        platformFilter: .x, daysWindow: 30, modelMode: .local, conversationID: thread, modelName: "Local on Mac")
-      let second = await studio.runInsightQuery(question: "Do shorter openings get more replies on X?",
-        platformFilter: .x, daysWindow: 30, modelMode: .cloud, conversationID: thread, modelName: "Preview agent") { prompt in
-          assert(prompt.contains(firstQuestion))
-          return """
-          {"title":"Opening length and replies","answer":"Shorter openings had a higher median reply rate. Try leading with the news in your next post.","chart":"bars","inline":"comparison","followUp":"How do videos compare with images?"}
-          """
-        }
-      assert(second.dashboard?.chart == .bars && second.conversationID == thread)
+      for question in ["Which flow gets the most engagement?", "Do shorter openings get more replies on X?"] {
+        _ = await InsightsAgentService(context: studio.context).analyze(question: question, posts: studio.publishedPosts,
+          workflows: studio.activeWorkflows, platformFilter: .x)
+      }
+      studio.reloadAll()
     }
 
     let root = StudioMainWindowView()
@@ -404,24 +397,6 @@ import SwiftUI
             }
           }
         }
-      }
-      if previewInsights {
-        let settings = CodingAgentsSettingsView()
-          .defaultAppStorage(DefaultsKey.store)
-          .frame(width: 700, height: 520).preferredColorScheme(colorScheme)
-        let panel = NSWindow(contentViewController: NSHostingController(rootView: settings))
-        panel.title = "Coding Agents"
-        panel.appearance = appearance
-        panel.center()
-        panel.makeKeyAndOrderFront(nil)
-        try? await Task.sleep(for: .seconds(2))
-        panel.displayIfNeeded()
-        let capture = Process()
-        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        capture.arguments = ["-l", String(panel.windowNumber), "-x", outputDir.appending(path: "agents-\(modeLabel).png").path]
-        try? capture.run()
-        capture.waitUntilExit()
-        panel.orderOut(nil)
       }
     }
     exit(0)

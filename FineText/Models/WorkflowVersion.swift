@@ -385,7 +385,7 @@ enum StepKind: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case .generateMusic: "Creates background music through Film Studio."
     case .splitByPlatform: "Creates independent versions for selected destinations."
     case .compose: "Combines generated clips, narration and music into one finished video."
-    case .composePost: "Adds a post to Composer from the outputs you choose. Replaces the automatic post."
+    case .composePost: "Adds a post to Composer from the outputs you choose. Platforms without this step add none."
     case .review: "Presents the finished content for approval."
     case .sendEmail: "Sends the step's text via a connected Gmail or Outlook account."
     case .updateDraft: "Saves the text to this draft, another draft or a new one, with any sources found."

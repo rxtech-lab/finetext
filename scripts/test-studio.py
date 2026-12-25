@@ -156,6 +156,9 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Publishing/Outlook/OutlookPublishingConnector.swift',
         'FineText/Services/PerformanceTracking/PerformanceTrackingService.swift',
         'FineText/Services/Insights/InsightsAgentService.swift',
+        'FineText/Services/Insights/InsightQuery.swift',
+        'FineText/Services/Insights/InsightDashboardStore.swift',
+        'FineText/Services/Insights/InsightPresets.swift',
         'FineText/Services/Agent/AgentActivity.swift',
         'FineText/Services/Agent/FilmPreview.swift',
         'FineText/Services/Agent/AgentUISpec.swift',
@@ -173,6 +176,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'scripts/tests/DraftAutosaveTests.swift',
         'scripts/tests/DraftStatisticsTests.swift',
         'scripts/tests/AgentPlatformTests.swift',
+        'scripts/tests/InsightDashboardTests.swift',
         'scripts/tests/LinkedInPublishingTests.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
