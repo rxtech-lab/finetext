@@ -31,13 +31,13 @@ struct MobileTextProvider: WorkflowStepExecutor {
     [.originalText, .splitByPlatform, .translate, .rewrite, .humanize, .compose, .composePost, .updateDraft, .loop].contains(step.kind)
   }
 
-  func generate(_ prompt: String) async throws -> String {
+  func generate(_ prompt: String, onDelta: @escaping @MainActor @Sendable (String) -> Void = { _ in }) async throws -> String {
     if let flowcy {
-      return try await flowcy.streamChat(modelID: model, messages: [ChatMessage(role: "user", content: prompt)]) { _ in }.trimmed
+      return try await flowcy.streamChat(modelID: model, messages: [ChatMessage(role: "user", content: prompt)], onDelta: onDelta).trimmed
     }
     guard isReady else { throw CheckError("Sign in to Flowcy or add a text model in Settings first.") }
     let client = try OpenAIClient(baseURL: endpoint, apiKey: Keychain.get(account: Self.secretKey))
-    let result = try await client.streamChat(model: model, messages: [ChatMessage(role: "user", content: prompt)]) { _ in }
+    let result = try await client.streamChat(model: model, messages: [ChatMessage(role: "user", content: prompt)], onDelta: onDelta)
     guard !result.trimmed.isEmpty else { throw APIError.empty }
     return result.trimmed
   }

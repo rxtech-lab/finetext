@@ -70,6 +70,11 @@
 "flows" = "Flows";
 "maxParallelSteps" = "Maximum parallel steps";
 "parallelStepsHint" = "Independent steps in a flow can run at the same time. Set to 1 to run one step at a time.";
+"defaultAgents" = "Default agents";
+"flowStepAgent" = "Flow steps";
+"reportAgent" = "Published reports";
+"lastRewriteModel" = "Last rewrite model";
+"defaultAgentsHint" = "Flow steps set to Automatic use the flow agent. The report agent writes a new report each time a post refreshes. It receives the post’s text and numbers, the flow’s instructions, and some of your other posts to compare.";
 "quickSaveFolder" = "Quick save folder";
 "updates" = "Updates";
 "automaticallyCheckForUpdates" = "Automatically check for updates";

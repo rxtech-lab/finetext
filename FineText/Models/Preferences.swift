@@ -14,6 +14,8 @@ import Observation
     var lastModels: [String: ModelRef] = [:]
     var recentModels: [String: [ModelRef]] = [:]
     var tones: [String: Tone] = [:]
+    /// Missing in older builds.
+    var defaultAgents: [String: ModelRef]?
   }
 
   private(set) var stored: Stored {
@@ -29,6 +31,18 @@ import Observation
   }
 
   enum Purpose: String { case rewrite, translate, image }
+
+  /// Work that has its own agent in Settings.
+  enum AgentTask: String { case flowStep, report }
+
+  func defaultAgent(_ task: AgentTask) -> ModelRef? { stored.defaultAgents?[task.rawValue] }
+  func setDefaultAgent(_ agent: ModelRef?, for task: AgentTask) {
+    var agents = stored.defaultAgents ?? [:]
+    agents[task.rawValue] = agent
+    stored.defaultAgents = agents
+  }
+  /// What runs the task when nothing more specific was picked.
+  func agent(for task: AgentTask) -> ModelRef? { defaultAgent(task) ?? lastModel(.rewrite) }
 
   var customPlatforms: [CustomPlatform] { stored.customPlatforms ?? [] }
   var lastCustomPlatform: CustomPlatform? { customPlatforms.flatMap(\.choices).first { $0.id == stored.lastCustomPlatformID } }

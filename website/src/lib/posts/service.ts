@@ -138,12 +138,14 @@ export async function execute(user: string, p: Operation) {
     const [schedule] = await sql<{
       remaining: number;
       expiry: number;
-    }>`select remaining, expires_at as expiry from post_schedules
+      due: number;
+    }>`select remaining, expires_at as expiry, due from post_schedules
       where owner_id=${user} and post_id=${postID} and expires_at>unixepoch() and remaining>0`;
     return {
       snapshots: rows.map((r) => JSON.parse(r.result)),
       remaining: schedule?.remaining ?? 0,
       expiresAt: schedule?.expiry,
+      nextRefreshAt: schedule?.due,
     };
   }
   if (p.action === "pause" || p.action === "delete") {
@@ -165,7 +167,7 @@ export async function execute(user: string, p: Operation) {
     values(${user},${postID},${p.platform},${p.accountID},${encrypted},${due},${expiry},${p.maxRefreshes},${prices().analytics})
     on conflict(owner_id,post_id) do update set platform=excluded.platform,account_id=excluded.account_id,encrypted=excluded.encrypted,due=excluded.due,
     expires_at=excluded.expires_at, remaining=excluded.remaining,price=excluded.price`;
-  return { remaining: p.maxRefreshes, expiresAt: expiry };
+  return { remaining: p.maxRefreshes, expiresAt: expiry, nextRefreshAt: due };
 }
 
 export async function runDue() {

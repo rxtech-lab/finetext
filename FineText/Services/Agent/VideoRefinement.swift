@@ -45,13 +45,13 @@ struct VideoRefinementTarget: Codable, Hashable, Sendable {
   var step: WorkflowStepDefinition? { run?.frozenSteps.first { $0.id == target.stepID } }
   var result: StepResult? { run?.result(for: target.stepID) }
 
-  /// The model that designed this video. Steps set to the last rewrite model only save the name of the one they used.
+  /// The model that designed this video. Steps without their own model only save the name of the one they used.
   var modelRef: ModelRef? {
     guard let step, step.usesMotionAgent || step.kind == .translateVideo else { return nil }
     if let ref = step.modelRef { return ref }
     let preferences = studio.workspace.preferences
-    guard let used = result?.modelID else { return preferences.lastModel(.rewrite) }
-    return ([preferences.lastModel(.rewrite)].compactMap(\.self) + preferences.recentModels(.rewrite)).first { $0.modelID == used }
+    guard let used = result?.modelID else { return preferences.agent(for: .flowStep) }
+    return ([preferences.agent(for: .flowStep), preferences.lastModel(.rewrite)].compactMap(\.self) + preferences.recentModels(.rewrite)).first { $0.modelID == used }
   }
 
   var asset: MediaAsset? { Self.editableVideo(in: result, assets: studio.mediaAssets) }

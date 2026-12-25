@@ -147,6 +147,15 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
     return MetricKey.nativeKeys(for: platform).first ?? .views
   }
 
+  var canEditTrackingAccount: Bool {
+    PublishingPlatform.socialPlatforms.contains(platform) && !remotePostID.trimmed.isEmpty
+  }
+
+  func acceptsTrackingAccount(_ account: PublishingAccount) -> Bool {
+    canEditTrackingAccount && account.platform == platform && account.analyticsPermission.canCollectAnalytics
+      && (account.isSimulated ? FineTextSession.current != .normal : !account.remoteAccountID.trimmed.isEmpty)
+  }
+
   static let trackingPeriod: TimeInterval = 7 * 86400
 
   /// Browser receipts and emails have no automatic collection to pause.
@@ -158,8 +167,34 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
     canPauseTracking && (trackingPausedByUser ?? (Date.now.timeIntervalSince(publishedAt) >= Self.trackingPeriod))
   }
 
-  var trackingPauseReason: String {
-    trackingPausedByUser == true ? "Tracking paused" : "Tracking paused 7 days after publishing"
+  enum TrackingStatus: Equatable {
+    case chooseAccount, reconnect, unavailable, off
+    case on(next: Date)
+
+    func label(now: Date = .now) -> String {
+      switch self {
+      case .chooseAccount: "Choose an account"
+      case .reconnect: "Sign in again"
+      case .unavailable: "Numbers aren’t available"
+      case .off: "Tracking is off"
+      case .on(let next):
+        // The server looks for due posts every few minutes.
+        next.timeIntervalSince(now) < 60 ? "Refreshing soon"
+          : "Next refresh \(RelativeDateTimeFormatter().localizedString(for: next, relativeTo: now))"
+      }
+    }
+  }
+
+  /// Nil for posts the user counts by hand and for emails.
+  func trackingStatus(account: PublishingAccount?) -> TrackingStatus? {
+    guard canPauseTracking else { return nil }
+    guard let account else { return canEditTrackingAccount ? .chooseAccount : .unavailable }
+    if [.reconnectRequired, .revoked].contains(analyticsState) || [.expired, .revoked].contains(account.analyticsPermission) {
+      return .reconnect
+    }
+    guard account.analyticsPermission.canCollectAnalytics else { return .unavailable }
+    guard !isTrackingPaused, let nextRefreshAt else { return .off }
+    return .on(next: nextRefreshAt)
   }
 
   var sortedSnapshots: [MetricSnapshot] {

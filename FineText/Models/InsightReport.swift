@@ -30,12 +30,14 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
   var reason: String
 }
 
-/// Evidence-based analysis report produced by the Insights agent, with an optional proposed flow revision diff.
+/// A report the default agent wrote about one post, or an earlier comparison with an optional proposed flow revision.
 @Model final class InsightReport {
   var id = UUID()
   /// Existing reports have no draft filter and appear under All Drafts.
   var draftID: UUID?
   var conversationID: UUID?
+  /// Nil for comparisons across posts.
+  var postID: UUID?
   var dashboardData: Data?
   var generationError: String?
   var dashboard: InsightDashboard? {
@@ -119,8 +121,29 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
   }
 }
 
-/// The written answer that earlier versions saved with a report made in the Insights chat.
+/// The written part of a report. Earlier versions saved only an answer from the Insights chat.
 struct InsightDashboard: Codable, Sendable {
   let title: String
   let answer: String
+  /// JSON-rendered visuals, with the numbers they had when the report was written.
+  var spec: AgentUISpec?
+  /// Nil in reports from before these were written.
+  var problems: [PostProblem]?
+  var suggestions: [PostSuggestion]?
+}
+
+/// Something that may have kept a post from being seen.
+struct PostProblem: Codable, Hashable, Sendable {
+  let title: String
+  let detail: String
+  /// The measured number behind it, written by the app.
+  let evidence: String?
+}
+
+/// A change the author, or the agent for them, can make.
+struct PostSuggestion: Codable, Hashable, Sendable {
+  enum Target: String, Codable, Sendable { case draft, flow, next }
+  let target: Target
+  let title: String
+  let detail: String
 }

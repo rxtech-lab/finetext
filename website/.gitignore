@@ -5,6 +5,7 @@ node_modules/
 *.tsbuildinfo
 playwright-report/
 test-results/
+public/motionswift/
 .open-next/
 .wrangler/
 .dev.vars*

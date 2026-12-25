@@ -22,7 +22,7 @@ typealias StudioController = MobileStudio
   let insights = InsightDashboardStore()
   /// Text for the assistant's composer, handed over by another page.
   var agentPrompt: String?
-  var showsInsightReports = false
+  let postReports = PostReportStore()
 
   var destination: StudioDestination?
   var column = NavigationSplitViewColumn.sidebar
@@ -286,6 +286,14 @@ typealias StudioController = MobileStudio
 
   func textProvider() -> MobileTextProvider { MobileTextProvider(flowcy: providers.flowcy) }
 
+  /// Reports use the text model from Settings. Nil when there is none.
+  var reportAuthor: PostReportStore.Author? {
+    if FineTextSession.current == .demo { return PostReportWriter.demoAuthor }
+    let provider = textProvider()
+    guard provider.isReady else { return nil }
+    return .init(name: provider.model, isLocal: false) { try await provider.generate($0, onDelta: $1) }
+  }
+
   /// Steps the phone can't run, such as video. Nil when the flow can start.
   func flowProblem(for draft: ContentDraft, flow: Workflow?) -> String? {
     guard let version = flow?.currentVersion, !version.steps.isEmpty else { return "Choose a flow with steps." }
@@ -371,6 +379,7 @@ typealias StudioController = MobileStudio
     let posts = publishedPosts, paused = posts.count(where: \.isTrackingPaused)
     let service = PerformanceTrackingService(context: context)
     let count = await service.refreshDuePosts(posts: posts, accounts: accounts, manual: true)
+    writeReports(for: service.refreshedPosts)
     if let error = service.lastError { showOverlay(error, symbol: "exclamationmark.triangle", isError: true); return }
     showOverlay("Refreshed \(count) post\(count == 1 ? "" : "s")\(paused == 0 ? "" : ", \(paused) paused")", symbol: "checkmark.circle")
   }

@@ -12,6 +12,8 @@ import SwiftData
   }
 
   private(set) var lastError: String?
+  /// The posts that got new numbers from the last `refreshDuePosts`.
+  private(set) var refreshedPosts: [PublishedPost] = []
 
   private static func ownerKey(_ post: PublishedPost) -> String { "serverTracking." + post.id.uuidString }
 
@@ -53,6 +55,8 @@ import SwiftData
       post.lastRefreshSucceededAt = max(post.lastRefreshSucceededAt ?? .distantPast, date)
     }
     if history.remaining > 0 { try registerOwner(post) }
+    let next = history.remaining > 0 ? history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) : nil
+    if post.nextRefreshAt != next { post.nextRefreshAt = next }
     try context.save()
     return history
   }
@@ -81,6 +85,7 @@ import SwiftData
 
     guard let account, account.platform == post.platform, account.id == post.accountID else {
       post.analyticsState = .unavailable
+      lastError = "Account disconnected. Edit the post in Published to choose a connected \(post.platform.displayName) account."
       try? context.save()
       return nil
     }
@@ -138,7 +143,7 @@ import SwiftData
         account.monthlyRequestsUsed += 1
       }
 
-      guard post.modelContext != nil else { return nil }
+      guard post.modelContext != nil, post.accountID == account.id else { return nil }
       post.remoteStatus = outcome.remoteStatus
       post.analyticsState = outcome.analyticsState
 
@@ -156,11 +161,12 @@ import SwiftData
       post.snapshots.append(snapshot)
       post.lastRefreshSucceededAt = captured
       let interval = Self.defaultRefreshInterval(forPostAge: now.timeIntervalSince(post.publishedAt))
-      post.nextRefreshAt = account.isSimulated && account.canAutoRefreshAnalytics ? now.addingTimeInterval(interval) : nil
+      // A manual refresh doesn't move the server's schedule.
+      if account.isSimulated { post.nextRefreshAt = account.canAutoRefreshAnalytics ? now.addingTimeInterval(interval) : nil }
       try? context.save()
       return snapshot
     } catch {
-      guard post.modelContext != nil else { return nil }
+      guard post.modelContext != nil, post.accountID == account.id else { return nil }
       lastError = error.localizedDescription
       if let failure = error as? PostServer.Failure {
         if failure.status == 403 { post.analyticsState = .reconnectRequired }
@@ -181,6 +187,50 @@ import SwiftData
     }
   }
 
+  /// Only tracking moves. The publishing attempt and Composer destination are historical records.
+  func changeTrackingAccount(for post: PublishedPost, to account: PublishingAccount) async throws {
+    let previousID = post.accountID
+    func validate() throws {
+      guard post.modelContext === context, !post.isDeleted, post.accountID == previousID,
+            account.modelContext === context, !account.isDeleted, post.acceptsTrackingAccount(account) else {
+        throw PublishedLinkError.invalidAccount
+      }
+    }
+    try validate()
+    guard previousID != account.id else { return }
+    try context.save()
+    // Scheduled refreshes are tied to the previous account.
+    try await Self.stop(post)
+    try validate()
+    try context.transaction {
+      post.accountID = account.id
+      post.accountHandle = account.handle
+      post.analyticsState = .active
+      post.nextRefreshAt = nil
+    }
+  }
+
+  /// The server refreshes a scheduled post this often.
+  static let scheduledInterval: TimeInterval = 6 * 3600
+
+  /// Refreshes the post by itself until the paid refreshes run out or the user stops. Demo accounts have nothing to schedule.
+  func startTracking(_ post: PublishedPost, account: PublishingAccount, refreshes: Int = 0, price: Int = 0) async throws {
+    var next: Date?
+    if account.isSimulated {
+      next = .now.addingTimeInterval(Self.defaultRefreshInterval(forPostAge: Date.now.timeIntervalSince(post.publishedAt)))
+    } else {
+      try Self.registerOwner(post)
+      let history: PostServer.History = try await PostServer.observe(
+        postID: post.id, remoteID: post.remotePostID, publishedAt: post.publishedAt, account: PublishingAccountSnapshot(account),
+        schedule: refreshes, sixHourly: true, expectedPrice: price)
+      next = history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) ?? .now.addingTimeInterval(Self.scheduledInterval)
+    }
+    guard post.modelContext === context, !post.isDeleted, post.accountID == account.id else { return }
+    post.trackingPausedByUser = false
+    post.nextRefreshAt = next
+    try context.save()
+  }
+
   /// Paused posts keep their history but collect nothing. A resumed post stays active until paused again.
   func setTrackingPaused(_ paused: Bool, for post: PublishedPost) throws {
     guard post.modelContext === context, post.canPauseTracking else { return }
@@ -194,7 +244,7 @@ import SwiftData
   /// Refreshes all due posts for eligible accounts while respecting request budgets and schedule intervals.
   func refreshDuePosts(posts: [PublishedPost], accounts: [PublishingAccount], manual: Bool = false) async -> Int {
     let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
-    var refreshedCount = 0
+    refreshedPosts = []
     lastError = nil
     var firstError: String?
     for post in posts where post.modelContext != nil && !post.isTrackingPaused {
@@ -204,12 +254,12 @@ import SwiftData
         if let next = post.nextRefreshAt, next > .now { continue }
       }
       if let snapshot = await refresh(post: post, account: account, manual: manual), !snapshot.isGap {
-        refreshedCount += 1
+        refreshedPosts.append(post)
       }
       firstError = firstError ?? lastError
     }
     lastError = firstError
-    return refreshedCount
+    return refreshedPosts.count
   }
 
   /// Seeds illustrative accounts and multi-day performance history for demo sessions.

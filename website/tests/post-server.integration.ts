@@ -217,6 +217,7 @@ test("receipts, credit reservations, failure recovery, and private scheduled sna
     assert.deepEqual(billed, [prices().text, prices().analytics]);
     const history = await execute(user, { action: "history", postID });
     assert.equal(history.remaining, 1);
+    assert.ok(history.nextRefreshAt > Date.now() / 1000 + 5 * 3600);
     assert.equal(history.snapshots[0].metrics.likes, 0);
     assert.equal((await execute("other", { action: "history", postID })).snapshots.length, 0);
     await execute(user, { action: "pause", postID });

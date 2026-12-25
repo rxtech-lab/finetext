@@ -42,7 +42,18 @@ Localized routes: `/en`, `/zh-CN`, `/zh-TW`, `/zh-HK`. `/` redirects using the s
 
 The page fetches release information from `rxtech-lab/finetext` on every visit, with no application cache. An invalid or restricted optional `GITHUB_TOKEN` falls back to the public API. If the API fails or returns no downloadable release, the server reads GitHub’s latest release page and its lazy-loaded asset list to recover the direct DMG link. Page fallback shows the version without inventing an exact file size. It selects the newest stable, published release with an uploaded `FineText.dmg`, matching the macOS CI workflow. A release whose build is still pending is skipped in favor of the last downloadable release. The download button links directly to the GitHub asset; the app server never proxies the binary. Empty releases, timeouts, API errors, and rate limits render a localized GitHub fallback instead of a broken download. The current build requires Apple silicon and macOS 26+.
 
-The preview is a localized HTML illustration, not an app screenshot. The icon is composed from the existing Icon Composer SVG layers.
+The icon is composed from the existing Icon Composer SVG layers.
+
+## Home page motion
+
+The feature section follows one draft through six chapters. Each chapter is a localized illustration, not an app screenshot. [MotionSwift](https://www.motionswift.dev) draws it live in the browser with `@motionswift/wasm`.
+
+- `src/lib/motion/scenes.ts` holds the scenes. Each one is a function of time that returns MotionSwift layers through the helpers in `painter.ts`. Coordinates use a 600 × 560 stage. `still` is the moment shown when motion is paused or reduced.
+- `src/components/motion-stage.tsx` submits each frame as a project revision. Layers that share a `magicId` glide between chapters. The renderer loads as the section approaches the viewport and stops drawing offscreen or when nothing changes. If it can't load, the panorama and text remain.
+- Text inside the scenes lives under `motion` in `src/lib/messages.ts`. Check line lengths in every locale after editing it.
+- `scripts/copy-motion-assets.mjs` copies the renderer to `public/motionswift/` before `bun run dev` and `bun run build`. The folder is ignored by Git. Keep the package version exact, because the scenes use a `clipRect` layer field that its types don't declare.
+
+Scroll effects use CSS scroll timelines at the end of `home.css`. Browsers without them, and visitors who prefer reduced motion, get the finished layout.
 
 ## Tutorials
 

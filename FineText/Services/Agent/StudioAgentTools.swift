@@ -87,6 +87,7 @@ enum AgentToolTitle {
     "show_ui": "Show summary",
     "create_insight_component": "Create Insights component",
     "query_insights": "Check analytics",
+    "read_post_reports": "Read post reports",
     "analyze_posts": "Compare posts",
     "ask_user": "Question for you",
   ]
@@ -1173,13 +1174,19 @@ extension AgentToolCall {
   private static func updateFlowTool(studio: StudioController) -> AnyAgentTool {
     AnyAgentTool.dynamic(
       name: "update_flow",
-      description: "Use add_platforms to append posts, assign_destination to move existing steps, or steps to replace the full flow.",
+      description: "Use edit_instructions to change what steps are told, add_platforms to append posts, assign_destination to move existing steps, or steps to replace the full flow.",
       inputSchema: .object([
         "type": .string("object"),
         "properties": .object([
           "flow_id": .object(["type": .string("string"), "description": .string("UUID of the flow to update")]),
           "name": .object(["type": .string("string"), "description": .string("Optional new name")]),
           "summary": .object(["type": .string("string"), "description": .string("Optional new summary")]),
+          "edit_instructions": .object([
+            "type": .string("array"), "minItems": .number(1),
+            "description": .string("Replace the instructions of these steps. Everything else in the flow stays as it is."),
+            "items": schema(["step_id": string("Step UUID from list_flows"),
+                             "instructions": string("The step's complete new instructions, including what to keep")], required: ["step_id", "instructions"]),
+          ]),
           "add_platforms": flowPlatformsSchema,
           "add_compose_posts": addComposePostsSchema,
           "assign_destination": schema([
@@ -1203,8 +1210,8 @@ extension AgentToolCall {
         let previous = wf.currentVersion?.steps ?? []
         let library = studio.preferences.customPlatforms
         do {
-          guard ["steps", "add_platforms", "assign_destination"].filter({ args[$0] != nil }).count <= 1 else {
-            return .error("Choose one of steps, add_platforms or assign_destination.")
+          guard ["steps", "edit_instructions", "add_platforms", "assign_destination"].filter({ args[$0] != nil }).count <= 1 else {
+            return .error("Choose one of steps, edit_instructions, add_platforms or assign_destination.")
           }
           if let assignment = args["assign_destination"] {
             guard let name = assignment["alias"]?.stringValue?.trimmed, !name.isEmpty,
@@ -1219,6 +1226,17 @@ extension AgentToolCall {
             var steps = previous
             try FlowPlatform.route(targets, in: &steps)
             try FlowPlatform.validate(steps)
+            parsedSteps = steps
+          } else if let edits = args["edit_instructions"]?.arrayValue, !edits.isEmpty {
+            var steps = previous
+            for edit in edits {
+              guard let text = edit["instructions"]?.stringValue?.trimmed,
+                    let index = steps.firstIndex(where: { $0.id.uuidString == edit["step_id"]?.stringValue?.uppercased() }) else {
+                return .error("Each edit needs instructions and a step_id from list_flows.")
+              }
+              steps[index].instructions = text
+            }
+            guard steps != previous else { return .error("These instructions are already in the flow.") }
             parsedSteps = steps
           } else if let additions = args["add_platforms"] {
             parsedSteps = try FlowPlatform.adding(parseFlowPlatforms(additions), to: previous, library: library)
@@ -1258,7 +1276,7 @@ extension AgentToolCall {
             return .error("Could not save flow changes: \(error.localizedDescription)")
           }
         } else {
-          return .error("Provide at least one field (`name`, `summary`, `add_platforms`, `assign_destination`, `add_compose_posts`, or `steps`) to update.")
+          return .error("Provide at least one field (`name`, `summary`, `edit_instructions`, `add_platforms`, `assign_destination`, `add_compose_posts`, or `steps`) to update.")
         }
         return .text(encodeJSON(["updated": true, "flow": flowSummary(wf, includeSteps: true)]))
       }

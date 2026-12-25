@@ -1,13 +1,12 @@
 import SwiftUI
 
-/// Saved comparisons, including those from earlier Insights chats. Each keeps its evidence and any suggested flow change.
+/// Every saved report: those about one post, and comparisons the agent made. Comparisons keep their evidence and any suggested flow change.
 struct InsightReportsSheet: View {
   @Environment(StudioController.self) private var studio
   @Environment(\.dismiss) private var dismiss
   let reports: [InsightReport]
 
   private enum Page: Hashable {
-    case new
     case report(UUID)
     case posts(UUID, excluded: Bool)
   }
@@ -30,21 +29,19 @@ struct InsightReportsSheet: View {
           ContentUnavailableView {
             Label("No Reports Yet", systemImage: "doc.text.magnifyingglass")
           } description: {
-            Text("Compare posts at the same age, on this device. The agent can also make reports for you.")
-          } actions: { Button("New Report") { path = [.new] }.buttonStyle(.borderedProminent) }
+            Text("Choose a post in Published and write its report.")
+          }
         }
       }
       .navigationTitle("Reports")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
-        ToolbarItem(placement: .primaryAction) { Button("New Report", systemImage: "plus") { path = [.new] } }
       }
       .navigationDestination(for: Page.self) { page in
         switch page {
-        case .new: NewInsightReport { path = [.report($0)] }
         case .report(let id):
           if let report = reports.first(where: { $0.id == id }) {
-            detail(report)
+            if report.postID != nil { postReport(report) } else { detail(report) }
           } else {
             ContentUnavailableView("Report no longer available", systemImage: "doc")
           }
@@ -59,6 +56,13 @@ struct InsightReportsSheet: View {
     #if os(macOS)
     .frame(width: 640, height: 600)
     #endif
+  }
+
+  private func postReport(_ report: InsightReport) -> some View {
+    ScrollView {
+      InsightReportBody(report: report).padding(20).frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .navigationTitle(report.question)
   }
 
   private func detail(_ report: InsightReport) -> some View {
@@ -127,53 +131,5 @@ struct InsightReportsSheet: View {
       }
     }
     .navigationTitle(excluded ? "Excluded Posts" : "Supporting Posts")
-  }
-}
-
-private struct NewInsightReport: View {
-  @Environment(StudioController.self) private var studio
-  let onCreate: (UUID) -> Void
-  @State private var question = "Do shorter openings get more replies?"
-  @State private var platform: PublishingPlatform?
-  @State private var days = 30
-  @State private var working = false
-
-  private static let examples = ["Do shorter openings get more replies?", "Which flow gets the most engagement?",
-                                 "Compare video and image posts", "Does translation order matter?"]
-
-  var body: some View {
-    let posts = studio.publishedPosts
-    Form {
-      Section {
-        Picker("Compare", selection: $question) {
-          ForEach(Self.examples, id: \.self) { Text($0).tag($0) }
-        }
-        Picker("Platform", selection: $platform) {
-          Text("All platforms").tag(nil as PublishingPlatform?)
-          ForEach(PublishingPlatform.socialPlatforms, id: \.self) { Text($0.displayName).tag(Optional($0)) }
-        }
-        Picker("Period", selection: $days) {
-          ForEach(InsightScope.periods, id: \.self) { Text(InsightScope.periodTitle($0)).tag($0) }
-        }
-      } footer: {
-        Text(posts.isEmpty ? "Publish a post or add a link in Published first." : "Posts are compared 24 hours after publishing. Nothing leaves this device. For other questions, ask the agent.")
-      }
-    }
-    .formStyle(.grouped)
-    .navigationTitle("New Report")
-    .toolbar {
-      ToolbarItem(placement: .confirmationAction) {
-        Button("Create") { working = true }.disabled(working || posts.isEmpty)
-      }
-    }
-    .task(id: working) {
-      guard working else { return }
-      let report = await InsightsAgentService(context: studio.context).analyze(
-        question: question, posts: posts, workflows: studio.activeWorkflows, platformFilter: platform, daysWindow: days)
-      studio.reloadAll()
-      studio.showOverlay("Report ready", symbol: "checkmark.circle")
-      working = false
-      onCreate(report.id)
-    }
   }
 }

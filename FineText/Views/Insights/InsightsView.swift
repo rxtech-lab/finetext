@@ -7,21 +7,18 @@ struct InsightsView: View {
   #if os(macOS)
   @Environment(\.openWindow) private var openWindow
   #endif
-  /// Redraws when reports are saved here or by the agent.
-  @Query(sort: \InsightReport.createdAt, order: .reverse) private var reports: [InsightReport]
   #if os(iOS)
   @Query private var savedPosts: [PublishedPost]
   #endif
 
   private enum Sheet: Identifiable {
-    case add, layouts, reports, link
+    case add, layouts, link
     case detail(InsightWidget)
 
     var id: String {
       switch self {
       case .add: "add"
       case .layouts: "layouts"
-      case .reports: "reports"
       case .link: "link"
       case .detail(let widget): widget.id.uuidString
       }
@@ -73,12 +70,12 @@ struct InsightsView: View {
     #if os(iOS)
     .background(Color(uiColor: .systemGroupedBackground))
     #endif
-    .confirmRefresh(refreshRequest)
+    .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
     .toolbar { toolbar }
     .task {
       for post in posts where !post.isTrackingPaused {
         if Task.isCancelled { break }
-        _ = try? await PerformanceTrackingService.sync(post)
+        _ = try? await studio.syncNumbers(for: post)
       }
     }
     .sheet(item: $sheet) { sheet in
@@ -86,7 +83,6 @@ struct InsightsView: View {
         switch sheet {
         case .add: AddInsightSheet(data: data, onAskAgent: create)
         case .layouts: InsightLayoutsSheet()
-        case .reports: InsightReportsSheet(reports: reports)
         case .link:
           PublishedLinkSheet { _ in
             studio.reloadAll()
@@ -106,11 +102,6 @@ struct InsightsView: View {
       #else
       .modifier(StatusOverlay())
       #endif
-    }
-    .onChange(of: studio.showsInsightReports, initial: true) {
-      guard studio.showsInsightReports else { return }
-      studio.showsInsightReports = false
-      sheet = .reports
     }
   }
 
@@ -190,7 +181,6 @@ struct InsightsView: View {
           Button("Refresh Analytics", systemImage: "arrow.clockwise") {
             refreshRequest.ask(posts, accounts: studio.accounts) { refresh() }
           }.disabled(refreshing || posts.isEmpty)
-          Button("Reports…", systemImage: "doc.text.magnifyingglass") { sheet = .reports }
         }
         .accessibilityIdentifier("insights.options")
       }

@@ -75,7 +75,7 @@ extension MotionEdit {
   static func run(_ turn: MotionDesignSession.Turn, session: MotionDesignSession, workspace: Workspace,
                   modelRef: ModelRef?) async throws -> MotionDesignSession.Reply? {
     let providers = workspace.providers
-    guard let ref = modelRef ?? workspace.preferences.lastModel(.rewrite), providers.isAvailable(ref), !ref.isLocal else { return nil }
+    guard let ref = modelRef ?? workspace.preferences.agent(for: .flowStep), providers.isAvailable(ref), !ref.isLocal else { return nil }
 
     // The SDK reports transport failures as text. Keep the original so its message stays useful.
     let transportFailure = Mutex<(any Error)?>(nil)

@@ -205,6 +205,62 @@ final class MobileWorkspaceTests: XCTestCase {
     capture("Published Composer list")
   }
 
+  func testEditPublishedAccount() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    let post = element("published.post.demo_x_1")
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
+    post.press(forDuration: 1)
+    app.buttons["Edit…"].tap()
+    let picker = element("published.edit.account")
+    XCTAssertTrue(picker.waitForExistence(timeout: 5))
+    picker.tap()
+    app.buttons["Personal · @alexwrites"].tap()
+    capture("Change analytics account")
+    app.buttons["Save"].tap()
+    XCTAssertTrue(app.staticTexts["Analytics account updated"].waitForExistence(timeout: 5))
+    post.tap()
+    XCTAssertTrue(app.staticTexts["@alexwrites"].waitForExistence(timeout: 5))
+  }
+
+  func testPostReport() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    let post = element("published.post.demo_x_1")
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
+    post.tap()
+    let chart = app.staticTexts["Likes, next to your typical post"]
+    for _ in 0..<6 where !(chart.exists && chart.isHittable) { app.swipeUp() }
+    XCTAssertTrue(chart.exists)
+    capture("Post report")
+    let improve = app.buttons["published.improve"]
+    for _ in 0..<4 where !(improve.exists && improve.isHittable) { app.swipeUp() }
+    XCTAssertTrue(app.staticTexts["What to change"].exists)
+    capture("Post suggestions")
+    improve.tap()
+    XCTAssertTrue(app.textViews.containing(NSPredicate(format: "value CONTAINS 'Read the report for my X post'")).firstMatch.waitForExistence(timeout: 5)
+      || app.textFields.containing(NSPredicate(format: "value CONTAINS 'Read the report for my X post'")).firstMatch.exists)
+    capture("Improve with agent")
+  }
+
+  func testRefreshWritesReport() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    let post = element("published.post.demo_x_8")
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
+    post.tap()
+    let refresh = app.buttons["Refresh Now"]
+    XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+    refresh.tap()
+    app.swipeUp()
+    XCTAssertTrue(app.staticTexts["Writing a new report…"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Times seen"].waitForExistence(timeout: 5))
+    capture("Report streaming")
+    XCTAssertTrue(app.buttons["Write Again"].waitForExistence(timeout: 15))
+    XCTAssertTrue(app.staticTexts["Likes, next to your typical post"].exists)
+    capture("Report written")
+  }
+
   func testTrackingPause() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("published")
@@ -215,13 +271,15 @@ final class MobileWorkspaceTests: XCTestCase {
     post.tap()
     let button = element("published.tracking")
     XCTAssertTrue(button.waitForExistence(timeout: 5))
-    XCTAssertEqual(button.label, "Resume Tracking")
-    XCTAssertTrue(app.staticTexts["Tracking paused 7 days after publishing"].exists)
-    capture("Tracking paused")
+    XCTAssertEqual(button.label, "Start Tracking")
+    XCTAssertTrue(app.staticTexts["Tracking is off"].exists)
+    capture("Tracking off")
     button.tap()
-    XCTAssertTrue(app.staticTexts["Tracking resumed"].waitForExistence(timeout: 5))
-    XCTAssertEqual(button.label, "Pause Tracking")
-    capture("Tracking resumed")
+    XCTAssertTrue(app.staticTexts["Tracking started"].waitForExistence(timeout: 5))
+    XCTAssertEqual(button.label, "Stop Tracking")
+    XCTAssertTrue(app.staticTexts["Tracking is on"].exists)
+    XCTAssertTrue(element("published.nextRefresh").label.hasPrefix("Next refresh in"))
+    capture("Tracking on")
   }
 
   func testPlatformSummaries() throws {

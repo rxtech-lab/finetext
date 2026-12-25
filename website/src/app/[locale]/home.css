@@ -64,85 +64,69 @@
   to { transform: translate(34px, 2px) rotate(-2deg) }
 }
 
-/* Features */
-.features {
+/* Features: chapters scroll past a stage that stays put. The panorama behind the canvas is
+   plain HTML, so MotionSwift only paints what moves. */
+.story { padding-block: 104px 60px }
+.story-intro { text-align: center }
+.story-intro h2 { margin-bottom: 18px }
+.story-intro > p:last-child { max-width: 520px; margin: 0 auto; font-size: 18px; line-height: 1.6; color: var(--muted); text-wrap: balance }
+.story-track {
   display: grid;
-  grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr);
+  grid-template-columns: minmax(0, .72fr) minmax(0, 1.28fr);
   gap: clamp(36px, 5vw, 76px);
-  align-items: center;
-  padding-block: 96px 110px;
 }
-.feature-controls { display: flex; flex-direction: column; margin: 32px 0 22px; border-top: 1px solid var(--line) }
-.feature-controls button {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-height: 60px;
-  padding: 0 4px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  background: none;
-  color: var(--muted);
-  font: 550 18px/1.3 var(--sans);
-  text-align: start;
-  cursor: pointer;
-  transition: color .18s, border-color .18s;
+.story-stage {
+  --stage-height: min(600px, 100svh - 80px);
+  grid-area: 1 / 2;
+  align-self: start;
+  position: sticky;
+  top: calc((100svh - var(--stage-height)) / 2);
+  margin-top: 48px;
 }
-.feature-controls button:is(:hover, [aria-pressed="true"]) { color: var(--accent) }
-.feature-controls button[aria-pressed="true"] { border-color: var(--accent); font-weight: 650 }
-.feature-controls svg { flex: none }
-.feature-body { min-height: 6.8em; margin: 0; font-size: 16px; line-height: 1.7; color: var(--muted) }
-.feature-body, .sample-result { animation: reveal .3s ease-out }
-@keyframes reveal { from { opacity: 0 } }
-
-.feature-stage {
+.story-stage figure {
   position: relative;
   display: grid;
   place-items: center;
-  min-height: 570px;
+  height: var(--stage-height);
   margin: 0;
-  padding: 40px;
   border-radius: 28px;
   overflow: hidden;
+  container-type: size;
   background: #cfe6f5;
 }
-.stage-backdrop { object-fit: cover; object-position: 18% 100% }
-.app-window {
+.stage-backdrop { position: absolute; left: 0; top: 0; width: auto; max-width: none; height: 100%; min-width: 100%; object-fit: cover }
+.stage-canvas {
   position: relative;
-  width: min(100%, 430px);
-  border-radius: 16px;
-  overflow: hidden;
-  background: #fffefb;
-  box-shadow: 0 24px 60px -18px #12305070, 0 0 0 1px #1230501a;
+  width: min(100cqw, 100cqh * 600 / 560);
+  height: auto;
+  opacity: 0;
+  transition: opacity .5s;
 }
-.window-title {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  height: 46px;
-  border-bottom: 1px solid var(--line);
-  font-size: 13px;
-  font-weight: 650;
-}
-.traffic-lights {
+.stage-canvas[data-ready="true"] { opacity: 1 }
+.stage-toggle {
   position: absolute;
-  left: 16px;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: #ed6a5e;
-  box-shadow: 18px 0 #f4bf4f, 36px 0 #61c554;
+  right: 14px;
+  bottom: 14px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
 }
-.window-content { padding: 22px }
-.window-content strong { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 650 }
-.window-content > strong { color: var(--muted) }
-.window-content p { margin: 8px 0 0; font-size: 15px; line-height: 1.65 }
-.sample-result { min-height: 178px; margin-top: 20px; padding: 16px 18px 18px; border-radius: 12px; background: #edf3ea }
-.sample-result strong { color: var(--accent) }
-.sample-result strong svg { width: 18px; height: 18px }
-.sample-result img { display: block; width: 100%; height: 130px; margin-top: 12px; border-radius: 8px; object-fit: cover; object-position: 70% 80% }
+.stage-toggle::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: #fffefbd9; transition: background-color .18s }
+.stage-toggle:hover::before { background: #fff }
+.stage-toggle svg { position: relative }
+
+.chapters { position: relative; grid-area: 1 / 1; margin: 0; padding: 0 0 0 30px; list-style: none }
+.chapters::before, .chapters::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; border-radius: 2px; background: var(--line) }
+.chapters::after { background: var(--accent); transform: scaleY(0); transform-origin: top }
+.chapters li { display: flex; align-items: center; min-height: 84svh }
+.chapters h3 { margin: 0 0 14px; font: 480 clamp(30px, 2.7vw, 38px)/1.14 var(--serif); letter-spacing: -.03em; text-wrap: balance }
+.chapters h3:lang(zh) { font-weight: 600; line-height: 1.3; letter-spacing: -.01em }
+.chapters p { margin: 0; font-size: 17px; line-height: 1.7; color: var(--muted); text-wrap: pretty }
 
 /* Models */
 .models { padding-block: 92px; background: #edf3ea; text-align: center }
@@ -183,8 +167,21 @@
   .flock { left: 81% }
 }
 @media (max-width: 900px) {
-  .features, .guides { grid-template-columns: minmax(0, 1fr); padding-block: 68px 72px }
-  .feature-body { min-height: 0 }
+  .guides { grid-template-columns: minmax(0, 1fr); padding-block: 68px 72px }
+  .story { padding-block: 72px 20px }
+  /* The stage pins to the top and its paper backing hides chapters as they pass beneath it. */
+  .story-track { display: block }
+  .story-stage {
+    --stage-height: min(100vw - 40px, 48svh);
+    top: 0;
+    z-index: 1;
+    margin-top: 24px;
+    padding-block: 12px;
+    background: linear-gradient(var(--paper) calc(100% - 12px), transparent);
+  }
+  .chapters { padding-left: 0 }
+  .chapters::before, .chapters::after { display: none }
+  .chapters li { min-height: 54svh }
   .models { padding-block: 68px }
 }
 @media (max-width: 580px) {
@@ -192,12 +189,57 @@
   .landscape img { object-position: 64% 100% }
   .hero-description { font-size: 16px }
   .flock { top: 72%; left: 52%; scale: .8 }
-  .feature-controls { margin-top: 24px }
-  .feature-controls button { min-height: 54px; font-size: 17px }
-  .feature-stage { min-height: 520px; padding: 18px; border-radius: 22px }
-  .window-content { padding: 18px }
+  .story-intro > p:last-child { font-size: 16px }
+  .story-stage figure { border-radius: 22px }
+  /* A smaller disc keeps the scene clear without shrinking the touch target. */
+  .stage-toggle { right: 0; bottom: 0 }
+  .stage-toggle::before { inset: 8px }
+  .stage-toggle svg { width: 14px; height: 14px }
+  .chapters p { font-size: 16px }
   .model-body { font-size: 16px }
   .guides li a { grid-template-columns: 24px minmax(0, 1fr) 18px; column-gap: 12px; font-size: 17px }
   .guides small { grid-column: 2; grid-row: 2; margin-top: -10px }
   .guides li svg { grid-column: 3; grid-row: 1 / span 2 }
 }
+
+/* Scroll-driven motion. Browsers without scroll timelines get the finished layout. */
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .landscape img { animation: sink linear both; animation-timeline: scroll(root); animation-range: 0 100svh }
+    .hero-copy { animation: depart linear both; animation-timeline: view(); animation-range: exit 45% exit 110% }
+
+    .story-track { view-timeline: --story block }
+    .stage-backdrop { animation: pan linear both; animation-timeline: --story; animation-range: contain }
+    .chapters::after { animation: fill linear both; animation-timeline: --story; animation-range: contain }
+    .chapters li > div { animation: pass linear both; animation-timeline: view(); animation-range: cover 8% cover 92% }
+
+    .story-intro > *, .models .wrap > *, .guide-intro > * { animation: rise ease-out both; animation-timeline: view(); animation-range: entry 0% entry 160% }
+    .models { animation: unfold ease-out both; animation-timeline: view(); animation-range: entry 0% cover 45% }
+    .model-options .MuiChip-root { animation: rise ease-out both; animation-timeline: view(); animation-range: entry 0% cover calc(16% + var(--order) * 4%) }
+    .guides li { animation: slide ease-out both; animation-timeline: view(); animation-range: entry 0% entry 190% }
+
+    @media (max-width: 900px) {
+      .chapters li > div { animation-name: pass-under }
+    }
+  }
+}
+@keyframes sink { to { transform: translateY(13%) scale(1.07) } }
+@keyframes depart { to { opacity: 0; transform: translateY(70px) scale(.96) } }
+@keyframes pan { to { transform: translateX(calc(100cqw - 100%)) } }
+/* WebKit misjudges progress when the zero-height start is left implicit. */
+@keyframes fill { from { transform: scaleY(0) } to { transform: scaleY(1) } }
+@keyframes pass {
+  0% { opacity: 0; transform: translateY(56px) }
+  32%, 66% { opacity: 1; transform: none }
+  100% { opacity: 0; transform: translateY(-56px) }
+}
+/* On small screens the pinned stage covers the top half, so chapters peak lower down. */
+@keyframes pass-under {
+  0% { opacity: 0; transform: translateY(40px) }
+  20%, 52% { opacity: 1; transform: none }
+  68%, 100% { opacity: 0; transform: none }
+}
+@keyframes rise { from { opacity: 0; transform: translateY(44px) } }
+@keyframes unfold { from { clip-path: inset(0 5% round 48px) } to { clip-path: inset(0 0 round 0px) } }
+/* Rows enter from the left, because an offset to the right would let phones scroll sideways. */
+@keyframes slide { from { opacity: 0; transform: translateX(-48px) } }

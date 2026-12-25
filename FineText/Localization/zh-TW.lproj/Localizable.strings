@@ -70,6 +70,11 @@
 "flows" = "工作流程";
 "maxParallelSteps" = "最大平行步驟數";
 "parallelStepsHint" = "工作流程中的獨立步驟可以同時執行。設為 1 時，每次只會執行一個步驟。";
+"defaultAgents" = "預設代理程式";
+"flowStepAgent" = "工作流程步驟";
+"reportAgent" = "已發布內容報告";
+"lastRewriteModel" = "上次使用的改寫模型";
+"defaultAgentsHint" = "設為自動的工作流程步驟會使用工作流程代理程式。每次重新整理貼文時，報告代理程式都會撰寫一份新報告，並會收到貼文的文字和數據、工作流程的指令，以及用來比較的部分其他貼文。";
 "quickSaveFolder" = "快速儲存資料夾";
 "updates" = "更新";
 "automaticallyCheckForUpdates" = "自動檢查更新";

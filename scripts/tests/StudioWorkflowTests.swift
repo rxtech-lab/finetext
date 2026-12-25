@@ -3143,6 +3143,48 @@ actor SendCounter {
     print("PASS: browser post links, Composer publication and revision state, manual counts, duplicate protection and authorized analytics")
   }
 
+  @MainActor static func verifyTrackingAccountChange(in directory: URL) async throws {
+    let store = StudioPersistence.makeContainer(url: directory.appending(path: "relink.store")).container
+    let context = store.mainContext
+    let service = PerformanceTrackingService(context: context)
+    let old = PublishingAccount(platform: .x, handle: "@original", displayName: "Old", isSimulated: true)
+    let post = PublishedPost(platform: .x, accountID: old.id, accountHandle: old.handle, title: "Test",
+                             caption: "Published", publishedURL: "https://x.com/original/status/123", remotePostID: "123")
+    context.insert(old)
+    context.insert(post)
+    let first = await service.refresh(post: post, account: old, manual: true)!
+    let originalID = post.id
+    let previousID = old.id
+    context.delete(old)
+    let replacement = PublishingAccount(platform: .x, handle: "@original", displayName: "New", isSimulated: true)
+    context.insert(replacement)
+    try context.save()
+    let skipped = await service.refreshDuePosts(posts: [post], accounts: [replacement], manual: true)
+    precondition(skipped == 0 && service.lastError != nil && post.accountID == previousID)
+    try service.setTrackingPaused(true, for: post)
+    for invalid in [
+      PublishingAccount(platform: .youtube, handle: "@original", displayName: "Other", isSimulated: true),
+      PublishingAccount(platform: .x, handle: "@expired", displayName: "Expired", analyticsPermission: .expired, isSimulated: true)
+    ] {
+      context.insert(invalid)
+      do {
+        try await service.changeTrackingAccount(for: post, to: invalid)
+        preconditionFailure("Invalid account accepted")
+      } catch PublishedLinkError.invalidAccount {}
+      precondition(post.accountID == previousID)
+    }
+    try await service.changeTrackingAccount(for: post, to: replacement)
+    let reader = ModelContext(store)
+    let saved = try reader.fetch(FetchDescriptor<PublishedPost>())
+    precondition(saved.count == 1 && saved[0].id == originalID && saved[0].accountID == replacement.id)
+    precondition(saved[0].isTrackingPaused && saved[0].analyticsState == .active && saved[0].remotePostID == "123")
+    precondition(saved[0].latestSnapshot?.id == first.id && saved[0].lastRefreshSucceededAt == first.capturedAt)
+    try service.setTrackingPaused(false, for: post)
+    let refreshed = await service.refreshDuePosts(posts: [post], accounts: [replacement], manual: true)
+    precondition(refreshed == 1 && post.snapshots.count == 2 && service.lastError == nil)
+    print("PASS: reconnecting preserves published post identity, pause state and snapshots, then refreshes")
+  }
+
   @MainActor static func verifyTrackingPause(in directory: URL) async throws {
     let store = StudioPersistence.makeContainer(url: directory.appending(path: "tracking-pause.store")).container
     let context = store.mainContext
@@ -3193,9 +3235,29 @@ actor SendCounter {
     print("PASS: tracking pauses after 7 days, resumes, and persists the user's choice")
   }
 
+  @MainActor static func verifyCheckoutCallback() async {
+    let url = URL(string: "https://checkout.stripe.com/test")!
+    for accepted in [true, false] {
+      let opened = await openCheckoutURL(url) { requestedURL, completion in
+        precondition(requestedURL == url)
+        DispatchQueue.global().async {
+          dispatchPrecondition(condition: .notOnQueue(.main))
+          completion(accepted)
+        }
+      }
+      MainActor.preconditionIsolated()
+      precondition(opened == accepted)
+    }
+    print("PASS: checkout handles browser success and failure from a background queue")
+  }
+
   @MainActor static func main() async throws {
     let tempDir = URL(fileURLWithPath: CommandLine.arguments[1])
+    await verifyCheckoutCallback()
     try await verifyTrackingPause(in: tempDir)
+    try await verifyTrackingStatus(in: tempDir)
+    verifyDefaultAgents()
+    try await verifyTrackingAccountChange(in: tempDir)
     try await verifyPublishedLinks(in: tempDir)
     try await LinkedInPublishingTests.run(in: tempDir)
     try await verifyEmailStepAndOAuth(in: tempDir)
@@ -3617,6 +3679,7 @@ actor SendCounter {
     precondition(!firstXAcct.canAutoRefreshAnalytics, "Exhausted metered budget must stop automatic refreshes")
 
     try verifyInsightDashboard(posts: allPosts)
+    try await verifyPostReports(posts: allPosts, in: analyticsCtx)
 
     // Post comparisons and flow revision preserving v2
     let insightsService = InsightsAgentService(context: analyticsCtx)

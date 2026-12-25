@@ -2,9 +2,11 @@ import Charts
 import SwiftUI
 
 /// Section 6 Published dashboard with multi-axis filters, native platform KPIs (0 vs — vs Processing),
-/// Swift Charts time-series engagement curves preserving missed-observation gaps, and the latest report.
+/// one tracking card, Swift Charts time-series engagement curves preserving missed-observation gaps, and the post's report.
 struct PublishedDashboardView: View {
   @Environment(StudioController.self) private var studio
+  @Environment(\.openSettings) private var openSettings
+  @AppStorage(DefaultsKey.settingsTab) private var settingsTab = SettingsTab.general
   @State private var platformFilter: PublishingPlatform? = nil
   @State private var flowFilter: String = "All"
   @State private var languageFilter: String = "All"
@@ -12,6 +14,8 @@ struct PublishedDashboardView: View {
   @State private var daysFilter: Int = 30
   @State private var selectedMetric: MetricKey = .impressions
   @State private var pendingDeletion: PublishedPost?
+  @State private var editingPost: PublishedPost?
+  @State private var startingPost: PublishedPost?
   @State private var addingLink = false
   @State private var refreshRequest = RefreshConfirmation()
   @State private var recording: PublishedPost?
@@ -62,7 +66,15 @@ struct PublishedDashboardView: View {
           .help("Add a post published in your browser")
       }
     }
-    .confirmRefresh(refreshRequest)
+    .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
+    .startTracking($startingPost, account: startingPost.flatMap(account(for:)))
+    .sheet(item: $editingPost) { post in
+      EditPublishedPostSheet(post: post) {
+        studio.reloadAll()
+        studio.selectedPublishedPostID = post.id
+        studio.showOverlay("Analytics account updated", symbol: "checkmark.circle")
+      }
+    }
     .sheet(isPresented: $addingLink) {
       PublishedLinkSheet(draftID: studio.analyticsDraft?.id) { post in
         studio.reloadAll()
@@ -187,29 +199,14 @@ struct PublishedDashboardView: View {
           Text(post.latestSnapshot.map { "\($0.formattedValue(for: key)) \(key.displayName.lowercased())" } ?? "Manual tracking")
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
-        } else if post.analyticsState == .reconnectRequired {
-          HStack {
-            Text("Access expired")
-              .font(.caption2)
-              .foregroundStyle(.orange)
-            Spacer()
-            Button("Reconnect") { studio.selectedDestination = .accounts }
-              .buttonStyle(.bordered)
-              .controlSize(.mini)
-          }
-        } else if post.analyticsState == .unavailable || post.analyticsState == .revoked {
-          Text("Analytics: —")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        } else if let latest = post.latestSnapshot,
-                  let primaryKey = MetricKey.nativeKeys(for: post.platform).first {
-          Text("\(latest.formattedValue(for: primaryKey)) \(primaryKey.displayName.lowercased())\(post.isTrackingPaused ? " · Paused" : "")")
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
         } else {
-          Text(post.isTrackingPaused ? "Tracking paused" : "Collecting snapshots…")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+          if post.trackingStatus(account: account(for: post)) != .unavailable, let latest = post.latestSnapshot,
+             let primaryKey = MetricKey.nativeKeys(for: post.platform).first {
+            Text("\(latest.formattedValue(for: primaryKey)) \(primaryKey.displayName.lowercased())")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+          if let status = post.trackingStatus(account: account(for: post)) { PostTrackingLabel(status: status) }
         }
       }
       .padding(.vertical, 4)
@@ -218,9 +215,17 @@ struct PublishedDashboardView: View {
     .listStyle(.inset)
     .contextMenu(forSelectionType: UUID.self) { ids in
       if let post = filteredPosts.first(where: { ids.contains($0.id) }) {
-        if post.canPauseTracking {
-          trackingButton(for: post)
+        if post.canEditTrackingAccount {
+          Button("Edit…", systemImage: "pencil") { editingPost = post }
+        }
+        switch post.trackingStatus(account: account(for: post)) {
+        case .on:
+          Button("Stop Tracking", systemImage: "moon.zzz") { Task { await studio.stopTracking(post) } }
           Divider()
+        case .off:
+          Button("Start Tracking", systemImage: "play") { startingPost = post }
+          Divider()
+        default: EmptyView()
         }
         Button("Delete…", systemImage: "trash", role: .destructive) {
           pendingDeletion = post
@@ -251,16 +256,12 @@ struct PublishedDashboardView: View {
     }
   }
 
-  private func trackingButton(for post: PublishedPost) -> some View {
-    let paused = post.isTrackingPaused
-    return Button(paused ? "Resume Tracking" : "Pause Tracking", systemImage: paused ? "play" : "pause") {
-      Task { await studio.setTrackingPaused(!paused, for: post) }
-    }
+  private func account(for post: PublishedPost) -> PublishingAccount? {
+    studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }
   }
 
   private func accountLabel(for post: PublishedPost) -> String {
-    studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }?.accountLabel
-      ?? post.accountHandle
+    account(for: post)?.accountLabel ?? post.accountHandle
   }
 
   @ViewBuilder
@@ -302,6 +303,9 @@ struct PublishedDashboardView: View {
             }
           }
 
+          PostTrackingCard(post: post, account: account(for: post), onChooseAccount: { editingPost = post },
+                           onReconnect: { studio.selectedDestination = .accounts })
+
           if let metric = post.manualAudienceMetric {
             HStack {
               VStack(alignment: .leading, spacing: 4) {
@@ -322,17 +326,17 @@ struct PublishedDashboardView: View {
                   Text(key.displayName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                  if post.analyticsState == .reconnectRequired {
+                  if let latest {
+                    Text(latest.formattedValue(for: key))
+                      .font(.title3.weight(.semibold).monospacedDigit())
+                  } else if post.analyticsState == .reconnectRequired {
                     Text("Reconnect")
                       .font(.headline)
                       .foregroundStyle(.orange)
-                  } else if post.analyticsState == .unavailable || post.analyticsState == .revoked {
+                  } else {
                     Text("—")
                       .font(.title3.weight(.semibold))
                       .foregroundStyle(.secondary)
-                  } else {
-                    Text(latest?.formattedValue(for: key) ?? "—")
-                      .font(.title3.weight(.semibold).monospacedDigit())
                   }
                 }
                 .padding(12)
@@ -424,74 +428,15 @@ struct PublishedDashboardView: View {
               Text(latest.map { "Last recorded \($0.capturedAt.formatted())" } ?? "Open the post and record the current total to start the chart.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            } else {
-              if let account = studio.accounts.first(where: { $0.id == post.accountID }) {
-                ServerTrackingButton(post: post, account: account)
-              }
-              HStack {
-                if let lastOK = post.lastRefreshSucceededAt {
-                  Text("Last refreshed \(lastOK.formatted(.relative(presentation: .named)))")
-                } else {
-                  Text("Not yet refreshed")
-                }
-                if post.isTrackingPaused {
-                  Text("· \(post.trackingPauseReason)")
-                } else if let next = post.nextRefreshAt {
-                  Text("· Next refresh \(next.formatted(.relative(presentation: .named)))")
-                }
-                Spacer()
-                if post.canPauseTracking {
-                  trackingButton(for: post)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                Button("Refresh This Post") {
-                  let acct = studio.accounts.first { $0.id == post.accountID && $0.platform == post.platform }
-                  refreshRequest.ask([post], accounts: studio.accounts) {
-                    Task {
-                      let snapshot = await studio.performanceService.refresh(post: post, account: acct, manual: true)
-                      studio.reloadAll()
-                      guard post.modelContext != nil else { return }
-                      guard let snapshot, !snapshot.isGap else {
-                        studio.showOverlay(studio.performanceService.lastError ?? "Couldn’t refresh this post. Check its original account and analytics access.", symbol: "exclamationmark.triangle", isError: true)
-                        return
-                      }
-                      studio.showOverlay("Captured new local snapshot for \(post.title)", symbol: "chart.line.uptrend.xyaxis")
-                    }
-                  }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(post.isTrackingPaused)
-              }
-              .font(.caption)
-              .foregroundStyle(.secondary)
             }
           }
 
-          VStack(alignment: .leading, spacing: 10) {
-            Text("INSIGHTS")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.secondary)
-            Text(studio.analyticsReports.first?.findingHeadline ?? "Explore how your posts performed.")
-              .font(.callout.weight(.medium))
-            Text("Reports compare posts 24 hours after publishing and can suggest a change to your flow.")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-              Button("Open Insights") { studio.selectedDestination = .insights }
-                .buttonStyle(.bordered)
-              Button("View Reports") {
-                studio.showsInsightReports = true
-                studio.selectedDestination = .insights
-              }
-              .buttonStyle(.borderedProminent)
+          if !post.platform.isEmail {
+            PostReportSection(post: post) {
+              settingsTab = .general
+              openSettings()
             }
           }
-          .padding(16)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-          .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
         }
         .padding(24)
       }
