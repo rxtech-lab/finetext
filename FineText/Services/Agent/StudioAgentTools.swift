@@ -305,6 +305,7 @@ extension AgentToolCall {
           "active_flow_id": studio.selectedWorkflow?.id.uuidString ?? NSNull(),
           "active_run_id": studio.activeRun?.id.uuidString ?? NSNull(),
           "drafts": studio.drafts.map { draftSummary($0) },
+          "draft_folders": studio.draftFolders.map { ["id": $0.id.uuidString, "name": $0.displayName] },
           "flows": studio.activeWorkflows.map { flowSummary($0, includeSteps: false) },
           "custom_platforms": studio.preferences.customPlatforms.flatMap(\.choices).map { customSummary($0) },
           "active_compositions": activeComps.map { compositionSummary($0, studio: studio) },
@@ -2105,6 +2106,7 @@ extension AgentToolCall {
     [
       "id": draft.id.uuidString,
       "title": draft.displayTitle,
+      "folder_id": draft.folderID?.uuidString ?? NSNull(),
       "original_text_preview": String(draft.originalText.prefix(240)),
       "flow_id": draft.selectedWorkflowID?.uuidString ?? NSNull(),
       "platforms": draft.enabledPlatforms.map(\.rawValue),

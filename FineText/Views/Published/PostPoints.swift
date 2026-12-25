@@ -198,7 +198,7 @@ extension View {
         Button("Refresh") { request.action?(); request.action = nil }
         Button("Cancel", role: .cancel) { request.action = nil }
     } message: {
-      if writesReports { Text("Your report agent then writes a new report for each refreshed post.") }
+      if writesReports { Text("Your report agent updates each refreshed post’s report and the overall report for its draft.") }
     }
     .alert("Couldn’t load prices", isPresented: Binding(get: { request.failure != nil },
       set: { if !$0 { request.failure = nil } })) { Button("OK") {} } message: { Text(request.failure ?? "") }

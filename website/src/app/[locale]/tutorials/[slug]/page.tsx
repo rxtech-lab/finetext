@@ -1,11 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { isLocale } from "@/lib/locales";
+import { isLocale, locales } from "@/lib/locales";
 import { tutorialUI, tutorialsFor, tutorialAppLinks } from "@/lib/tutorials";
 import { TutorialImage } from "@/components/tutorial-image";
 import dimensions from "@/lib/tutorial-images.json";
 import { SiteHeader, SiteFooter } from "@/components/site-chrome";
+export function generateStaticParams() {
+  return locales.flatMap(locale => tutorialsFor(locale).map(guide => ({ locale, slug: guide.slug })));
+}
 type Props = { params: Promise<{ locale: string; slug: string }> };
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { locale, slug } = await params;

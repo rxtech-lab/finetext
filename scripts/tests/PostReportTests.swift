@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import PDFKit
 import SwiftData
 
 extension StudioWorkflowTests {
@@ -74,7 +76,7 @@ extension StudioWorkflowTests {
     var streamed = false
     func run(_ posts: [PublishedPost], asked: Bool = true, _ generate: @escaping PostReportWriter.Generate) async -> PostReportStore.Outcome {
       await withCheckedContinuation { done in
-        store.write(posts, among: { allPosts }, by: .init(name: "Test agent", isLocal: true, generate: generate), in: context, asked: asked) { done.resume(returning: $0) }
+        store.write(ReportSubject.refreshing(posts), among: { allPosts }, by: .init(name: "Test agent", isLocal: true, generate: generate), in: context, asked: asked) { done.resume(returning: $0) }
       }
     }
     let allPosts = posts
@@ -82,11 +84,11 @@ extension StudioWorkflowTests {
       prompts.append(prompt)
       guard prompts.count > 1 else { return "nothing" }
       onDelta(demoReply)
-      if case .writing(let draft?) = store.phase(post.id) { streamed = draft.spec == content.spec }
+      if case .writing(let draft?) = store.phase(.post(post.id)) { streamed = draft.spec == content.spec }
       return demoReply
     }
     precondition(outcome == .finished(count: 1) && prompts.count == 2 && prompts[1].contains("previous reply couldn't be used"))
-    precondition(streamed && store.phase(post.id) == nil)
+    precondition(streamed && store.phase(.post(post.id)) == nil)
     precondition(prompts[0].contains(post.caption) && prompts[0].contains("FLOW: none"))
 
     // Refreshing many posts writes one report at a time and leaves out posts without numbers. A failure stops the rest.
@@ -94,7 +96,7 @@ extension StudioWorkflowTests {
     var running = 0
     let batch = await run([unmeasured] + others, asked: false) { _, _ in
       running += 1
-      precondition(running == 1 && others.contains { store.phase($0.id) == .writing(nil) })
+      precondition(running == 1 && others.contains { store.phase(.post($0.id)) == .writing(nil) })
       try await Task.sleep(for: .milliseconds(5))
       running -= 1
       return demoReply
@@ -105,7 +107,7 @@ extension StudioWorkflowTests {
       calls += 1
       throw APIError.http(0, "Signed out")
     }
-    precondition(failed == .failed(APIError.http(0, "Signed out").localizedDescription) && calls == 1 && others.allSatisfy { store.phase($0.id) == nil })
+    precondition(failed == .failed(APIError.http(0, "Signed out").localizedDescription) && calls == 1 && others.allSatisfy { store.phase(.post($0.id)) == nil })
     // One unreadable report is asked for twice, then the others are still written.
     calls = 0
     let partly = await run(Array(others), asked: false) { _, _ in
@@ -134,10 +136,226 @@ extension StudioWorkflowTests {
     precondition((summary["suggestions"] as? [[String: String]])?.map { $0["applies_to"] } == ["draft", "flow", "next"])
     let gone = PostReportWriter.agentSummary(saved, of: post, draftID: nil, flow: nil)
     precondition(JSONSerialization.isValidJSONObject(gone) && gone["draft_id"] is NSNull && gone["flow_id"] is NSNull)
+    // Reuse both report identities. A filtered comparison must never become a draft report.
+    let video = posts.first { $0.platform == .youtube }!
+    for item in [post, video, unmeasured] { item.draftID = draftID }
+    let comparison = InsightReport(question: "Earlier comparison", scopeSummary: "", modelMode: .local, modelName: "A",
+      findingHeadline: "Untouched", findingDetails: "", comparisons: [], comparablePostCount: 0, excludedPostCount: 0,
+      exclusionReasons: [], supportingPostIDs: [], excludedPostIDs: [], caveatText: "")
+    comparison.draftID = draftID
+    context.insert(comparison)
+    try context.save()
+    let group = PostReportFacts(draftID: draftID, posts: posts)!
+    precondition(Set(group.comparedPostIDs) == [post.id, video.id] && group.excludedPostIDs == [unmeasured.id])
+    precondition(group.values["compare.likes"]?.arrayValue?.count == 2 && group.values["compare.views"] == nil)
+    let key = group.draftRows.first { $0.id == post.id }!.key
+    precondition(group.evidence("\(key).impressions")?.contains("X") == true)
+    let subjects = ReportSubject.refreshing([post, video, post])
+    precondition(subjects == [.post(post.id), .post(video.id), .draft(draftID)])
+    let groupReply = PostReportWriter.demoDraftReply(names: Set(group.values.keys))
+    let chartFirst = PostReportWriter.draft(#"{"spec":{"root":"a","elements":{"a":{"type":"Stat","props":{"value":{"$data":"latest.posts"}}}}}"#, facts: group)
+    precondition(chartFirst?.spec?.elements["a"]?.props["value"]?.numberValue == 2)
+    let first = await run([post]) { prompt, onDelta in
+      if prompt.contains("Write one draft report") {
+        precondition(prompt.contains(video.caption) && !prompt.contains(top.caption) && !prompt.contains("PRIOR REPORT:"))
+        // The model sends the opening brace, a burst of Chinese text, then pauses before the headline.
+        let prefix = #"{"summary":"开头很清晰","strengths":[{"title":"简洁","detail":"对比具体"#
+        onDelta("{")
+        onDelta(String(prefix.dropFirst()))
+        try await Task.sleep(for: .milliseconds(180))
+        guard case .writing(let partial?) = store.phase(.draft(draftID)) else { preconditionFailure("Lost a burst during the pause") }
+        precondition(partial.headline.isEmpty && partial.summary == "开头很清晰" && partial.strengths.first?.detail == "对比具体")
+        precondition(store.receivedCharacters == prefix.count)
+        let notSaved = try ReportSubject.draft(draftID).saved(in: context)
+        precondition(notSaved == nil)
+        let rest = #""}],"headline":"First report","# + String(groupReply[groupReply.range(of: #""problems":"#)!.lowerBound...])
+        onDelta(rest)
+        return prefix + rest
+      }
+      precondition(prompt.contains("PRIOR REPORT:") && prompt.contains(content.headline))
+      return demoReply
+    }
+    precondition(first == .finished(count: 2))
+    let initial = try ReportSubject.draft(draftID).saved(in: context)!
+    let groupID = initial.id, created = initial.createdAt
+    precondition(initial.dashboard?.strengths?.isEmpty == false && initial.excludedPostIDs == [unmeasured.id])
+    let original = post.latestSnapshot!.rawMetrics
+    post.latestSnapshot!.rawMetrics["likes"] = 9876
+    let second = await run([post]) { prompt, onDelta in
+      precondition(prompt.contains("PRIOR REPORT:") && prompt.contains("9876"))
+      if prompt.contains("Write one draft report") {
+        let updatedReply = groupReply.replacingOccurrences(of: "The walkthrough", with: "Updated walkthrough")
+        let split = updatedReply.range(of: #""suggestions":"#)!.lowerBound
+        onDelta(String(updatedReply[..<split]))
+        guard case .writing(let partial?) = store.phase(.draft(draftID)) else { preconditionFailure("No live update") }
+        precondition(partial.spec != nil && partial.headline.hasPrefix("Updated") && partial.suggestions.isEmpty)
+        precondition(initial.findingHeadline == "First report", "Do not persist partial revisions")
+        onDelta(String(updatedReply[split...]))
+        return updatedReply
+      }
+      return demoReply
+    }
+    precondition(second == .finished(count: 2))
+    precondition(store.receivedCharacters == 0)
+    let persisted = try ModelContext(context.container).fetch(FetchDescriptor<InsightReport>())
+    let updated = persisted.filter { $0.subject == .draft(draftID) }
+    precondition(updated.count == 1 && updated[0].id == groupID && updated[0].createdAt == created && updated[0].updatedAt != nil)
+    precondition(updated[0].findingHeadline.hasPrefix("Updated walkthrough") && comparison.findingHeadline == "Untouched")
+    let individual = persisted.filter { $0.postID == post.id }
+    precondition(individual.count == 1 && individual[0].id == saved.id && individual[0].dashboard?.spec?.elements["likes"]?.props["value"]?.numberValue == 9876)
+    let failedRevision = await run([post]) { _, _ in "invalid" }
+    guard case .failed = failedRevision else { preconditionFailure("An invalid edit should fail") }
+    precondition(initial.findingHeadline.hasPrefix("Updated walkthrough"))
+    post.latestSnapshot!.rawMetrics = original
+    for item in [post, video, unmeasured] { item.draftID = nil }
+    try context.save()
+    print("PASS: draft and individual reports edit in place, isolate evidence and survive invalid edits")
+
     // Reports from earlier versions have no visuals.
     let old = try JSONDecoder().decode(InsightDashboard.self, from: Data(#"{"title":"T","answer":"A"}"#.utf8))
     precondition(old.spec == nil && old.problems == nil && old.answer == "A")
+    try verifyReportPDFExport(postReport: saved, draftReport: updated[0], comparisonReport: comparison)
     print("PASS: post reports explain problems and changes, reach the agent, stream, chart only measured numbers, retry once, queue after a refresh and are saved with their visuals")
+  }
+
+  @MainActor static func verifyReportPDFExport(postReport: InsightReport, draftReport: InsightReport, comparisonReport: InsightReport) throws {
+    // Post report with charts, stats, findings and suggestions.
+    let postDoc = ReportPDFDocument(report: postReport)
+    let postData = try ReportPDFRenderer.render(postDoc)
+    precondition(postData.starts(with: Data("%PDF-".utf8)), "PDF must start with %PDF- header")
+    guard let postPDF = PDFDocument(data: postData) else { preconditionFailure("Post PDF could not be parsed") }
+    precondition(postPDF.pageCount >= 1)
+    let pageRect = postPDF.page(at: 0)!.bounds(for: .mediaBox)
+    precondition(abs(pageRect.width - 612) < 1 && abs(pageRect.height - 792) < 1, "Expected US Letter page size")
+    let postText = postPDF.string ?? ""
+    precondition(postText.contains("POST PERFORMANCE REPORT"))
+    precondition(postText.contains(postDoc.title))
+    precondition(postText.contains("Page 1 of \(postPDF.pageCount)"))
+    precondition(postText.contains("Recommended Actions") || postText.contains("RECOMMENDED ACTIONS"))
+
+    // Draft report filename sanitization and kind badge.
+    let draftDoc = ReportPDFDocument(report: draftReport, titleOverride: "Launch / Q1: Overview")
+    precondition(draftDoc.kind == .draft)
+    precondition(!draftDoc.suggestedFilename.contains("/") && !draftDoc.suggestedFilename.contains(":") && draftDoc.suggestedFilename.hasSuffix(".pdf"))
+    let draftData = try ReportPDFRenderer.render(draftDoc)
+    guard let draftPDF = PDFDocument(data: draftData) else { preconditionFailure("Draft PDF could not be parsed") }
+    precondition((draftPDF.string ?? "").contains("DRAFT PERFORMANCE REPORT"))
+
+    // Comparison report with table and suggested workflow revision.
+    comparisonReport.groupComparisonsData = (try? JSONEncoder().encode([
+      InsightGroupComparison(groupName: "Short opening", postCount: 8, metricLabel: "Engagement rate", medianValue: 0.064, formattedValue: "6.4%"),
+      InsightGroupComparison(groupName: "Long opening", postCount: 6, metricLabel: "Engagement rate", medianValue: 0.031, formattedValue: "3.1%"),
+    ])) ?? Data()
+    comparisonReport.suggestedWorkflowID = UUID()
+    comparisonReport.suggestedWorkflowName = "Launch Flow"
+    comparisonReport.suggestedStepTitle = "Rewrite for X"
+    comparisonReport.oldInstruction = "Summarize the launch."
+    comparisonReport.newInstruction = "Open with one concrete benefit in under 10 words."
+    let compDoc = ReportPDFDocument(report: comparisonReport)
+    let compData = try ReportPDFRenderer.render(compDoc)
+    guard let compPDF = PDFDocument(data: compData) else { preconditionFailure("Comparison PDF could not be parsed") }
+    let compText = compPDF.string ?? ""
+    precondition(compText.contains("INSIGHTS ANALYSIS REPORT") && compText.contains("Short opening") && compText.contains("6.4%") && compText.contains("Rewrite for X"))
+
+    // Long report forces multi-page pagination with accurate Page X of Y footers.
+    let manyProblems = (1...8).map { i in
+      PostProblem(title: "Finding \(i): Reader retention dropped early",
+                  detail: "Across multiple observations, readers paused before the main takeaway and rarely scrolled past the opening paragraph.",
+                  evidence: "Impressions: \(i * 1000). Your typical post: 4,200.")
+    }
+    let manySuggestions = (1...6).map { i in
+      PostSuggestion(target: i % 2 == 0 ? .flow : .draft,
+                     title: "Action \(i): Tighten the opening hook",
+                     detail: "Lead with the specific outcome the reader gets in the first sentence, then end with one focused question.")
+    }
+    let longDoc = ReportPDFDocument(
+      kind: .post,
+      title: "Multi-Page Launch Retrospective",
+      headline: "Strong early discovery was offset by a slow second day.",
+      summary: "This extended test report verifies clean multi-page pagination, running headers, and exact page numbering.",
+      scopeSummary: "X · Compared with 14 other posts 4d after publishing",
+      modelName: "FineText Test Agent",
+      writtenAt: .now,
+      caveatText: "Topic, timing and audience can also affect results.",
+      strengths: Array(manyProblems.prefix(4)),
+      problems: manyProblems,
+      suggestions: manySuggestions,
+      spec: postDoc.spec,
+      comparisons: [],
+      comparablePostCount: 14,
+      excludedPostCount: 0,
+      exclusionReasons: [],
+      revision: nil
+    )
+    let longData = try ReportPDFRenderer.render(longDoc)
+    guard let longPDF = PDFDocument(data: longData) else { preconditionFailure("Multi-page PDF could not be parsed") }
+    precondition(longPDF.pageCount >= 2, "Expected multi-page PDF, got \(longPDF.pageCount)")
+    let lastPageText = longPDF.page(at: longPDF.pageCount - 1)?.string ?? ""
+    precondition(lastPageText.contains("Page \(longPDF.pageCount) of \(longPDF.pageCount)"))
+
+    // Two-column Grid of Cards after side-by-side charts must move together to page 2 without splitting columns.
+    let gridSpecJSON = #"""
+    {
+      "root": "root",
+      "elements": {
+        "root": {"type": "Stack", "props": {"gap": "large"}, "children": ["stats", "charts", "notesGrid", "nextCallout", "allNumbers"]},
+        "stats": {"type": "Grid", "props": {"columns": 3}, "children": ["s1", "s2", "s3"]},
+        "s1": {"type": "Stat", "props": {"label": "Views", "format": "number", "value": 356, "detail": "Most came early"}},
+        "s2": {"type": "Stat", "props": {"label": "Engagement rate", "format": "percent", "value": 0.028, "detail": "Likes and replies"}},
+        "s3": {"type": "Stat", "props": {"label": "Reply rate", "format": "percent", "value": 0.014, "detail": "Half were replies"}},
+        "charts": {"type": "Grid", "props": {"columns": 2}, "children": ["c1", "c2"]},
+        "c1": {"type": "LineChart", "props": {"title": "Views over time", "format": "number", "items": [{"label": "0h", "value": 150}, {"label": "6h", "value": 330}, {"label": "8h", "value": 356}]}},
+        "c2": {"type": "LineChart", "props": {"title": "Replies over time", "format": "number", "items": [{"label": "0h", "value": 1}, {"label": "6h", "value": 5}, {"label": "8h", "value": 5}]}},
+        "notesGrid": {"type": "Grid", "props": {"columns": 2}, "children": ["helped", "hurt"]},
+        "helped": {"type": "Card", "props": {"title": "What may have helped"}, "children": ["helpedList"]},
+        "helpedList": {"type": "List", "props": {"items": [
+          "Opening with a blunt question may have invited readers to answer back.",
+          "Sharing a concrete everyday example gave people something specific to discuss."
+        ]}},
+        "hurt": {"type": "Card", "props": {"title": "What may have hurt", "tone": "warning"}, "children": ["hurtList"]},
+        "hurtList": {"type": "List", "props": {"items": [
+          "The post packs many topics at once, so some readers may stop early.",
+          "It went out on a holiday when fewer people were checking X.",
+          "With small numbers from eight hours, plain chance may also play a big part."
+        ]}},
+        "nextCallout": {"type": "Callout", "props": {"title": "What to try next", "tone": "success", "text": "Pull one sharp idea into a shorter post ending with a single question."}},
+        "allNumbers": {"type": "Disclosure", "props": {"title": "All post numbers"}, "children": ["kv"]},
+        "kv": {"type": "KeyValue", "props": {"items": [
+          {"label": "Impressions", "value": 356, "format": "number"},
+          {"label": "Likes", "value": 5, "format": "number"},
+          {"label": "Replies", "value": 5, "format": "number"}
+        ]}}
+      }
+    }
+    """#
+    let gridSpec = try JSONDecoder().decode(AgentUISpec.self, from: Data(gridSpecJSON.utf8))
+    let gridDoc = ReportPDFDocument(
+      kind: .post,
+      title: "Two-Column Grid Pagination Test",
+      headline: "Early replies were strong, though views slowed after six hours.",
+      summary: "Verifies multi-column cards stay together on the same page instead of splitting across page breaks.",
+      scopeSummary: "X · No other posts to compare with yet",
+      modelName: "FineText Test Agent",
+      writtenAt: .now,
+      caveatText: "Topic, timing and audience can also affect results.",
+      strengths: [],
+      problems: [],
+      suggestions: [],
+      spec: gridSpec,
+      comparisons: [],
+      comparablePostCount: 0,
+      excludedPostCount: 0,
+      exclusionReasons: [],
+      revision: nil
+    )
+    let gridData = try ReportPDFRenderer.render(gridDoc)
+    guard let gridPDF = PDFDocument(data: gridData) else { preconditionFailure("Grid PDF could not be parsed") }
+    precondition(gridPDF.pageCount == 2, "Expected 2 pages for two-column grid report, got \(gridPDF.pageCount)")
+    let gridPage2 = gridPDF.page(at: 1)?.string ?? ""
+    precondition(gridPage2.contains("What may have helped") && gridPage2.contains("What may have hurt")
+                 && gridPage2.contains("What to try next") && gridPage2.contains("All post numbers"),
+                 "Both grid columns and following sections must stay cleanly together on page 2")
+    print("PASS: local green paper PDF export renders post, draft, comparison, and multi-page reports cleanly")
   }
 
   @MainActor static func verifyTrackingStatus(in directory: URL) async throws {

@@ -8,7 +8,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { execute, runDue } from "../src/lib/posts/service";
 import { prices } from "../src/lib/posts/billing";
-import type { Operation } from "../src/lib/posts/contracts";
+import { requestSchema, type Operation } from "../src/lib/posts/contracts";
 
 test("receipts, credit reservations, failure recovery, and private scheduled snapshots", async () => {
   process.env.TURSO_DATABASE_URL = "file::memory:";
@@ -226,7 +226,30 @@ test("receipts, credit reservations, failure recovery, and private scheduled sna
     const saved = await execute(user, manual);
     assert.deepEqual(saved.metrics, { impressions: 0 });
     assert.deepEqual(await execute(user, manual), saved);
-    assert.equal((await execute(user, { action: "history", postID })).snapshots.length, 2);
+    const correction = {
+      action: "correctCount", postID, platform: "x", key: manual.key,
+      capturedAtMS: Math.round(saved.capturedAt * 1000), previous: 0, value: 123,
+    } as const;
+    assert.ok(requestSchema.safeParse(correction).success);
+    assert.ok(!requestSchema.safeParse({ ...correction, value: -1 }).success);
+    await assert.rejects(execute("other", correction), { status: 409 });
+    await assert.rejects(execute(user, { ...correction, postID: randomUUID() }), { status: 409 });
+    const [automatic] = await db`select request_id from post_operations
+      where owner_id=${user} and post_id=${postID} and operation='analytics'`;
+    await assert.rejects(execute(user, {
+      ...correction,
+      key: automatic.request_id,
+      capturedAtMS: Math.round(history.snapshots[0].capturedAt * 1000),
+    }), { status: 409 });
+    const corrected = await execute(user, correction);
+    assert.deepEqual(corrected, { ...saved, metrics: { impressions: 123 } });
+    assert.deepEqual(await execute(user, correction), corrected);
+    await assert.rejects(execute(user, { ...correction, value: 42 }), { status: 409 });
+    await execute(user, { ...correction, key: undefined, previous: 123, value: 0 });
+    const after = await execute(user, { action: "history", postID });
+    assert.equal(after.snapshots.length, 2);
+    assert.deepEqual(after.snapshots[0], saved);
+    assert.deepEqual(after.snapshots[1], history.snapshots[0]);
     assert.equal(billed.length, 2);
     await execute(user, schedule);
     await execute(user, { action: "disconnect", ...account });

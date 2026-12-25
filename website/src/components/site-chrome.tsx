@@ -26,7 +26,15 @@ export function SiteHeader({ locale, active }: { locale: Locale; active: Page })
         <Link href={`/${locale}/playground`} aria-current={active === "playground" ? "page" : undefined}>{t.playground}</Link>
         <Link href={`/${locale}/tutorials`} aria-current={active === "tutorials" ? "page" : undefined}>{tutorialUI(locale).nav}</Link>
       </nav>
-      <LanguagePicker locale={locale} text={t} />
+      <LanguagePicker
+        locale={locale}
+        text={{
+          chooseLanguage: t.chooseLanguage,
+          remembered: t.remembered,
+          language: t.language,
+          close: t.close,
+        }}
+      />
     </header>
   </>;
 }

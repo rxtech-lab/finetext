@@ -1,8 +1,6 @@
 "use client";
 import { useEffect } from "react";
 import { usePathname } from "next/navigation";
-import { logEvent } from "firebase/analytics";
-import { getBrowserAnalytics } from "@/lib/firebase";
 
 /**
  * Records Google Analytics page views. Firebase sends the initial page_view itself when Analytics starts,
@@ -18,14 +16,31 @@ export function PageViewTracker() {
     if (lastTrackedPath === pathname) return;
     lastTrackedPath = pathname;
     let cancelled = false;
-    getBrowserAnalytics().then((analytics) => {
-      if (!analytics || cancelled || isInitial) return;
-      logEvent(analytics, "page_view", {
-        page_path: pathname,
-        page_location: window.location.href,
-        page_title: document.title,
-      });
-    });
+
+    const run = () => {
+      import("@/lib/firebase")
+        .then(({ getBrowserAnalytics }) => getBrowserAnalytics())
+        .then((client) => {
+          if (!client || cancelled || isInitial) return;
+          client.logEvent(client.analytics, "page_view", {
+            page_path: pathname,
+            page_location: window.location.href,
+            page_title: document.title,
+          });
+        })
+        .catch(() => {});
+    };
+
+    if (isInitial) {
+      if (typeof window.requestIdleCallback === "function") {
+        const id = window.requestIdleCallback(run, { timeout: 2500 });
+        return () => { cancelled = true; window.cancelIdleCallback(id); };
+      }
+      const timer = window.setTimeout(run, 1200);
+      return () => { cancelled = true; window.clearTimeout(timer); };
+    }
+
+    run();
     return () => { cancelled = true; };
   }, [pathname]);
   return null;

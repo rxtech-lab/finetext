@@ -54,6 +54,12 @@ Select a highlighted correction to inspect the explanation, choose an alternativ
 
 The iPhone and iPad app runs these steps. On iPhone, open **Draft Actions** to find **References** and **Version History**.
 
+## Published reports
+
+Select a post in **Published** to read its report. Choose **Draft Report** to see what worked and what held back all posts linked to the same draft. On Mac, the toolbar uses the selected draft, or the selected post’s draft when viewing All Drafts. On iPhone and iPad, open the post and tap **Draft Report**. The report covers all dates and platforms, even when the list is filtered. It counts missing measurements separately.
+
+Choose a report agent in Settings. When new measurements arrive, FineText updates the existing post and draft reports. Use **Write Report** to start one from saved numbers or **Update Report** to revise it. **Improve Flow with Agent** opens an editable request in the assistant. Review it before sending.
+
 ## Platform presets
 
 On Mac, open **Composer → Custom Platforms** to set a name, icon, default tone, character limit and rewrite instructions. Use **Add Variant** inside the editor for a shorter version or a different audience. Variants inherit the platform’s instructions and icon. They can add instructions and override the tone or limit.

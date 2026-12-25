@@ -8,7 +8,6 @@ enum StarterFlows {
   @MainActor static func populateDemo(in context: ModelContext) {
     seedIfNeeded(in: context)
     PerformanceTrackingService.seedDemoDataIfNeeded(in: context)
-    PostReportWriter.seedDemo(in: context)
     let accounts = (try? context.fetch(FetchDescriptor<PublishingAccount>())) ?? []
     let workflows = (try? context.fetch(FetchDescriptor<Workflow>())) ?? []
     let starter = workflows.first { $0.name == "Multilingual Launch" }
@@ -30,8 +29,11 @@ enum StarterFlows {
     )
     initial.selectedWorkflowVersionNumber = starter?.currentVersionNumber
     context.insert(initial)
-    let launch = FetchDescriptor<PublishedPost>(predicate: #Predicate { $0.remotePostID == "demo_x_1" })
-    if let post = try? context.fetch(launch).first { post.draftID = initial.id }
+    let launch = FetchDescriptor<PublishedPost>(predicate: #Predicate {
+      $0.remotePostID == "demo_x_1" || $0.remotePostID == "demo_yt_1" || $0.remotePostID == "demo_li_1"
+    })
+    for post in (try? context.fetch(launch)) ?? [] { post.draftID = initial.id }
+    PostReportWriter.seedDemo(in: context)
     // Seed an initial realistic multi-platform Composer batch (X ready, YouTube needs video, TikTok export-only)
     let xComp = PlatformComposition(
       draftID: initial.id,

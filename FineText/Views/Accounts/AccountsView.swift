@@ -30,6 +30,8 @@ struct AccountsView: View {
 
         Spacer()
 
+        Button("Flowcy Blog", systemImage: "newspaper") { studio.selectedDestination = .blog }
+
         Button {
           showConnectSheet = true
         } label: {

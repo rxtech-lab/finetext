@@ -2850,7 +2850,9 @@ actor SendCounter {
       precondition(accounts.count == 8 && accounts.allSatisfy(\.isSimulated))
       precondition(flows.count == 5 && flows.allSatisfy(\.isStarter))
       precondition(drafts.count == 1 && drafts[0].id != originalID && compositions.count == 3)
-      precondition(demoPosts.filter { $0.draftID == drafts[0].id }.count == 1)
+      precondition(demoPosts.filter { $0.draftID == drafts[0].id }.count == 3)
+      let overview = try ReportSubject.draft(drafts[0].id).saved(in: context)
+      precondition(overview?.comparablePostCount == 2 && overview?.excludedPostCount == 1)
       context.delete(accounts[0])
       try context.save()
     }
@@ -3097,8 +3099,20 @@ actor SendCounter {
     precondition(composition.approvedContentHash == composition.contentHash && post.approvedContentHash == composition.approvedContentHash)
     precondition(post.attemptID == nil && post.publishedAt == date && service.fetchAttempts(for: composition.id).isEmpty)
     precondition(!video.isLockedAfterPublish && !sibling.isLockedAfterPublish)
-    try service.recordAudience(0, for: post)
-    try service.recordAudience(42, for: post)
+    try service.recordAudience(90, for: post, capturedAt: date.addingTimeInterval(600))
+    let earlier = post.manualCounts[0]
+    earlier.manualEntryID = nil // Legacy count from before entry IDs were saved.
+    let earlierDate = earlier.capturedAt
+    let key = UUID()
+    try service.recordAudience(42, for: post, entryID: key)
+    try service.recordAudience(42, for: post, entryID: key)
+    precondition(post.manualCounts.count == 2 && post.manualCounts.first?.manualEntryID == key)
+    try service.recordAudience(0, for: post, correcting: earlier)
+    precondition(earlier.capturedAt == earlierDate && post.latestSnapshot?.value(for: .impressions) == 42)
+    do {
+      try service.recordAudience(-1, for: post, correcting: earlier)
+      preconditionFailure("Negative corrections must not be saved")
+    } catch PublishedLinkError.invalidCount {}
     do {
       try service.recordAudience(-1, for: post)
       preconditionFailure("Negative counts must not be saved")
@@ -3126,12 +3140,28 @@ actor SendCounter {
     let performance = PerformanceTrackingService(context: context)
     let count = await performance.refreshDuePosts(posts: [post, tracked], accounts: [account], manual: true)
     precondition(count == 1 && tracked.latestSnapshot?.value(for: .impressions) != nil)
+    let automatic = tracked.latestSnapshot!
+    precondition(tracked.manualCounts.isEmpty)
+    for invalid in [automatic, earlier] {
+      do {
+        try service.recordAudience(88, for: tracked, correcting: invalid)
+        preconditionFailure("Automatic counts and other posts’ entries must be read-only")
+      } catch PublishedLinkError.invalidCount {}
+    }
+    try service.recordAudience(123, for: tracked)
+    let latest = tracked.manualCounts[0]
+    let entryID = latest.manualEntryID
+    try service.recordAudience(99, for: tracked, correcting: latest)
+    precondition(tracked.manualCounts.count == 1 && latest.manualEntryID == entryID && latest.value(for: .impressions) == 99)
     let reader = ModelContext(store)
     let receipts = try reader.fetch(FetchDescriptor<PublishedPost>())
     let manual = receipts.first { $0.id == post.id }!
     precondition(manual.draftID == draft.id && manual.compositionID == composition.id && manual.caption == composition.outputCaption)
     precondition(receipts.count == 2 && manual.snapshots.count == 2 && manual.latestSnapshot?.value(for: .impressions) == 42)
     precondition(manual.sortedSnapshots.first?.value(for: .impressions) == 0 && manual.lastRefreshAttemptedAt == nil)
+    precondition(manual.sortedSnapshots.first?.id == earlier.id && manual.sortedSnapshots.first?.capturedAt == earlierDate)
+    precondition(manual.manualCounts.first?.manualEntryID == key)
+    precondition(receipts.first { $0.id == tracked.id }?.manualCounts.first?.value(for: .impressions) == 99)
     let saved = try reader.fetch(FetchDescriptor<PlatformComposition>()).first { $0.id == composition.id }!
     precondition(saved.isLockedAfterPublish && saved.approvedContentHash == manual.approvedContentHash && !saved.selectedForPublish)
     let revision = saved.revisionNumber
@@ -3282,6 +3312,7 @@ actor SendCounter {
     try await GenerationNoticeTests.run(in: tempDir)
     try await DraftImprovementTests.run(in: tempDir)
     try DraftSyncTests.run(in: tempDir)
+    try DraftFolderTests.run(in: tempDir)
     try verifyPlatformDeletion(in: tempDir)
     try await verifySavedOutputs(in: tempDir)
     try await verifyAddedSteps(in: tempDir)

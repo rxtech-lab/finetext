@@ -218,7 +218,7 @@ enum PublishedLinkError: LocalizedError {
     switch self {
     case .duplicate: "This post is already in Published."
     case .invalidAccount: "Choose an account with analytics access and enter a valid post ID."
-    case .invalidCount: "Enter a whole number of zero or more for a manually tracked post."
+    case .invalidCount: "Enter a whole number of zero or more for this post."
     case .invalidSource: "Choose a matching Composer post and a publication date in the past."
     }
   }
@@ -697,13 +697,26 @@ struct PublishingConnectorRegistry: Sendable {
     return post
   }
 
-  func recordAudience(_ count: Int, for post: PublishedPost, capturedAt now: Date = .now) throws {
-    guard let metric = post.manualAudienceMetric, count >= 0, post.modelContext === context else {
-      throw PublishedLinkError.invalidCount
+  func recordAudience(_ count: Int, for post: PublishedPost, capturedAt now: Date = .now,
+                      entryID requestedID: UUID? = nil, correcting original: MetricSnapshot? = nil) throws {
+    let entryID = requestedID ?? original?.manualEntryID ?? UUID()
+    guard let metric = post.audienceMetric, PublishedPost.audienceRange.contains(count),
+          post.modelContext === context, !post.isDeleted else { throw PublishedLinkError.invalidCount }
+    if let snapshot = original ?? post.snapshots.first(where: { $0.manualEntryID == entryID }) {
+      guard snapshot.manualEntryID == nil || snapshot.manualEntryID == entryID,
+            post.canEditCount(snapshot), post.snapshots.contains(where: { $0 === snapshot }),
+            !snapshot.isDeleted else { throw PublishedLinkError.invalidCount }
+      try context.save()
+      try context.transaction {
+        snapshot.rawMetrics[metric.rawValue] = count
+        snapshot.manualEntryID = entryID
+      }
+      return
     }
     let snapshot = MetricSnapshot(postID: post.id, capturedAt: now,
                                   hoursSincePublish: max(0, now.timeIntervalSince(post.publishedAt) / 3600),
                                   metrics: [metric: count])
+    snapshot.manualEntryID = entryID
     try context.save()
     try context.transaction { post.snapshots.append(snapshot) }
   }

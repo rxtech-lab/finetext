@@ -144,7 +144,25 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
   /// Account-free browser receipts can track a count without claiming API access.
   var manualAudienceMetric: MetricKey? {
     guard attemptID == nil, accountID == nil, !platform.isEmail, !publishedURL.isEmpty else { return nil }
-    return MetricKey.nativeKeys(for: platform).first ?? .views
+    return audienceMetric
+  }
+
+  // Counts round-trip through the server as JavaScript safe integers.
+  static let audienceRange = 0...9_007_199_254_740_991
+
+  var audienceMetric: MetricKey? {
+    platform.isEmail ? nil : MetricKey.nativeKeys(for: platform).first ?? .views
+  }
+
+  func canEditCount(_ snapshot: MetricSnapshot) -> Bool {
+    // Earlier versions only allowed count entry on account-free browser posts.
+    guard snapshot.manualEntryID != nil || (manualAudienceMetric != nil && snapshot.rawMetrics.count == 1),
+          snapshot.postID == id, let metric = audienceMetric else { return false }
+    return snapshot.value(for: metric) != nil
+  }
+
+  var manualCounts: [MetricSnapshot] {
+    snapshots.filter(canEditCount).sorted { $0.capturedAt > $1.capturedAt }
   }
 
   var canEditTrackingAccount: Bool {

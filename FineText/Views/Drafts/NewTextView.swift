@@ -64,6 +64,27 @@ struct NewTextView: View {
           .layoutPriority(1)
           Menu {
             Text("Updated \(draft.updatedAt.formatted(date: .long, time: .shortened))")
+            if !studio.draftFolders.isEmpty || draft.folderID != nil {
+              Menu("Move to Folder", systemImage: "folder") {
+                ForEach(studio.draftFolders) { folder in
+                  Button {
+                    studio.moveDraft(draft, to: folder)
+                  } label: {
+                    if draft.folderID == folder.id {
+                      Label(folder.displayName, systemImage: "checkmark")
+                    } else {
+                      Text(folder.displayName)
+                    }
+                  }
+                }
+                if draft.folderID != nil {
+                  if !studio.draftFolders.isEmpty { Divider() }
+                  Button("Remove from Folder", systemImage: "folder.badge.minus") {
+                    studio.moveDraft(draft, to: nil)
+                  }
+                }
+              }
+            }
             Button("Version History…", systemImage: "clock.arrow.circlepath") { showHistory = true }
             Button("Export Markdown…") { studio.exportDraft(draft) }
             Divider()

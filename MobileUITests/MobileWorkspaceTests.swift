@@ -47,6 +47,24 @@ final class MobileWorkspaceTests: XCTestCase {
     return editor
   }
 
+  func testBlogComposer() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("blog")
+    let post = app.buttons["Inside the Flowcy workspace"].firstMatch
+    XCTAssertTrue(post.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["Finish rate"].exists)
+    capture("Blog dashboard")
+    post.tap()
+    XCTAssertTrue(app.navigationBars["Edit Blog Post"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.textFields["Title"].exists)
+    capture("Blog editor")
+    app.buttons["Media"].firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["Post Media"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Cover Image"].exists)
+    XCTAssertTrue(app.staticTexts["Video"].exists)
+    capture("Blog media")
+  }
+
   func testServerAccountConnection() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("accounts")
@@ -205,6 +223,42 @@ final class MobileWorkspaceTests: XCTestCase {
     capture("Published Composer list")
   }
 
+  func testCorrectPublishedCount() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    let post = element("published.post.demo_x_1")
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
+    post.press(forDuration: 1)
+    let record = app.buttons["Record Impressions…"]
+    let edit = app.buttons["Edit Impressions…"]
+    XCTAssertTrue(record.waitForExistence(timeout: 5))
+    XCTAssertFalse(edit.exists)
+    record.tap()
+    let count = app.textFields["published.count"]
+    XCTAssertTrue(count.waitForExistence(timeout: 5))
+    count.tap()
+    count.typeText("1234")
+    app.buttons["Save"].tap()
+    XCTAssertTrue(count.waitForNonExistence(timeout: 5))
+    post.press(forDuration: 1)
+    XCTAssertTrue(edit.waitForExistence(timeout: 5))
+    capture("Published count menu")
+    edit.tap()
+    XCTAssertTrue(count.waitForExistence(timeout: 5))
+    XCTAssertEqual(count.value as? String, "1234")
+    XCTAssertFalse(app.buttons["Save"].isEnabled)
+    count.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5)).doubleTap()
+    count.typeText("1235")
+    capture("Correct impressions")
+    app.buttons["Save"].tap()
+    XCTAssertTrue(count.waitForNonExistence(timeout: 5))
+    post.press(forDuration: 1)
+    edit.tap()
+    XCTAssertTrue(count.waitForExistence(timeout: 5))
+    XCTAssertEqual(count.value as? String, "1235")
+    app.buttons["Cancel"].tap()
+  }
+
   func testEditPublishedAccount() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("published")
@@ -243,11 +297,50 @@ final class MobileWorkspaceTests: XCTestCase {
     capture("Improve with agent")
   }
 
+  func testDraftReport() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    element("published.post.demo_x_1").tap()
+    let overview = app.buttons["published.draftReport"]
+    XCTAssertTrue(overview.waitForExistence(timeout: 5))
+    overview.tap()
+    XCTAssertTrue(app.staticTexts["What worked"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["What held it back"].exists)
+    capture("Draft report")
+    let improve = app.buttons["published.improve"]
+    for _ in 0..<5 where !(improve.exists && improve.isHittable) { app.swipeUp() }
+    improve.tap()
+    let prompt = NSPredicate(format: "value CONTAINS 'all posts from my draft' AND value CONTAINS 'Report ID'")
+    XCTAssertTrue(app.textViews.containing(prompt).firstMatch.waitForExistence(timeout: 5)
+      || app.textFields.containing(prompt).firstMatch.exists)
+    capture("Draft report agent prompt")
+  }
+
+  func testDraftReportStreaming() throws {
+    try launch(["-AppleLanguages", "(en)"])
+    open("published")
+    element("published.post.demo_x_1").tap()
+    app.buttons["published.draftReport"].tap()
+    let update = app.buttons["published.writeReport"]
+    XCTAssertTrue(update.waitForExistence(timeout: 5))
+    update.tap()
+    let progress = app.staticTexts["Updating report…"]
+    XCTAssertTrue(progress.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["What worked"].waitForExistence(timeout: 5))
+    XCTAssertTrue(progress.exists)
+    XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'characters received'")).firstMatch.exists)
+    capture("Draft report streaming")
+    XCTAssertTrue(update.waitForExistence(timeout: 15))
+    XCTAssertFalse(progress.exists)
+    XCTAssertTrue(app.staticTexts["What to change"].exists)
+  }
+
   func testRefreshWritesReport() throws {
     try launch(["-AppleLanguages", "(en)"])
     open("published")
     let post = element("published.post.demo_x_8")
     XCTAssertTrue(post.waitForExistence(timeout: 5))
+    if post.frame.maxY > app.frame.maxY - 60 { app.swipeUp(velocity: .slow) }
     post.tap()
     let refresh = app.buttons["Refresh Now"]
     XCTAssertTrue(refresh.waitForExistence(timeout: 5))
@@ -256,7 +349,7 @@ final class MobileWorkspaceTests: XCTestCase {
     XCTAssertTrue(app.staticTexts["Writing a new report…"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["Times seen"].waitForExistence(timeout: 5))
     capture("Report streaming")
-    XCTAssertTrue(app.buttons["Write Again"].waitForExistence(timeout: 15))
+    XCTAssertTrue(app.buttons["published.writeReport"].waitForExistence(timeout: 15))
     XCTAssertTrue(app.staticTexts["Likes, next to your typical post"].exists)
     capture("Report written")
   }

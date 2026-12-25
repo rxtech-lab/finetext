@@ -30,7 +30,7 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
   var reason: String
 }
 
-/// A report the default agent wrote about one post, or an earlier comparison with an optional proposed flow revision.
+/// A report the default agent wrote about one post or draft, or an earlier comparison with an optional proposed flow revision.
 @Model final class InsightReport {
   var id = UUID()
   /// Existing reports have no draft filter and appear under All Drafts.
@@ -38,6 +38,10 @@ struct InsightExclusionReason: Codable, Hashable, Identifiable, Sendable {
   var conversationID: UUID?
   /// Nil for comparisons across posts.
   var postID: UUID?
+  /// An Insights comparison may also be filtered by draftID. Only these reports follow the draft.
+  var isDraftReport = false
+  var updatedAt: Date?
+  var lastWrittenAt: Date { updatedAt ?? createdAt }
   var dashboardData: Data?
   var generationError: String?
   var dashboard: InsightDashboard? {
@@ -128,11 +132,12 @@ struct InsightDashboard: Codable, Sendable {
   /// JSON-rendered visuals, with the numbers they had when the report was written.
   var spec: AgentUISpec?
   /// Nil in reports from before these were written.
+  var strengths: [PostProblem]?
   var problems: [PostProblem]?
   var suggestions: [PostSuggestion]?
 }
 
-/// Something that may have kept a post from being seen.
+/// A finding backed by a measured number when one is available.
 struct PostProblem: Codable, Hashable, Sendable {
   let title: String
   let detail: String

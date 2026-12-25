@@ -11,8 +11,8 @@
   --header-height: 90px;
 }
 
-* { box-sizing: border-box }
-html { scroll-behavior: smooth; scroll-padding-top: 32px }
+*, *::before, *::after { box-sizing: border-box }
+html { scroll-behavior: smooth; scroll-padding-top: 32px; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; -webkit-text-size-adjust: 100% }
 body { margin: 0; font-family: var(--sans); color: var(--ink); background: var(--paper) }
 a { color: inherit; text-decoration: none }
 button, a { -webkit-tap-highlight-color: transparent }
@@ -53,14 +53,25 @@ a:focus-visible, button:focus-visible { outline: 3px solid #477d99; outline-offs
 }
 .header nav a:is(:hover,[aria-current])::after { transform: scaleX(1) }
 .header .language-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   justify-self: end;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
   font-size: 14px;
   font-weight: 550;
+  line-height: 1.4;
   padding: 8px 12px;
   margin-right: -12px;
   gap: 8px;
   border-radius: 24px;
+  cursor: pointer;
+  transition: background-color .18s;
 }
+.header .language-button:hover { background: #19382e0d }
 .footer {
   border-top: 1px solid var(--line);
   padding-block: 36px;
@@ -109,7 +120,7 @@ h2 { font-size: clamp(40px, 4.2vw, 58px) }
   .brand img { width: 30px; height: 30px }
   .header { grid-template-columns: 1fr auto auto; gap: 16px }
   .header nav { gap: 18px; font-size: 14px }
-  .nav-feature, .header .language-button span:first-of-type:not(.MuiTouchRipple-root), .header .language-button svg:last-of-type { display: none }
+  .nav-feature, .header .language-button span:first-of-type, .header .language-button svg:last-of-type { display: none }
   .header .language-button { min-width: 42px; height: 42px; padding: 0 }
   .header .language-button svg { width: 21px; height: 21px }
   .footer { flex-wrap: wrap; gap: 14px; padding-block: 28px }

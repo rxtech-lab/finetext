@@ -6,7 +6,7 @@ import SwiftData
 /// Only the user puts a component on the dashboard.
 extension StudioAgentTools {
   static let insightInstructions = """
-  - To make a draft or flow more compelling, or when asked why a post did badly, call `read_post_reports` first. It says what \
+  - To make a draft or flow more compelling, or when asked why a post did badly, call `read_post_reports` first. Pass any supplied Report ID as `report_id`. It says what \
     may have held each post back and what to change. Apply suggestions for the draft with `read_draft` and `edit_draft`, and \
     for the flow with `list_flows` and `update_flow` `edit_instructions`, changing only the steps that need it. When the user asks for \
     an improvement, make it: both keep earlier versions. Keep the author's voice and never add facts, numbers or quotes the draft \
@@ -68,12 +68,13 @@ extension StudioAgentTools {
     AnyAgentTool.dynamic(
       name: "read_post_reports",
       description: """
-      Read the newest report for each published post: what may have held back its views, the numbers behind that, what to change, \
+      Pass report_id to read one exact post or draft report. Otherwise read the newest report for each published post: what may have held back its views, the numbers behind that, what to change, \
       and the draft_id and flow_id to change. An id is null when that draft or flow is gone. Without arguments it returns the latest reports.
       """,
       inputSchema: .object([
         "type": .string("object"),
         "properties": .object([
+          "report_id": text("Read this exact report, including a draft-wide report"),
           "post_id": text("Only this post"),
           "draft_id": text("Only posts made from this draft"),
           "flow_id": text("Only posts made with this flow"),
@@ -84,7 +85,7 @@ extension StudioAgentTools {
     ) { args, _ in
       await MainActor.run {
         var ids: [String: UUID] = [:]
-        for key in ["post_id", "draft_id", "flow_id"] {
+        for key in ["report_id", "post_id", "draft_id", "flow_id"] {
           guard let raw = args[key]?.stringValue, !raw.isEmpty else { continue }
           guard let id = UUID(uuidString: raw) else { return .error("`\(key)` isn't a valid id.") }
           ids[key] = id
@@ -96,8 +97,33 @@ extension StudioAgentTools {
         }
         if ids["post_id"] != nil && posts.isEmpty { return .error("Post not found.") }
         let saved = (try? studio.context.fetch(FetchDescriptor<InsightReport>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)]))) ?? []
+        if let id = ids["report_id"] {
+          guard let report = saved.first(where: { $0.id == id }), let subject = report.subject else { return .error("Report not found.") }
+          let members = posts.filter(subject.includes)
+          guard let post = members.first else { return .error("The posts for this report are no longer available.") }
+          switch subject {
+          case .post:
+            let summary = PostReportWriter.agentSummary(report, of: post, draftID: studio.draft(of: post)?.id, flow: studio.flow(of: post))
+            return .text(encodeJSON(["reports": [summary]]))
+          case .draft:
+            var summary = PostReportWriter.findings(report)
+            let draft = studio.draft(of: post)
+            summary["draft_id"] = draft?.id.uuidString ?? NSNull()
+            summary["draft_title"] = report.question
+            let selected = studio.activeWorkflows.first { $0.id == draft?.selectedWorkflowID }
+            summary["selected_flow_id"] = selected?.id.uuidString ?? NSNull()
+            summary["posts"] = members.map { item -> [String: Any] in
+              let flow = studio.flow(of: item)
+              return ["post_id": item.id.uuidString, "platform": item.platform.displayName, "title": item.title,
+                      "measured": report.supportingPostIDs.contains(item.id), "account": item.accountHandle,
+                      "flow_id": flow?.id.uuidString ?? NSNull(), "flow_version_used": item.workflowVersionNumber,
+                      "flow_version_now": flow?.currentVersionNumber ?? NSNull()]
+            }
+            return .text(encodeJSON(["reports": [summary]]))
+          }
+        }
         var newest: [(post: PublishedPost, report: InsightReport)] = []
-        for report in saved where !newest.contains(where: { $0.post.id == report.postID }) {
+        for report in saved.sorted(by: { $0.lastWrittenAt > $1.lastWrittenAt }) where !newest.contains(where: { $0.post.id == report.postID }) {
           if let post = posts.first(where: { $0.id == report.postID }) { newest.append((post, report)) }
         }
         let missing = posts.filter { post in !newest.contains { $0.post.id == post.id } }

@@ -30,9 +30,9 @@ export function releaseFromAssets(assetsUrl: string, html: string): Release | nu
   return null;
 }
 
-export async function fetchReleasePage(): Promise<Release | null> {
+export async function fetchReleasePage(cache: RequestCache = "no-store"): Promise<Release | null> {
   const request = (url: string) => fetch(url, {
-    headers: { Accept: "text/html" }, cache: "no-store", signal: AbortSignal.timeout(8000),
+    headers: { Accept: "text/html" }, cache, signal: AbortSignal.timeout(8000),
   });
   try {
     const page = await request(`${repository}/releases/latest`);

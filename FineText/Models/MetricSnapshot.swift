@@ -71,6 +71,8 @@ enum MetricKey: String, CaseIterable, Codable, Identifiable, Hashable, Sendable 
   var periodKindRaw = MetricPeriodKind.cumulative.rawValue
   /// JSON-encoded `[String: Int?]` keyed by `MetricKey.rawValue`. Missing key or null means unavailable (`—`).
   var metricsData = Data()
+  /// Request ID of a hand-entered count. Platform observations never have one.
+  var manualEntryID: UUID?
   var isGap = false
   var isProcessing = false
   var post: PublishedPost?

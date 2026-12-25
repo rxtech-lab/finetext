@@ -1,7 +1,7 @@
 import { repository, selectRelease, type Release } from "./release-data";
 import { fetchReleasePage } from "./release-page";
 
-export async function fetchLatestRelease(token?: string): Promise<Release | null> {
+export async function fetchLatestRelease(token?: string, cache: RequestCache = "no-store"): Promise<Release | null> {
   const request = (credential?: string) => fetch(
     "https://api.github.com/repos/rxtech-lab/finetext/releases?per_page=100",
     {
@@ -10,7 +10,7 @@ export async function fetchLatestRelease(token?: string): Promise<Release | null
         "X-GitHub-Api-Version": "2022-11-28",
         ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
       },
-      cache: "no-store",
+      cache,
       signal: AbortSignal.timeout(8000),
     },
   );
@@ -28,5 +28,5 @@ export async function fetchLatestRelease(token?: string): Promise<Release | null
   } catch {
     console.warn(`GitHub releases lookup could not complete: ${repository}`);
   }
-  return fetchReleasePage();
+  return fetchReleasePage(cache);
 }

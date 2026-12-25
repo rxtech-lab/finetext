@@ -1,18 +1,24 @@
 import type { Metadata } from "next";
 import Image from "next/image";
 import { notFound } from "next/navigation";
-import { connection } from "next/server";
 import Link from "next/link";
-import { isLocale } from "@/lib/locales";
+import { isLocale, locales } from "@/lib/locales";
 import { headline, messages } from "@/lib/messages";
-import { getLatestRelease } from "@/lib/releases";
-import { repository } from "@/lib/release-data";
+import { getBuildRelease } from "@/lib/releases";
 import { SiteHeader, SiteFooter } from "@/components/site-chrome";
 import { Icon } from "@/components/icon";
+import { HeroDownload } from "@/components/hero-download";
 import { ModelChips } from "@/components/model-chips";
 import { FeatureStory } from "@/components/feature-story";
 import { tutorialsFor, tutorialUI } from "@/lib/tutorials";
 import "./home.css";
+
+export const dynamic = "force-static";
+export const dynamicParams = false;
+
+export function generateStaticParams() {
+  return locales.map(locale => ({ locale }));
+}
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
   const { locale } = await params;
@@ -45,8 +51,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
   const t = messages[locale];
   const [lead, payoff] = headline(t.title);
   const tutorial = tutorialUI(locale);
-  await connection();
-  const release = await getLatestRelease();
+  const release = await getBuildRelease();
 
   return <>
     <SiteHeader locale={locale} active="home" />
@@ -56,25 +61,33 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
         <div className="hero-copy wrap">
           <h1><span>{lead}</span>{" "}<em>{payoff}</em></h1>
           <p className="hero-description">{t.description}</p>
-          <div className="hero-actions">
-            <a className="download-link" href={release?.downloadUrl ?? `${repository}/releases`}>
-              <Icon kind={release ? "apple" : "download"} />{release ? t.download : t.github}
-            </a>
-            <Link className="playground-link" href={`/${locale}/playground`}>
-              {t.tryPlayground}<Icon kind="arrow" />
-            </Link>
-          </div>
-          <div className="release-info">
-            {t.requirements}
-            {release ? <>
-              {" · "}<a href={release.url} title={t.releaseNotes}>{release.version}</a>
-              {release.size !== null && <> · {Math.ceil(release.size / 1024 / 1024)} MB</>}
-            </> : <div>{t.unavailable}</div>}
-          </div>
+          <HeroDownload
+            locale={locale}
+            initialRelease={release}
+            text={{
+              download: t.download,
+              github: t.github,
+              tryPlayground: t.tryPlayground,
+              requirements: t.requirements,
+              releaseNotes: t.releaseNotes,
+              unavailable: t.unavailable,
+            }}
+          />
         </div>
       </section>
 
-      <FeatureStory text={t} />
+      <FeatureStory
+        text={{
+          featuresLink: t.featuresLink,
+          sectionTitle: t.sectionTitle,
+          sectionBody: t.sectionBody,
+          previewNote: t.previewNote,
+          pauseMotion: t.pauseMotion,
+          playMotion: t.playMotion,
+          chapters: t.chapters,
+          motion: t.motion,
+        }}
+      />
 
       <section className="models">
         <div className="wrap">

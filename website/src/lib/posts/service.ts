@@ -111,7 +111,7 @@ export async function execute(user: string, p: Operation) {
     return outcome;
   }
   const postID = p.postID.toLowerCase();
-  if (p.action === "record") {
+  if (p.action === "record" || p.action === "correctCount") {
     const metric = {
       x: "impressions",
       linkedin: "impressions",
@@ -122,6 +122,25 @@ export async function execute(user: string, p: Operation) {
       threads: "views",
       custom: "views",
     }[p.platform];
+    if (p.action === "correctCount") {
+      // Older clients kept only the capture time. Never guess between two entries.
+      const rows = await sql`select request_id, result from post_operations
+        where owner_id=${user} and post_id=${postID} and platform=${p.platform} and operation='record'
+          and request_id=coalesce(${p.key ?? null},request_id)
+          and round(json_extract(result,'$.capturedAt') * 1000)=${p.capturedAtMS} limit 2`;
+      if (rows.length !== 1) throw new PostError(409, "Couldn’t identify this manual entry.");
+      const row = rows[0];
+      const current = JSON.parse(row.result);
+      const conflict = new PostError(409, "This count changed. Refresh the post and try again.");
+      if (current.metrics[metric] === p.value) return { ...current, manualEntryID: row.request_id };
+      if (current.metrics[metric] !== p.previous) throw conflict;
+      current.metrics[metric] = p.value;
+      const [updated] = await sql`update post_operations set result=${JSON.stringify(current)}
+        where owner_id=${user} and request_id=${row.request_id} and post_id=${postID}
+          and operation='record' and result=${row.result} returning request_id`;
+      if (!updated) throw conflict;
+      return { ...current, manualEntryID: row.request_id };
+    }
     const result = { capturedAt: Date.now() / 1000, metrics: { [metric]: p.value } };
     const [saved] =
       await sql`insert into post_operations(owner_id,request_id,operation,platform,post_id,result)
@@ -130,10 +149,10 @@ export async function execute(user: string, p: Operation) {
       where post_operations.operation='record' and post_operations.platform=excluded.platform
         and post_operations.post_id=excluded.post_id returning result`;
     if (!saved) throw new PostError(409, "This observation could not be saved.");
-    return JSON.parse(saved.result);
+    return { ...JSON.parse(saved.result), manualEntryID: p.key };
   }
   if (p.action === "history") {
-    const rows = await sql`select result from post_operations where owner_id=${user} and post_id=${postID}
+    const rows = await sql`select operation, request_id, result from post_operations where owner_id=${user} and post_id=${postID}
       and json_type(result,'$.metrics')='object' order by created_at desc, rowid desc limit 500`;
     const [schedule] = await sql<{
       remaining: number;
@@ -142,7 +161,11 @@ export async function execute(user: string, p: Operation) {
     }>`select remaining, expires_at as expiry, due from post_schedules
       where owner_id=${user} and post_id=${postID} and expires_at>unixepoch() and remaining>0`;
     return {
-      snapshots: rows.map((r) => JSON.parse(r.result)),
+      snapshots: rows.map((r) => {
+        const snapshot = JSON.parse(r.result);
+        if (r.operation === "record") snapshot.manualEntryID = r.request_id;
+        return snapshot;
+      }),
       remaining: schedule?.remaining ?? 0,
       expiresAt: schedule?.expiry,
       nextRefreshAt: schedule?.due,

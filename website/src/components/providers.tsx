@@ -1,7 +1,7 @@
 "use client";
-import { ThemeProvider, createTheme, CssBaseline } from "@mui/material";
+import { ThemeProvider, createTheme } from "@mui/material";
 import { AppRouterCacheProvider } from "@mui/material-nextjs/v16-appRouter";
-const theme = createTheme({
+export const theme = createTheme({
   palette: { primary: { main: "#195542" }, background: { default: "#fbfaf5", paper: "#ffffff" }, text: { primary: "#19382e", secondary: "#53675d" } },
   typography: { fontFamily: 'var(--sans)', button: { textTransform: "none", fontWeight: 600 } },
   shape: { borderRadius: 20 },
@@ -11,5 +11,5 @@ const theme = createTheme({
   },
 });
 export function Providers({ children }: { children: React.ReactNode }) {
-  return <AppRouterCacheProvider><ThemeProvider theme={theme}><CssBaseline />{children}</ThemeProvider></AppRouterCacheProvider>;
+  return <AppRouterCacheProvider><ThemeProvider theme={theme}>{children}</ThemeProvider></AppRouterCacheProvider>;
 }

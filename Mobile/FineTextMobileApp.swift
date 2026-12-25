@@ -152,6 +152,7 @@ private struct MobileWorkspace: View {
         Section("Publishing") {
           link(.composer, compositions.count)
           link(.published, posts.count)
+          link(.blog)
           link(.accounts)
         }
       }
@@ -184,6 +185,7 @@ private struct MobileWorkspace: View {
           case .composer: Composer()
           case .published: PublishedList()
           case .insights: InsightsView()
+          case .blog: FlowcyBlogView()
           case .accounts: Accounts()
           case nil: ContentUnavailableView("Select a section", systemImage: "sidebar.left")
           }
