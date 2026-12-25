@@ -21,6 +21,11 @@ Keep the Worker name and `WORKER_SELF_REFERENCE` service in `wrangler.jsonc`
 identical. The Worker is named `finetext`, while the npm package is
 `finetext-website`. Runtime variables and secrets stay in the Cloudflare dashboard.
 
+For branch builds, use `npx wrangler preview`. The build stages the prerendered
+pages and preset catalog with the static assets because Wrangler previews skip
+OpenNext’s deploy step. The preview block binds Images and leaves production
+services and credentials out of the preview configuration.
+
 To check the bundle locally without uploading it, run these commands from `website/`.
 
 ```sh
