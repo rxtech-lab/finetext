@@ -5,6 +5,7 @@ struct InsightReportsSheet: View {
   @Environment(StudioController.self) private var studio
   @Environment(\.dismiss) private var dismiss
   let reports: [InsightReport]
+  let onImprove: (InsightReport) -> Void
 
   private enum Page: Hashable {
     case report(UUID)
@@ -17,9 +18,10 @@ struct InsightReportsSheet: View {
       List(reports) { report in
         NavigationLink(value: Page.report(report.id)) {
           VStack(alignment: .leading, spacing: 4) {
+            if report.isDraftReport { Label("Draft Report", systemImage: "doc.text.magnifyingglass").font(.caption).foregroundStyle(.secondary) }
             Text(report.question).font(.headline)
             Text(report.dashboard?.answer ?? report.findingHeadline).foregroundStyle(.secondary).lineLimit(2)
-            Text(report.createdAt, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+            Text(report.lastWrittenAt, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
           }
           .padding(.vertical, 4)
         }
@@ -41,7 +43,7 @@ struct InsightReportsSheet: View {
         switch page {
         case .report(let id):
           if let report = reports.first(where: { $0.id == id }) {
-            if report.postID != nil { postReport(report) } else { detail(report) }
+            if report.subject != nil { postReport(report) } else { detail(report) }
           } else {
             ContentUnavailableView("Report no longer available", systemImage: "doc")
           }
@@ -60,7 +62,15 @@ struct InsightReportsSheet: View {
 
   private func postReport(_ report: InsightReport) -> some View {
     ScrollView {
-      InsightReportBody(report: report).padding(20).frame(maxWidth: .infinity, alignment: .leading)
+      Group {
+        if let subject = report.subject, let phase = studio.postReports.phase(subject),
+           reports.first(where: { $0.subject == subject })?.id == report.id {
+          StreamingReport(subject: subject, phase: phase, updating: true, posts: studio.publishedPosts.filter(subject.includes))
+        } else {
+          InsightReportBody(report: report, onImprove: { onImprove(report) })
+        }
+      }
+      .padding(20).frame(maxWidth: .infinity, alignment: .leading)
     }
     .navigationTitle(report.question)
   }

@@ -30,6 +30,7 @@ enum FineTextSchemaV2: VersionedSchema {
       GenerationCharge.self,
       // V2 studio models
       ContentDraft.self,
+      DraftFolder.self,
       Workflow.self,
       WorkflowVersion.self,
       WorkflowRun.self,
@@ -93,7 +94,7 @@ enum StudioPersistence {
 
   /// Kept in their own store, the only one iCloud mirrors. Accounts, runs, media and history stay on the device.
   static var syncedModels: [any PersistentModel.Type] {
-    [ContentDraft.self, DraftVersion.self, DraftImage.self, Workflow.self, WorkflowVersion.self]
+    [ContentDraft.self, DraftFolder.self, DraftVersion.self, DraftImage.self, Workflow.self, WorkflowVersion.self]
   }
 
   private static var localModels: [any PersistentModel.Type] {
@@ -246,9 +247,22 @@ enum StudioPersistence {
       copy.temporaryBranchesData = draft.temporaryBranchesData
       copy.latestRunID = draft.latestRunID
       copy.legacySessionID = draft.legacySessionID
+      copy.folderID = draft.folderID
       copy.isArchived = draft.isArchived
       if existing == nil { new.insert(copy) }
       copy.storeImages(draft.inlineImages, in: new)
+    }
+
+    let copiedFolders = Dictionary(try new.fetch(FetchDescriptor<DraftFolder>()).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for folder in try old.fetch(FetchDescriptor<DraftFolder>()) {
+      let existing = copiedFolders[folder.id]
+      if let existing, existing.updatedAt >= folder.updatedAt { continue }
+      let copy = existing ?? DraftFolder(name: folder.name)
+      copy.id = folder.id
+      copy.name = folder.name
+      copy.createdAt = folder.createdAt
+      copy.updatedAt = folder.updatedAt
+      if existing == nil { new.insert(copy) }
     }
 
     let copiedVersions = Set(try new.fetch(FetchDescriptor<DraftVersion>()).map(\.id))

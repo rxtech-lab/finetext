@@ -42,22 +42,43 @@ import SwiftData
   }
 
   @discardableResult
-  static func sync(_ post: PublishedPost, force: Bool = false) async throws -> PostServer.History? {
+  static func sync(_ post: PublishedPost, force: Bool = false, onChange: () -> Void = {}) async throws -> PostServer.History? {
     guard force || DefaultsKey.store.string(forKey: ownerKey(post)) != nil else { return nil }
     _ = try owner(post)
     let history = try await PostServer.tracking("history", postID: post.id)
     guard let context = post.modelContext, !post.isDeleted else { return nil }
+    var changed = false
     for observation in history.snapshots ?? [] {
       let date = Date(timeIntervalSince1970: observation.capturedAt)
-      guard !post.snapshots.contains(where: { abs($0.capturedAt.timeIntervalSince(date)) < 0.001 }) else { continue }
-      post.snapshots.append(MetricSnapshot(postID: post.id, capturedAt: date,
-        hoursSincePublish: max(0, date.timeIntervalSince(post.publishedAt) / 3600), metrics: observation.values))
-      post.lastRefreshSucceededAt = max(post.lastRefreshSucceededAt ?? .distantPast, date)
+      if let id = observation.manualEntryID {
+        let existing = post.snapshots.first { $0.manualEntryID == id } ?? post.snapshots.first {
+          $0.manualEntryID == nil && abs($0.capturedAt.timeIntervalSince(date)) < 0.0005 && post.canEditCount($0)
+        }
+        if let existing {
+          existing.manualEntryID = id
+          if existing.rawMetrics != observation.metrics {
+            existing.rawMetrics = observation.metrics
+            changed = true
+          }
+          continue
+        }
+      } else if post.snapshots.contains(where: { $0.manualEntryID == nil && abs($0.capturedAt.timeIntervalSince(date)) < 0.001 }) {
+        continue
+      }
+      let snapshot = MetricSnapshot(postID: post.id, capturedAt: date,
+        hoursSincePublish: max(0, date.timeIntervalSince(post.publishedAt) / 3600), metrics: observation.values)
+      changed = true
+      snapshot.manualEntryID = observation.manualEntryID
+      post.snapshots.append(snapshot)
+      if observation.manualEntryID == nil {
+        post.lastRefreshSucceededAt = max(post.lastRefreshSucceededAt ?? .distantPast, date)
+      }
     }
     if history.remaining > 0 { try registerOwner(post) }
     let next = history.remaining > 0 ? history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) : nil
     if post.nextRefreshAt != next { post.nextRefreshAt = next }
     try context.save()
+    if changed { onChange() }
     return history
   }
 
@@ -110,7 +131,11 @@ import SwiftData
 
     if !manual && !account.isSimulated {
       // Only cron is allowed to spend points automatically.
-      do { try await Self.sync(post) } catch { lastError = error.localizedDescription }
+      var changed = false
+      do {
+        try await Self.sync(post) { changed = true }
+        if changed { return post.latestSnapshot }
+      } catch { lastError = error.localizedDescription }
       return nil
     }
 
@@ -253,7 +278,7 @@ import SwiftData
         guard let account, account.canAutoRefreshAnalytics else { continue }
         if let next = post.nextRefreshAt, next > .now { continue }
       }
-      if let snapshot = await refresh(post: post, account: account, manual: manual), !snapshot.isGap {
+      if let snapshot = await refresh(post: post, account: account, manual: manual), !snapshot.isGap, !snapshot.isProcessing {
         refreshedPosts.append(post)
       }
       firstError = firstError ?? lastError

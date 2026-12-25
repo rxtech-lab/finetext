@@ -74,7 +74,7 @@ extension StudioWorkflowTests {
     var streamed = false
     func run(_ posts: [PublishedPost], asked: Bool = true, _ generate: @escaping PostReportWriter.Generate) async -> PostReportStore.Outcome {
       await withCheckedContinuation { done in
-        store.write(posts, among: { allPosts }, by: .init(name: "Test agent", isLocal: true, generate: generate), in: context, asked: asked) { done.resume(returning: $0) }
+        store.write(ReportSubject.refreshing(posts), among: { allPosts }, by: .init(name: "Test agent", isLocal: true, generate: generate), in: context, asked: asked) { done.resume(returning: $0) }
       }
     }
     let allPosts = posts
@@ -82,11 +82,11 @@ extension StudioWorkflowTests {
       prompts.append(prompt)
       guard prompts.count > 1 else { return "nothing" }
       onDelta(demoReply)
-      if case .writing(let draft?) = store.phase(post.id) { streamed = draft.spec == content.spec }
+      if case .writing(let draft?) = store.phase(.post(post.id)) { streamed = draft.spec == content.spec }
       return demoReply
     }
     precondition(outcome == .finished(count: 1) && prompts.count == 2 && prompts[1].contains("previous reply couldn't be used"))
-    precondition(streamed && store.phase(post.id) == nil)
+    precondition(streamed && store.phase(.post(post.id)) == nil)
     precondition(prompts[0].contains(post.caption) && prompts[0].contains("FLOW: none"))
 
     // Refreshing many posts writes one report at a time and leaves out posts without numbers. A failure stops the rest.
@@ -94,7 +94,7 @@ extension StudioWorkflowTests {
     var running = 0
     let batch = await run([unmeasured] + others, asked: false) { _, _ in
       running += 1
-      precondition(running == 1 && others.contains { store.phase($0.id) == .writing(nil) })
+      precondition(running == 1 && others.contains { store.phase(.post($0.id)) == .writing(nil) })
       try await Task.sleep(for: .milliseconds(5))
       running -= 1
       return demoReply
@@ -105,7 +105,7 @@ extension StudioWorkflowTests {
       calls += 1
       throw APIError.http(0, "Signed out")
     }
-    precondition(failed == .failed(APIError.http(0, "Signed out").localizedDescription) && calls == 1 && others.allSatisfy { store.phase($0.id) == nil })
+    precondition(failed == .failed(APIError.http(0, "Signed out").localizedDescription) && calls == 1 && others.allSatisfy { store.phase(.post($0.id)) == nil })
     // One unreadable report is asked for twice, then the others are still written.
     calls = 0
     let partly = await run(Array(others), asked: false) { _, _ in
@@ -134,6 +134,81 @@ extension StudioWorkflowTests {
     precondition((summary["suggestions"] as? [[String: String]])?.map { $0["applies_to"] } == ["draft", "flow", "next"])
     let gone = PostReportWriter.agentSummary(saved, of: post, draftID: nil, flow: nil)
     precondition(JSONSerialization.isValidJSONObject(gone) && gone["draft_id"] is NSNull && gone["flow_id"] is NSNull)
+    // Reuse both report identities. A filtered comparison must never become a draft report.
+    let video = posts.first { $0.platform == .youtube }!
+    for item in [post, video, unmeasured] { item.draftID = draftID }
+    let comparison = InsightReport(question: "Earlier comparison", scopeSummary: "", modelMode: .local, modelName: "A",
+      findingHeadline: "Untouched", findingDetails: "", comparisons: [], comparablePostCount: 0, excludedPostCount: 0,
+      exclusionReasons: [], supportingPostIDs: [], excludedPostIDs: [], caveatText: "")
+    comparison.draftID = draftID
+    context.insert(comparison)
+    try context.save()
+    let group = PostReportFacts(draftID: draftID, posts: posts)!
+    precondition(Set(group.comparedPostIDs) == [post.id, video.id] && group.excludedPostIDs == [unmeasured.id])
+    precondition(group.values["compare.likes"]?.arrayValue?.count == 2 && group.values["compare.views"] == nil)
+    let key = group.draftRows.first { $0.id == post.id }!.key
+    precondition(group.evidence("\(key).impressions")?.contains("X") == true)
+    let subjects = ReportSubject.refreshing([post, video, post])
+    precondition(subjects == [.post(post.id), .post(video.id), .draft(draftID)])
+    let groupReply = PostReportWriter.demoDraftReply(names: Set(group.values.keys))
+    let chartFirst = PostReportWriter.draft(#"{"spec":{"root":"a","elements":{"a":{"type":"Stat","props":{"value":{"$data":"latest.posts"}}}}}"#, facts: group)
+    precondition(chartFirst?.spec?.elements["a"]?.props["value"]?.numberValue == 2)
+    let first = await run([post]) { prompt, onDelta in
+      if prompt.contains("Write one draft report") {
+        precondition(prompt.contains(video.caption) && !prompt.contains(top.caption) && !prompt.contains("PRIOR REPORT:"))
+        // The model sends the opening brace, a burst of Chinese text, then pauses before the headline.
+        let prefix = #"{"summary":"开头很清晰","strengths":[{"title":"简洁","detail":"对比具体"#
+        onDelta("{")
+        onDelta(String(prefix.dropFirst()))
+        try await Task.sleep(for: .milliseconds(180))
+        guard case .writing(let partial?) = store.phase(.draft(draftID)) else { preconditionFailure("Lost a burst during the pause") }
+        precondition(partial.headline.isEmpty && partial.summary == "开头很清晰" && partial.strengths.first?.detail == "对比具体")
+        precondition(store.receivedCharacters == prefix.count)
+        let notSaved = try ReportSubject.draft(draftID).saved(in: context)
+        precondition(notSaved == nil)
+        let rest = #""}],"headline":"First report","# + String(groupReply[groupReply.range(of: #""problems":"#)!.lowerBound...])
+        onDelta(rest)
+        return prefix + rest
+      }
+      precondition(prompt.contains("PRIOR REPORT:") && prompt.contains(content.headline))
+      return demoReply
+    }
+    precondition(first == .finished(count: 2))
+    let initial = try ReportSubject.draft(draftID).saved(in: context)!
+    let groupID = initial.id, created = initial.createdAt
+    precondition(initial.dashboard?.strengths?.isEmpty == false && initial.excludedPostIDs == [unmeasured.id])
+    let original = post.latestSnapshot!.rawMetrics
+    post.latestSnapshot!.rawMetrics["likes"] = 9876
+    let second = await run([post]) { prompt, onDelta in
+      precondition(prompt.contains("PRIOR REPORT:") && prompt.contains("9876"))
+      if prompt.contains("Write one draft report") {
+        let updatedReply = groupReply.replacingOccurrences(of: "The walkthrough", with: "Updated walkthrough")
+        let split = updatedReply.range(of: #""suggestions":"#)!.lowerBound
+        onDelta(String(updatedReply[..<split]))
+        guard case .writing(let partial?) = store.phase(.draft(draftID)) else { preconditionFailure("No live update") }
+        precondition(partial.spec != nil && partial.headline.hasPrefix("Updated") && partial.suggestions.isEmpty)
+        precondition(initial.findingHeadline == "First report", "Do not persist partial revisions")
+        onDelta(String(updatedReply[split...]))
+        return updatedReply
+      }
+      return demoReply
+    }
+    precondition(second == .finished(count: 2))
+    precondition(store.receivedCharacters == 0)
+    let persisted = try ModelContext(context.container).fetch(FetchDescriptor<InsightReport>())
+    let updated = persisted.filter { $0.subject == .draft(draftID) }
+    precondition(updated.count == 1 && updated[0].id == groupID && updated[0].createdAt == created && updated[0].updatedAt != nil)
+    precondition(updated[0].findingHeadline.hasPrefix("Updated walkthrough") && comparison.findingHeadline == "Untouched")
+    let individual = persisted.filter { $0.postID == post.id }
+    precondition(individual.count == 1 && individual[0].id == saved.id && individual[0].dashboard?.spec?.elements["likes"]?.props["value"]?.numberValue == 9876)
+    let failedRevision = await run([post]) { _, _ in "invalid" }
+    guard case .failed = failedRevision else { preconditionFailure("An invalid edit should fail") }
+    precondition(initial.findingHeadline.hasPrefix("Updated walkthrough"))
+    post.latestSnapshot!.rawMetrics = original
+    for item in [post, video, unmeasured] { item.draftID = nil }
+    try context.save()
+    print("PASS: draft and individual reports edit in place, isolate evidence and survive invalid edits")
+
     // Reports from earlier versions have no visuals.
     let old = try JSONDecoder().decode(InsightDashboard.self, from: Data(#"{"title":"T","answer":"A"}"#.utf8))
     precondition(old.spec == nil && old.problems == nil && old.answer == "A")

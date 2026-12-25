@@ -79,6 +79,7 @@ extension Workspace {
 
   // Cached queries refreshed on mutation
   private(set) var drafts: [ContentDraft] = []
+  private(set) var draftFolders: [DraftFolder] = []
   private(set) var workflows: [Workflow] = []
   private(set) var runs: [WorkflowRun] = []
   private(set) var mediaAssets: [MediaAsset] = []
@@ -208,6 +209,7 @@ extension Workspace {
 
   func reloadAll() {
     drafts = (try? context.fetch(FetchDescriptor<ContentDraft>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
+    draftFolders = DraftGrouping.sortedFolders((try? context.fetch(FetchDescriptor<DraftFolder>())) ?? [])
     selections.reconcile(with: drafts)
     workflows = (try? context.fetch(FetchDescriptor<Workflow>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
     runs = (try? context.fetch(FetchDescriptor<WorkflowRun>(sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]))) ?? []
@@ -313,13 +315,20 @@ extension Workspace {
     }
   }
 
-  func createNewDraft(from session: RefinementSession? = nil) {
+  func folder(for draft: ContentDraft) -> DraftFolder? {
+    guard let id = draft.folderID else { return nil }
+    return draftFolders.first { $0.id == id }
+  }
+
+  func createNewDraft(from session: RefinementSession? = nil, folderID: UUID? = nil) {
     let wf = selectedWorkflow
+    let targetFolder = folderID.flatMap { id in draftFolders.first { $0.id == id } }
     let draft = ContentDraft(
       title: session?.title ?? "",
       originalText: session?.originalText ?? "",
       workflowID: wf?.id,
-      enabledPlatforms: wf?.targetPlatforms ?? [.x, .linkedin, .youtube]
+      enabledPlatforms: wf?.targetPlatforms ?? [.x, .linkedin, .youtube],
+      folderID: targetFolder?.id
     )
     draft.selectedWorkflowVersionNumber = wf?.currentVersionNumber
     draft.legacySessionID = session?.id
@@ -335,7 +344,104 @@ extension Workspace {
     drafts.insert(draft, at: 0)
     selections.reconcile(with: drafts)
     editDraft(draft)
-    showOverlay(session == nil ? "Created a draft" : "Created a draft from Menu Bar History", symbol: "doc.on.doc")
+    let message: String = if session != nil {
+      "Created a draft from Menu Bar History"
+    } else if let targetFolder {
+      "Created a draft in “\(targetFolder.displayName)”"
+    } else {
+      "Created a draft"
+    }
+    showOverlay(message, symbol: "doc.on.doc")
+  }
+
+  // MARK: - Draft Folder CRUD
+
+  @discardableResult
+  func createDraftFolder(name: String) -> DraftFolder? {
+    let trimmed = DraftFolder.normalizedName(name)
+    guard !trimmed.isEmpty else { return nil }
+    let folder = DraftFolder(name: trimmed)
+    context.insert(folder)
+    do {
+      try context.save()
+    } catch {
+      context.delete(folder)
+      showOverlay("Couldn’t create folder: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return nil
+    }
+    draftFolders = DraftGrouping.sortedFolders(draftFolders + [folder])
+    showOverlay("Created folder “\(folder.displayName)”", symbol: "folder.badge.plus")
+    return folder
+  }
+
+  @discardableResult
+  func renameDraftFolder(_ folder: DraftFolder, to name: String) -> Bool {
+    let trimmed = DraftFolder.normalizedName(name)
+    guard !trimmed.isEmpty else { return false }
+    let previousName = folder.name
+    let previousUpdatedAt = folder.updatedAt
+    folder.name = trimmed
+    folder.updatedAt = .now
+    do {
+      try context.save()
+    } catch {
+      folder.name = previousName
+      folder.updatedAt = previousUpdatedAt
+      showOverlay("Couldn’t rename folder: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return false
+    }
+    draftFolders = DraftGrouping.sortedFolders(draftFolders)
+    showOverlay("Renamed folder to “\(folder.displayName)”", symbol: "folder")
+    return true
+  }
+
+  func deleteDraftFolder(_ folder: DraftFolder) {
+    let id = folder.id
+    let name = folder.displayName
+    let allDrafts = (try? context.fetch(FetchDescriptor<ContentDraft>())) ?? drafts
+    let affected = allDrafts.filter { $0.folderID == id }
+    for draft in affected { draft.folderID = nil }
+    context.delete(folder)
+    do {
+      try context.save()
+    } catch {
+      for draft in affected { draft.folderID = id }
+      context.rollback()
+      showOverlay("Couldn’t delete folder: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return
+    }
+    reloadAll()
+    showOverlay("Deleted folder “\(name)”", symbol: "trash")
+  }
+
+  @discardableResult
+  func moveDraft(_ draft: ContentDraft, to folder: DraftFolder?) -> Bool {
+    moveDrafts(withIDs: [draft.id], to: folder)
+  }
+
+  @discardableResult
+  func moveDrafts(withIDs ids: [UUID], to folder: DraftFolder?) -> Bool {
+    let targetID = folder?.id
+    let matching = ids.compactMap { id in drafts.first { $0.id == id } }
+    let toMove = matching.filter { $0.folderID != targetID }
+    guard !toMove.isEmpty else { return false }
+    let previous = toMove.map { ($0, $0.folderID) }
+    for draft in toMove { draft.folderID = targetID }
+    do {
+      try autosave.save()
+    } catch {
+      for (draft, oldFolderID) in previous { draft.folderID = oldFolderID }
+      showOverlay("Couldn’t move draft: \(error.localizedDescription)", symbol: "xmark.octagon", isError: true)
+      return false
+    }
+    if let folder {
+      let message = toMove.count == 1 ? "Moved to “\(folder.displayName)”" : "Moved \(toMove.count) drafts to “\(folder.displayName)”"
+      showOverlay(message, symbol: "folder")
+    } else {
+      let message = toMove.count == 1 ? "Removed from folder" : "Removed \(toMove.count) drafts from folder"
+      showOverlay(message, symbol: "folder.badge.minus")
+    }
+    return true
   }
 
   /// Every edit saves itself shortly after the last change.
@@ -1009,12 +1115,22 @@ extension Workspace {
       try await PerformanceTrackingService.stop(post, delete: true)
       // Preserve unrelated edits before starting the deletion transaction.
       try context.save()
+      let draftID = post.draftID, postID = post.id
+      let remaining = publishedPosts.filter { $0.id != postID && $0.draftID == draftID && !$0.platform.isEmail }
+      let overview = try draftID.flatMap { try ReportSubject.draft($0).saved(in: context) }
+      let hasMeasurements = remaining.contains { $0.latestSnapshot != nil }
       try context.transaction {
+        if let overview, !hasMeasurements { context.delete(overview) }
         let id = post.id
         for report in try context.fetch(FetchDescriptor<InsightReport>(predicate: #Predicate { $0.postID == id })) { context.delete(report) }
         context.delete(post)
       }
+      postReports.cancel(.post(postID))
       reloadAll()
+      if let draftID {
+        postReports.cancel(.draft(draftID))
+        if hasMeasurements && overview != nil { writeReports([.draft(draftID)], asked: false) }
+      }
       showOverlay("Published record deleted", symbol: "trash")
       return true
     } catch {

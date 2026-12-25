@@ -1,54 +1,100 @@
 import SwiftData
 import SwiftUI
 
-/// The report about one post, written by the default report agent.
+/// Present a draft separately so the tracking page always stays on the selected post.
+struct DraftReportButton: View {
+  @Environment(StudioController.self) private var studio
+  let draftID: UUID
+  let onSettings: () -> Void
+  @State private var showing = false
+  @State private var settings = false
+  @State private var handoff: InsightReport?
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some View {
+    Button("Draft Report", systemImage: "doc.text.magnifyingglass") { showing = true }
+      .accessibilityIdentifier("published.draftReport")
+      .sensoryFeedback(.selection, trigger: showing)
+      .sheet(isPresented: $showing, onDismiss: {
+        if settings { settings = false; onSettings() }
+        if let handoff { studio.improveFlow(from: handoff, openWindow: openWindow); self.handoff = nil }
+      }) {
+        NavigationStack {
+          ScrollView {
+            PostReportSection(subject: .draft(draftID), onImprove: { handoff = $0; showing = false }) {
+              settings = true
+              showing = false
+            }
+            .padding(20)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .navigationTitle("Draft Report")
+          .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showing = false } } }
+          #if os(iOS)
+          .navigationBarTitleDisplayMode(.inline)
+          #endif
+        }
+        #if os(macOS)
+        .frame(width: 660, height: 680)
+        .overlay(alignment: .bottom) {
+          if let overlay = studio.actionOverlay { ActionStatusOverlayView(overlay: overlay).padding() }
+        }
+        #else
+        .modifier(StatusOverlay())
+        #endif
+      }
+  }
+}
+
 struct PostReportSection: View {
   @Environment(StudioController.self) private var studio
   @Query(sort: \InsightReport.createdAt, order: .reverse) private var reports: [InsightReport]
   @Environment(\.openWindow) private var openWindow
-  let post: PublishedPost
-  /// Opens the settings that choose the agent.
+  let subject: ReportSubject
+  var onImprove: ((InsightReport) -> Void)?
   let onSettings: () -> Void
   @State private var showsAll = false
+  @State private var handoff: InsightReport?
 
   var body: some View {
-    let report = reports.first { $0.postID == post.id }
-    let phase = studio.postReports.phase(post.id)
+    let report = reports.first { $0.subject == subject }
+    let phase = studio.postReports.phase(subject)
+    let posts = studio.publishedPosts.filter(subject.includes)
+    let measured = posts.contains { $0.snapshots.contains { !$0.isGap && !$0.isProcessing } }
     VStack(alignment: .leading, spacing: 14) {
-      HStack {
-        Text("Report").font(.headline)
-        Spacer()
-        if reports.contains(where: { $0.id != report?.id }) {
-          Button("All Reports") { showsAll = true }.buttonStyle(.borderless)
+      if case .draft(let id) = subject {
+        Text(studio.drafts.first { $0.id == id }?.displayTitle ?? report?.question ?? posts.first?.title ?? "Draft")
+          .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+        HStack {
+          Text(posts.count == 1 ? "1 post · All time" : "\(posts.count) posts · All time").foregroundStyle(.secondary)
+          Spacer()
+          if report != nil && phase == nil { writeButton("Update Report", measured: measured).buttonStyle(.bordered) }
         }
-        if report != nil && phase == nil { writeButton("Write Again").buttonStyle(.bordered) }
+      } else {
+        HStack {
+          Text("Report").font(.headline)
+          Spacer()
+          if reports.contains(where: { $0.id != report?.id }) {
+            Button("All Reports") { showsAll = true }.buttonStyle(.borderless)
+          }
+          if report != nil && phase == nil { writeButton("Update Report", measured: measured).buttonStyle(.bordered) }
+        }
       }
       if let phase {
-        HStack(spacing: 10) {
-          ProgressView().controlSize(.small)
-          Text(phase == .waiting ? "Waiting to write a new report…" : "Writing a new report…").foregroundStyle(.secondary)
-          Spacer()
-          Button("Cancel") { studio.postReports.cancel(post.id) }.buttonStyle(.bordered)
-        }
-        .accessibilityIdentifier("published.reportProgress")
-      }
-      if case .writing(let draft?) = phase {
-        PostReportContent(content: draft)
-          .animation(.smooth(duration: 0.25), value: draft.spec?.elements.count)
+        StreamingReport(subject: subject, phase: phase, updating: report != nil, posts: posts)
       } else if let report {
-        InsightReportBody(report: report).opacity(phase == nil ? 1 : 0.5)
-        if phase == nil, report.dashboard?.suggestions?.isEmpty == false {
-          Button("Improve with Agent…", systemImage: "wand.and.sparkles", action: improve)
-            .labelStyle(.titleOnly)
-            .buttonStyle(.borderedProminent)
-            .help("Your agent uses this report to improve the draft and flow")
-            .accessibilityIdentifier("published.improve")
+        InsightReportBody(report: report, onImprove: {
+          if let onImprove { onImprove(report) } else { studio.improveFlow(from: report, openWindow: openWindow) }
+        })
+      } else {
+        if !measured {
+          Text("Refresh a post or record a count to start this report.").foregroundStyle(.secondary)
+        } else if case .draft = subject {
+          Text("See what worked across this draft’s posts, what held them back, and what to change in the flow.").foregroundStyle(.secondary)
+        } else {
+          Text("See what worked and what to change. New numbers update this report.").foregroundStyle(.secondary)
         }
-      } else if phase == nil {
-        Text(post.latestSnapshot == nil ? "A report needs numbers. Refresh this post first."
-             : "Find out what held this post back and what to change. You get a new report with every refresh.")
-          .foregroundStyle(.secondary)
-        writeButton("Write Report").labelStyle(.titleOnly).buttonStyle(.borderedProminent)
+        writeButton("Write Report", measured: measured).labelStyle(.titleOnly).buttonStyle(.borderedProminent)
       }
     }
     #if os(macOS)
@@ -57,31 +103,24 @@ struct PostReportSection: View {
     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.5)))
     #endif
     .frame(maxWidth: .infinity, alignment: .leading)
-    .sheet(isPresented: $showsAll) { InsightReportsSheet(reports: reports) }
+    .sheet(isPresented: $showsAll, onDismiss: {
+      if let handoff { studio.improveFlow(from: handoff, openWindow: openWindow); self.handoff = nil }
+    }) {
+      InsightReportsSheet(reports: reports.sorted { $0.lastWrittenAt > $1.lastWrittenAt }) {
+        handoff = $0
+        showsAll = false
+      }
+    }
     .sensoryFeedback(.selection, trigger: showsAll)
   }
 
-  /// Hands the agent a request the user can change before sending.
-  private func improve() {
-    Haptics.tap()
-    let hasDraft = studio.draft(of: post) != nil, hasFlow = studio.flow(of: post) != nil
-    let work = hasDraft ? (hasFlow ? "improve its draft and flow" : "improve its draft")
-      : (hasFlow ? "write a better version as a new draft and improve its flow" : "write a better version as a new draft")
-    studio.agentPrompt = "Read the report for my \(post.platform.displayName) post “\(post.title)” (\(post.id.uuidString)). Use its suggestions to \(work), so the next post is more compelling."
-    #if os(macOS)
-    openWindow(id: AppNavigation.agentWindowID)
-    #else
-    studio.openAssistant()
-    #endif
-  }
-
-  @ViewBuilder private func writeButton(_ title: String) -> some View {
+  @ViewBuilder private func writeButton(_ title: String, measured: Bool) -> some View {
     if let author = studio.reportAuthor {
       Button(title, systemImage: "sparkles") {
         Haptics.tap()
-        studio.writeReports(for: [post], asked: true)
+        studio.writeReports([subject], asked: true)
       }
-      .disabled(post.latestSnapshot == nil)
+      .disabled(!measured)
       .help("Written by \(author.name)")
       .accessibilityIdentifier("published.writeReport")
     } else {
@@ -91,17 +130,83 @@ struct PostReportSection: View {
   }
 }
 
+/// Shared by the draft sheet, the post detail and All Reports. Only the final validated
+/// report is persisted, so cancelling an update immediately restores the saved version.
+struct StreamingReport: View {
+  @Environment(StudioController.self) private var studio
+  let subject: ReportSubject
+  let phase: PostReportStore.Phase
+  let updating: Bool
+  let posts: [PublishedPost]
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 10) {
+        ProgressView().controlSize(.small)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(phase == .waiting ? "Waiting for the report agent…" : updating ? "Updating report…" : "Writing a new report…")
+          if case .writing = phase, studio.postReports.receivedCharacters > 0 {
+            Text("\(studio.postReports.receivedCharacters) characters received")
+              .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          }
+        }
+        Spacer()
+        Button("Cancel") {
+          Haptics.tap()
+          studio.postReports.cancel(subject)
+        }
+        .buttonStyle(.bordered)
+      }
+      .accessibilityIdentifier("published.reportProgress")
+
+      if case .writing(let draft?) = phase {
+        PostReportContent(content: draft)
+          .animation(.smooth(duration: 0.2), value: draft.spec?.elements.count)
+      } else {
+        // Show real evidence even when a provider hasn't sent its first text yet.
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Latest measurements").font(.headline)
+          ForEach(posts.prefix(5)) { post in
+            let latest = post.sortedSnapshots.last { !$0.isGap && !$0.isProcessing }
+            LabeledContent {
+              if let latest, let key = (MetricKey.nativeKeys(for: post.platform) + [.views]).first(where: { latest.value(for: $0) != nil }) {
+                Text("\(latest.formattedValue(for: key)) \(key.displayName.lowercased())").monospacedDigit()
+              } else {
+                Text("No data yet")
+              }
+            } label: {
+              Label(post.platform.displayName, systemImage: post.platform.symbolName)
+              if !post.accountHandle.isEmpty { Text(post.accountHandle).lineLimit(1) }
+            }
+            .font(.callout)
+          }
+          if posts.count > 5 { Text("And \(posts.count - 5) more posts").font(.caption).foregroundStyle(.secondary) }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 /// A report's finding, its JSON-rendered visuals and where it came from.
 struct InsightReportBody: View {
   let report: InsightReport
+  let onImprove: () -> Void
 
   var body: some View {
     let saved = report.dashboard
     VStack(alignment: .leading, spacing: 14) {
       PostReportContent(content: .init(headline: saved?.answer ?? report.findingHeadline, summary: report.findingDetails,
-                                       problems: saved?.problems ?? [], spec: saved?.spec, suggestions: saved?.suggestions ?? []))
-        .id(report.id)
-      Text("\(report.scopeSummary)\nWritten by \(report.modelName) \(report.createdAt.formatted(.relative(presentation: .named))). \(report.caveatText)")
+                                       strengths: saved?.strengths ?? [], problems: saved?.problems ?? [], spec: saved?.spec, suggestions: saved?.suggestions ?? []))
+        .id(report.lastWrittenAt)
+      Button("Improve Flow with Agent…", systemImage: "wand.and.sparkles") {
+        Haptics.tap()
+        onImprove()
+      }
+      .buttonStyle(.borderedProminent)
+      .help("Open an editable message with this report in the agent window")
+      .accessibilityIdentifier("published.improve")
+      Text("\(report.scopeSummary)\nWritten by \(report.modelName) \(report.lastWrittenAt.formatted(.relative(presentation: .named))). \(report.caveatText)")
         .font(.caption).foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -114,9 +219,19 @@ private struct PostReportContent: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
-      VStack(alignment: .leading, spacing: 5) {
-        Text(content.headline).font(.title3.weight(.semibold))
-        if !content.summary.isEmpty { Text(content.summary).foregroundStyle(.secondary) }
+      if !content.headline.isEmpty || !content.summary.isEmpty {
+        VStack(alignment: .leading, spacing: 5) {
+          if !content.headline.isEmpty { Text(content.headline).font(.title3.weight(.semibold)) }
+          if !content.summary.isEmpty { Text(content.summary).foregroundStyle(.secondary) }
+        }
+      }
+      if !content.strengths.isEmpty {
+        VStack(alignment: .leading, spacing: 12) {
+          Text("What worked").font(.headline)
+          ForEach(content.strengths.enumerated(), id: \.offset) { _, strength in
+            row(strength.title, strength.detail, note: strength.evidence, symbol: "checkmark.circle.fill", color: .green)
+          }
+        }
       }
       if !content.problems.isEmpty {
         VStack(alignment: .leading, spacing: 12) {
@@ -172,10 +287,37 @@ private extension PostSuggestion.Target {
 }
 
 extension StudioController {
+  /// Prefill only. The author decides whether to send or edit this request.
+  func improveFlow(from report: InsightReport, openWindow: OpenWindowAction) {
+    let source: String
+    if let id = report.postID, let post = publishedPosts.first(where: { $0.id == id }) {
+      source = "my \(post.platform.displayName) post “\(post.title)”"
+    } else {
+      source = "all posts from my draft “\(report.question)”"
+    }
+    agentPrompt = """
+    Read the report for \(source). Improve the flow’s instructions, keep what worked and explain each change. \
+    If the flow is unclear, ask me. Don’t edit the draft, run the flow or publish.
+
+    Report ID \(report.id.uuidString)
+    """
+    #if os(macOS)
+    openWindow(id: AppNavigation.agentWindowID)
+    #else
+    openAssistant()
+    #endif
+  }
+
   /// Refreshing writes reports by itself. Without an agent it leaves them out.
-  func writeReports(for posts: [PublishedPost], asked: Bool = false) {
-    guard !posts.isEmpty, let author = reportAuthor else { return }
-    postReports.write(posts, among: { [weak self] in self?.publishedPosts ?? [] }, flow: { [weak self] in self?.flow(of: $0) },
+  func writeReports(for posts: [PublishedPost]) {
+    writeReports(ReportSubject.refreshing(posts), asked: false)
+  }
+
+  func writeReports(_ subjects: [ReportSubject], asked: Bool) {
+    guard !subjects.isEmpty, let author = reportAuthor else { return }
+    postReports.write(subjects, among: { [weak self] in self?.publishedPosts ?? [] },
+                      draftTitle: { [weak self] id in self?.drafts.first { $0.id == id }?.displayTitle },
+                      flow: { [weak self] in self?.flow(of: $0) },
                       by: author, in: context, asked: asked) { [weak self] outcome in
       switch outcome {
       case .finished(let count):
@@ -198,11 +340,8 @@ extension StudioController {
     return named.count == 1 ? named[0] : nil
   }
 
-  /// Brings in what the server measured while the app was closed. New numbers get a new report.
+  /// Brings in what the server measured while the app was closed. New numbers update both reports.
   func syncNumbers(for post: PublishedPost, force: Bool = false) async throws -> PostServer.History? {
-    let before = post.snapshots.count
-    let history = try await PerformanceTrackingService.sync(post, force: force)
-    if post.modelContext != nil, post.snapshots.count > before { writeReports(for: [post]) }
-    return history
+    try await PerformanceTrackingService.sync(post, force: force) { writeReports(for: [post]) }
   }
 }

@@ -16,6 +16,7 @@ enum PostServer {
 
   struct Observation: Decodable, Sendable {
     let capturedAt: Double
+    let manualEntryID: UUID?
     let metrics: [String: Int]
     var values: [MetricKey: Int?] {
       var result: [MetricKey: Int?] = [:]
@@ -79,6 +80,15 @@ enum PostServer {
   static func record(postID: UUID, platform: PublishingPlatform, value: Int, key: UUID) async throws -> Observation {
     try await request(["action": "record", "postID": postID.uuidString, "platform": platform.rawValue,
                        "key": key.uuidString, "value": value])
+  }
+
+  static func correctCount(postID: UUID, platform: PublishingPlatform, entryID: UUID?, capturedAt: Date,
+                           previous: Int, value: Int) async throws -> Observation {
+    var body: [String: Any] = ["action": "correctCount", "postID": postID.uuidString, "platform": platform.rawValue,
+                               "capturedAtMS": Int((capturedAt.timeIntervalSince1970 * 1000).rounded()),
+                               "previous": previous, "value": value]
+    body["key"] = entryID?.uuidString
+    return try await request(body)
   }
 
   static func wallet() async throws -> Wallet { try await request(["action": "wallet"]) }

@@ -6,7 +6,6 @@ import SwiftUI
 struct StudioMainWindowView: View {
   @Environment(StudioController.self) private var studio
   @Environment(\.openSettings) private var openSettings
-  @Environment(\.openWindow) private var openWindow
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var showFilmCLI = false
 
@@ -41,25 +40,8 @@ struct StudioMainWindowView: View {
           .help("Stop \(run.workflowName). Submitted external jobs may continue.")
         }
       }
-      ToolbarItem(placement: .primaryAction) {
-        Button {
-          openWindow(id: AppNavigation.agentWindowID)
-        } label: {
-          Label("Agent", systemImage: "sparkles")
-        }
-        .labelStyle(.iconOnly)
-        .keyboardShortcut("a", modifiers: [.command, .shift])
-        .help("Open the dedicated FineText Agent window (⇧⌘A)")
-      }
-      ToolbarItem(placement: .primaryAction) {
-        Button {
-          studio.createNewDraft()
-        } label: {
-          Label("New Draft", systemImage: "plus")
-        }
-        .labelStyle(.iconOnly)
-        .keyboardShortcut("n", modifiers: .command)
-        .help("Start a new draft in the editor")
+      if studio.selectedDestination != .published {
+        AgentAndDraftToolbar()
       }
     }
     .overlay(alignment: .bottom) {
@@ -210,6 +192,34 @@ struct StudioMainWindowView: View {
   }
 }
 
+struct AgentAndDraftToolbar: ToolbarContent {
+  @Environment(StudioController.self) private var studio
+  @Environment(\.openWindow) private var openWindow
+
+  var body: some ToolbarContent {
+    ToolbarItem(placement: .primaryAction) {
+      Button {
+        openWindow(id: AppNavigation.agentWindowID)
+      } label: {
+        Label("Agent", systemImage: "sparkles")
+      }
+      .labelStyle(.iconOnly)
+      .keyboardShortcut("a", modifiers: [.command, .shift])
+      .help("Open the dedicated FineText Agent window (⇧⌘A)")
+    }
+    ToolbarItem(placement: .primaryAction) {
+      Button {
+        studio.createNewDraft()
+      } label: {
+        Label("New Draft", systemImage: "plus")
+      }
+      .labelStyle(.iconOnly)
+      .keyboardShortcut("n", modifiers: .command)
+      .help("Start a new draft in the editor")
+    }
+  }
+}
+
 private struct DraftPickerToolbar: ViewModifier {
   enum Scope { case flow, composer, media, analytics }
 
@@ -327,7 +337,14 @@ private struct DraftPickerSheet: View {
       HStack(spacing: 12) {
         if let draft {
           VStack(alignment: .leading, spacing: 4) {
-            Text(draft.displayTitle).font(.headline)
+            HStack(spacing: 6) {
+              Text(draft.displayTitle).font(.headline)
+              if let folder = studio.folder(for: draft) {
+                Label(folder.displayName, systemImage: "folder")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+            }
             let preview = draft.plainText.trimmed
             Text(preview.isEmpty ? "Empty draft" : preview)
               .foregroundStyle(.secondary)

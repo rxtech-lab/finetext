@@ -74,7 +74,7 @@
 "flowStepAgent" = "工作流程步驟";
 "reportAgent" = "已發佈內容報告";
 "lastRewriteModel" = "上次使用的改寫模型";
-"defaultAgentsHint" = "設為自動的工作流程步驟會使用工作流程智能體。每次重新整理帖子時，報告智能體都會撰寫一份新報告，並會收到帖子的文字和數據、工作流程的指令，以及用作比較的部分其他帖子。";
+"defaultAgentsHint" = "設為自動的工作流程步驟會使用工作流程智能體。有新數據時，報告智能體會更新帖子和草稿的報告。它會收到帖子的文字和數據、工作流程指令、之前的分析結果和用作比較的其他帖子。";
 "quickSaveFolder" = "快速儲存資料夾";
 "updates" = "更新";
 "automaticallyCheckForUpdates" = "自動檢查更新";

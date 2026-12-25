@@ -149,7 +149,7 @@ struct PublishedList: View {
   @State private var addingLink = false
   @State private var showsSettings = false
   @State private var refreshRequest = RefreshConfirmation()
-  @State private var recording: PublishedPost?
+  @State private var recording: AudienceAction?
   @State private var editingPost: PublishedPost?
 
   var body: some View {
@@ -162,10 +162,17 @@ struct PublishedList: View {
             if let url = BrowserSharePlan.browserURL(post.publishedURL) { Link("Open Post", destination: url) }
             LabeledContent("Published") { Text(post.publishedAt, style: .date) }
             LabeledContent("Flow", value: post.workflowName)
+            if let id = post.draftID, !post.platform.isEmail {
+              DraftReportButton(draftID: id) { showsSettings = true }
+            }
           }
           if let metric = post.manualAudienceMetric {
             Section("Manual tracking") {
               LabeledContent(metric.displayName, value: post.latestSnapshot?.formattedValue(for: metric) ?? "—")
+              Button("Record \(metric.displayName)", systemImage: "plus") { recording = AudienceAction(post: post) }
+              if !post.manualCounts.isEmpty {
+                Button("Edit \(metric.displayName)", systemImage: "pencil.line") { recording = AudienceAction(post: post, editing: true) }
+              }
               if !post.snapshots.isEmpty {
                 Chart(post.sortedSnapshots) { snapshot in
                   if let value = snapshot.value(for: metric) {
@@ -174,7 +181,6 @@ struct PublishedList: View {
                   }
                 }.frame(height: 160)
               }
-              Button("Record \(metric.displayName)", systemImage: "plus") { recording = post }
             }
           } else {
             let account = accounts.first { $0.id == post.accountID && $0.platform == post.platform }
@@ -182,24 +188,29 @@ struct PublishedList: View {
               PostTrackingCard(post: post, account: account, onChooseAccount: { editingPost = post }, onReconnect: { studio.destination = .accounts })
             }
             if let snapshot = post.latestSnapshot {
-              Section("Numbers") {
+              let platformSnapshot = snapshot.manualEntryID == nil ? snapshot : post.sortedSnapshots.last { !$0.isGap && $0.manualEntryID == nil }
+              Section {
                 ForEach(MetricKey.nativeKeys(for: post.platform)) { key in
-                  LabeledContent(key.displayName, value: snapshot.formattedValue(for: key))
+                  let measurement = key == post.audienceMetric ? snapshot : platformSnapshot
+                  LabeledContent(key.displayName, value: measurement?.formattedValue(for: key) ?? "—")
+                }
+                if snapshot.manualEntryID != nil, let metric = post.audienceMetric {
+                  Button("Edit \(metric.displayName)", systemImage: "pencil.line") { recording = AudienceAction(post: post, editing: true) }
+                }
+              } header: { Text("Numbers") } footer: {
+                if snapshot.manualEntryID != nil, let metric = post.audienceMetric {
+                  Text("Manual \(metric.displayName.lowercased())" + (platformSnapshot.map { " · Other metrics from \($0.capturedAt.formatted())" } ?? ""))
                 }
               }
             }
           }
           if !post.platform.isEmail {
-            Section { PostReportSection(post: post) { showsSettings = true } }
+            Section { PostReportSection(subject: .post(post.id)) { showsSettings = true } }
           }
         }
         .buttonStyle(.borderless)
         .sheet(isPresented: $showsSettings) { MobileSettings() }
         .navigationTitle(post.platform.displayName)
-        .sheet(item: $recording) { item in
-          RecordAudienceSheet(post: item) { feedback.show("Count saved") }
-        }
-        .sensoryFeedback(.selection, trigger: recording?.id)
       } label: {
         VStack(alignment: .leading, spacing: 5) {
           Label(post.accountHandle, systemImage: post.platform.symbolName).font(.headline)
@@ -212,10 +223,15 @@ struct PublishedList: View {
       }
       .accessibilityIdentifier("published.post.\(post.remotePostID)")
       .contextMenu {
+        AudienceMenu(post: post, action: $recording)
         if post.canEditTrackingAccount {
           Button("Edit…", systemImage: "pencil") { editingPost = post }
         }
       }
+    }
+    .sensoryFeedback(.selection, trigger: recording?.id)
+    .sheet(item: $recording) { action in
+      RecordAudienceSheet(action: action) { feedback.show(action.editing ? "Count updated" : "Count saved") }
     }
     .sensoryFeedback(.selection, trigger: editingPost?.id)
     .sheet(item: $editingPost) { post in

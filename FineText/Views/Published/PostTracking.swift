@@ -119,7 +119,7 @@ struct PostTrackingCard: View {
     studio.reloadAll()
     if let snapshot, !snapshot.isGap {
       studio.showOverlay("Numbers updated", symbol: "checkmark.circle")
-      studio.writeReports(for: [post])
+      if !snapshot.isProcessing { studio.writeReports(for: [post]) }
     } else {
       studio.showOverlay(service.lastError ?? "Couldn’t refresh this post. Try again later.", symbol: "exclamationmark.triangle", isError: true)
     }

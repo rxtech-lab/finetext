@@ -117,13 +117,16 @@ import UniformTypeIdentifiers
   var latestRunID: UUID?
   /// Optional bridge to an existing legacy `RefinementSession`.
   var legacySessionID: UUID?
+  /// Optional folder grouping ID (`DraftFolder.id`). Nil means ungrouped.
+  var folderID: UUID?
   var isArchived = false
 
-  init(title: String = "", originalText: String = "", workflowID: UUID? = nil, enabledPlatforms: [PublishingPlatform] = [.x, .linkedin, .youtube]) {
+  init(title: String = "", originalText: String = "", workflowID: UUID? = nil, enabledPlatforms: [PublishingPlatform] = [.x, .linkedin, .youtube], folderID: UUID? = nil) {
     self.title = title
     self.originalText = originalText
     self.selectedWorkflowID = workflowID
     self.enabledPlatformsRaw = enabledPlatforms.map(\.rawValue).joined(separator: ",")
+    self.folderID = folderID
   }
 
   /// Visible plain text derived from the draft's canonical Markdown source.

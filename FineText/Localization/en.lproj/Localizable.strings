@@ -74,7 +74,7 @@
 "flowStepAgent" = "Flow steps";
 "reportAgent" = "Published reports";
 "lastRewriteModel" = "Last rewrite model";
-"defaultAgentsHint" = "Flow steps set to Automatic use the flow agent. The report agent writes a new report each time a post refreshes. It receives the post’s text and numbers, the flow’s instructions, and some of your other posts to compare.";
+"defaultAgentsHint" = "Flow steps set to Automatic use the flow agent. When new numbers arrive, the report agent updates the post and draft reports. It receives the posts’ text and metrics, flow instructions, previous findings, and other posts for comparison.";
 "quickSaveFolder" = "Quick save folder";
 "updates" = "Updates";
 "automaticallyCheckForUpdates" = "Automatically check for updates";

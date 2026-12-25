@@ -63,6 +63,7 @@ typealias StudioController = MobileStudio
   }
 
   var drafts: [ContentDraft] { fetch(SortDescriptor(\ContentDraft.updatedAt, order: .reverse)).filter { !$0.isArchived } }
+  var draftFolders: [DraftFolder] { DraftGrouping.sortedFolders(fetch(SortDescriptor(\DraftFolder.name))) }
   var activeWorkflows: [Workflow] { fetch(SortDescriptor(\Workflow.updatedAt, order: .reverse)).filter { !$0.isDeleted } }
   var runs: [WorkflowRun] { fetch(SortDescriptor(\WorkflowRun.updatedAt, order: .reverse)) }
   var compositions: [PlatformComposition] { fetch(SortDescriptor(\PlatformComposition.updatedAt, order: .reverse)) }
@@ -124,13 +125,73 @@ typealias StudioController = MobileStudio
     if !isCompact, destination == .drafts, activeDraft != nil { panel = .assistant } else { showsAssistant = true }
   }
 
-  func createDraft() {
+  func folder(for draft: ContentDraft) -> DraftFolder? {
+    guard let id = draft.folderID else { return nil }
+    return draftFolders.first { $0.id == id }
+  }
+
+  func createDraft(in folder: DraftFolder? = nil) {
     let flow = selectedWorkflow
-    let draft = ContentDraft(workflowID: flow?.id, enabledPlatforms: flow?.targetPlatforms ?? [.x, .linkedin, .youtube])
+    let draft = ContentDraft(
+      workflowID: flow?.id,
+      enabledPlatforms: flow?.targetPlatforms ?? [.x, .linkedin, .youtube],
+      folderID: folder?.id
+    )
     draft.selectedWorkflowVersionNumber = flow?.currentVersionNumber
     context.insert(draft)
-    guard commit("Created a draft", symbol: "doc.badge.plus") else { return }
+    let message = folder.map { "Created a draft in “\($0.displayName)”" } ?? "Created a draft"
+    guard commit(message, symbol: "doc.badge.plus") else { return }
     editDraft(draft)
+  }
+
+  @discardableResult
+  func createDraftFolder(name: String) -> DraftFolder? {
+    let trimmed = DraftFolder.normalizedName(name)
+    guard !trimmed.isEmpty else { return nil }
+    let folder = DraftFolder(name: trimmed)
+    context.insert(folder)
+    return commit("Created folder “\(folder.displayName)”", symbol: "folder.badge.plus") ? folder : nil
+  }
+
+  @discardableResult
+  func renameDraftFolder(_ folder: DraftFolder, to name: String) -> Bool {
+    let trimmed = DraftFolder.normalizedName(name)
+    guard !trimmed.isEmpty else { return false }
+    folder.name = trimmed
+    folder.updatedAt = .now
+    return commit("Renamed folder to “\(folder.displayName)”", symbol: "folder")
+  }
+
+  func deleteDraftFolder(_ folder: DraftFolder) {
+    let id = folder.id
+    let name = folder.displayName
+    for draft in drafts where draft.folderID == id { draft.folderID = nil }
+    context.delete(folder)
+    commit("Deleted folder “\(name)”", symbol: "trash")
+  }
+
+  @discardableResult
+  func moveDraft(_ draft: ContentDraft, to folder: DraftFolder?) -> Bool {
+    moveDrafts(withIDs: [draft.id], to: folder)
+  }
+
+  @discardableResult
+  func moveDrafts(withIDs ids: [UUID], to folder: DraftFolder?) -> Bool {
+    let targetID = folder?.id
+    let matching = ids.compactMap { id in drafts.first { $0.id == id } }
+    let toMove = matching.filter { $0.folderID != targetID }
+    guard !toMove.isEmpty else { return false }
+    for draft in toMove { draft.folderID = targetID }
+    let message: String
+    let symbol: String
+    if let folder {
+      message = toMove.count == 1 ? "Moved to “\(folder.displayName)”" : "Moved \(toMove.count) drafts to “\(folder.displayName)”"
+      symbol = "folder"
+    } else {
+      message = toMove.count == 1 ? "Removed from folder" : "Removed \(toMove.count) drafts from folder"
+      symbol = "folder.badge.minus"
+    }
+    return commit(message, symbol: symbol)
   }
 
   /// Keeps typing out of the undo and feedback paths. The editor calls this shortly after the last change.

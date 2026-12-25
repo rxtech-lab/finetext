@@ -8,7 +8,30 @@ extension EnvironmentValues {
   @Entry var agentUIInCard = false
 }
 
-/// `LineChart`, `ColumnChart` and the small trend under a `Stat`: one series, so one color and no legend.
+#if os(macOS)
+/// Translate pointer positions inside the plot into numeric or categorical x values.
+struct ChartHoverArea<X: Plottable>: View {
+  let proxy: ChartProxy
+  let select: (X?) -> Void
+
+  var body: some View {
+    GeometryReader { geometry in
+      Color.clear
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+          guard case .active(let location) = phase, let frame = proxy.plotFrame,
+                geometry[frame].contains(location) else {
+            select(nil)
+            return
+          }
+          select(proxy.value(atX: location.x - geometry[frame].minX, as: X.self))
+        }
+    }
+  }
+}
+#endif
+
+/// Single-series line, column and compact trend charts.
 struct AgentUIChartView: View {
   enum Style { case line, columns, spark }
 
@@ -80,36 +103,51 @@ struct AgentUIChartView: View {
             .accessibilityValue(text(value))
         }
       }
-      if style == .line, let last = measured.last {
-        PointMark(x: .value("Label", last.key), y: .value(valueLabel, last.value ?? 0))
+      if style != .columns, let point = selected ?? (style == .line ? measured.last : nil),
+         let value = point.value {
+        PointMark(x: .value("Label", point.key), y: .value(valueLabel, value))
           .foregroundStyle(Color.accentColor).symbolSize(56).accessibilityHidden(true)
       }
       if let selected {
         RuleMark(x: .value("Label", selected.key))
           .foregroundStyle(style == .columns ? Color.clear : Color.secondary.opacity(0.5))
           .lineStyle(StrokeStyle(lineWidth: 1))
-          .annotation(position: .top, overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
+          .annotation(position: .top, spacing: 6,
+                      overflowResolution: .init(x: .fit(to: .chart), y: style == .spark ? .disabled : .fit(to: .chart))) {
             VStack(alignment: .leading, spacing: 1) {
-              Text(selected.label).foregroundStyle(.secondary)
-              Text(selected.value.map(text) ?? "No data").fontWeight(.semibold).monospacedDigit()
+              if !selected.label.isEmpty { Text(selected.label).foregroundStyle(.secondary) }
+              HStack(spacing: 4) {
+                if style != .spark { Text(valueLabel) }
+                Text(selected.value.map(text) ?? "No data").fontWeight(.semibold).monospacedDigit()
+              }
             }
             .font(.caption).fixedSize().padding(.horizontal, 8).padding(.vertical, 5)
             .background(.regularMaterial, in: .rect(cornerRadius: 7))
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.separator))
+            .allowsHitTesting(false)
           }
       }
     }
     .chartXScale(domain: points.map(\.key))
     .chartYScale(domain: .automatic(includesZero: style != .spark))
+    #if os(macOS)
+    .chartOverlay { proxy in
+      ChartHoverArea<String>(proxy: proxy) { selection = $0 }
+    }
+    #endif
 
     if style == .spark {
       chart.chartXAxis(.hidden).chartYAxis(.hidden)
         .frame(minHeight: 14, idealHeight: 26, maxHeight: fillsCard ? .infinity : 36)
         .accessibilityHidden(true)
+        #if !os(macOS)
         .allowsHitTesting(false)
+        #endif
     } else {
       chart
+        #if !os(macOS)
         .chartXSelection(value: $selection)
+        #endif
         .chartXAxis {
           AxisMarks(values: points.map(\.key)) { tick in
             AxisValueLabel {

@@ -365,70 +365,158 @@ private struct PublishedLinkForm: View {
   }
 }
 
-struct RecordAudienceSheet: View {
+struct AudienceAction: Identifiable {
+  let id = UUID()
   let post: PublishedPost
+  var editing = false
+}
+
+struct AudienceMenu: View {
+  let post: PublishedPost
+  @Binding var action: AudienceAction?
+
+  var body: some View {
+    if let metric = post.audienceMetric {
+      Button("Record \(metric.displayName)…", systemImage: "plus.circle") { action = AudienceAction(post: post) }
+        .accessibilityIdentifier("published.record")
+      if !post.manualCounts.isEmpty {
+        Button("Edit \(metric.displayName)…", systemImage: "pencil.line") { action = AudienceAction(post: post, editing: true) }
+          .accessibilityIdentifier("published.editCount")
+      }
+      Divider()
+    }
+  }
+}
+
+struct RecordAudienceSheet: View {
+  @Environment(StudioController.self) private var studio
+  let action: AudienceAction
   let onSave: () -> Void
   @Environment(\.modelContext) private var context
   @Environment(\.dismiss) private var dismiss
+  @State private var selectedID: UUID?
   @State private var count = ""
   @State private var failure: String?
   @State private var saving = false
   @State private var requestID = UUID()
+  @FocusState private var focused: Bool
+
+  init(action: AudienceAction, onSave: @escaping () -> Void) {
+    self.action = action
+    self.onSave = onSave
+    if action.editing, let first = action.post.manualCounts.first, let metric = action.post.audienceMetric {
+      _selectedID = State(initialValue: first.id)
+      _count = State(initialValue: first.value(for: metric).map(String.init) ?? "")
+    }
+  }
+
+  private var post: PublishedPost { action.post }
+  private var metric: MetricKey { post.audienceMetric ?? .views }
+  private var selected: MetricSnapshot? {
+    post.snapshots.first { $0.id == selectedID && post.canEditCount($0) }
+  }
+  private var value: Int? {
+    guard let number = Int(count.trimmed), PublishedPost.audienceRange.contains(number) else { return nil }
+    return number
+  }
 
   var body: some View {
-    let metric = post.manualAudienceMetric?.displayName ?? "Views"
     NavigationStack {
       Form {
         Section {
-          Text(post.title).lineLimit(2)
-          TextField(metric, text: $count)
-            .accessibilityIdentifier("published.count")
-            #if os(iOS)
-            .keyboardType(.numberPad)
-            #endif
+          Label(post.platform.displayName, systemImage: post.platform.symbolName).font(.headline)
+          Text(post.title.isEmpty ? post.caption : post.title).lineLimit(2)
+        }
+        Section {
+          if action.editing {
+            Picker("Recorded", selection: $selectedID) {
+              ForEach(post.manualCounts) { entry in
+                Text("\(entry.capturedAt.formatted(date: .abbreviated, time: .standard)) · \(entry.formattedValue(for: metric))")
+                  .tag(Optional(entry.id))
+              }
+            }
+            .accessibilityIdentifier("published.entry")
+            .sensoryFeedback(.selection, trigger: selectedID)
+          }
+          LabeledContent(metric.displayName) {
+            TextField(metric.displayName, text: $count, prompt: Text("Total"))
+              .labelsHidden()
+              .multilineTextAlignment(.trailing)
+              .monospacedDigit()
+              .focused($focused)
+              .accessibilityIdentifier("published.count")
+              #if os(iOS)
+              .keyboardType(.numberPad)
+              #endif
+          }
         } footer: {
-          Text("Enter the current total shown on \(post.platform.displayName). Manual entries are saved to FineText for free.")
+          if !count.isEmpty && value == nil {
+            Text("Enter a valid whole number of zero or more.").foregroundStyle(.red)
+          } else if action.editing {
+            Text("Only this manual entry will change. Its date and time will stay the same.")
+          } else {
+            Text("Enter the current total shown on \(post.platform.displayName). Manual entries are free.")
+          }
         }
       }
       .formStyle(.grouped)
-      .navigationTitle("Record \(metric)")
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .navigationTitle("\(action.editing ? "Edit" : "Record") \(metric.displayName)")
       #if os(iOS)
       .navigationBarTitleDisplayMode(.inline)
       #endif
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save") {
-            guard let value = Int(count.trimmed) else { return }
-            saving = true
-            Task {
-              defer { saving = false }
-              do {
-                var capture = Date.now
-                if FineTextSession.current == .normal {
-                  try PerformanceTrackingService.registerOwner(post)
-                  let observation = try await PostServer.record(postID: post.id, platform: post.platform, value: value, key: requestID)
-                  capture = Date(timeIntervalSince1970: observation.capturedAt)
-                }
-                try PublishingService(context: context).recordAudience(value, for: post, capturedAt: capture)
-                dismiss()
-                onSave()
-              } catch { failure = error.localizedDescription }
-            }
-          }
-          .disabled((Int(count.trimmed) ?? -1) < 0)
+          Button("Save") { save() }
+            .disabled(value == nil || (action.editing && (selected == nil || value == selected?.value(for: metric))))
         }
       }
     }
     #if os(macOS)
-    .frame(width: 440, height: 240)
+    .frame(width: 480, height: action.editing ? 335 : 290)
     #endif
+    .onAppear { focused = true }
+    .onChange(of: selectedID) {
+      if let previous = selected?.value(for: metric) { count = String(previous) }
+    }
     .onChange(of: count) { requestID = UUID() }
     .disabled(saving)
     .interactiveDismissDisabled(saving)
     .overlay { if saving { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
+    .sensoryFeedback(.error, trigger: failure) { _, new in new != nil }
     .alert("Couldn’t save the count", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
       Button("OK") {}
     } message: { Text(failure ?? "") }
+  }
+
+  private func save() {
+    let original = selected
+    guard !saving, let value, !action.editing || original != nil else { return }
+    saving = true
+    Task {
+      defer { saving = false }
+      do {
+        var capture = Date.now
+        var entryID = original?.manualEntryID ?? requestID
+        if FineTextSession.current == .normal {
+          try PerformanceTrackingService.registerOwner(post)
+          let observation: PostServer.Observation
+          if let original, let previous = original.value(for: metric) {
+            observation = try await PostServer.correctCount(postID: post.id, platform: post.platform,
+              entryID: original.manualEntryID, capturedAt: original.capturedAt, previous: previous, value: value)
+          } else {
+            observation = try await PostServer.record(postID: post.id, platform: post.platform, value: value, key: requestID)
+          }
+          capture = Date(timeIntervalSince1970: observation.capturedAt)
+          entryID = observation.manualEntryID ?? entryID
+        }
+        try PublishingService(context: context).recordAudience(value, for: post, capturedAt: capture,
+          entryID: entryID, correcting: original)
+        studio.writeReports(for: [post])
+        dismiss()
+        onSave()
+      } catch { failure = error.localizedDescription }
+    }
   }
 }

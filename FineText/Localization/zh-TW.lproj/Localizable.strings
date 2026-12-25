@@ -74,7 +74,7 @@
 "flowStepAgent" = "工作流程步驟";
 "reportAgent" = "已發布內容報告";
 "lastRewriteModel" = "上次使用的改寫模型";
-"defaultAgentsHint" = "設為自動的工作流程步驟會使用工作流程代理程式。每次重新整理貼文時，報告代理程式都會撰寫一份新報告，並會收到貼文的文字和數據、工作流程的指令，以及用來比較的部分其他貼文。";
+"defaultAgentsHint" = "設為自動的工作流程步驟會使用工作流程代理程式。有新數據時，報告代理程式會更新貼文和草稿的報告。它會收到貼文的文字和數據、工作流程指令、先前的分析結果和用來比較的其他貼文。";
 "quickSaveFolder" = "快速儲存資料夾";
 "updates" = "更新";
 "automaticallyCheckForUpdates" = "自動檢查更新";

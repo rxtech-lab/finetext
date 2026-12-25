@@ -873,7 +873,8 @@ private struct AgentUIElementView: View {
           .minimumScaleFactor(plain ? 0.75 : 1)
       }
       if let trend = element.props["trend"]?.arrayValue, trend.count > 1 {
-        AgentUIChartView(items: trend, style: .spark, format: nil).padding(.top, 4)
+        AgentUIChartView(items: trend, style: .spark, format: element.props["format"]?.stringValue,
+                         currency: element.props["currency"]?.stringValue).padding(.top, 4)
       }
     }
     .padding(plain ? 0 : 11)
@@ -1054,14 +1055,16 @@ private struct AgentUIElementView: View {
       ForEach(Array(items.enumerated()), id: \.offset) { _, item in
         let val = max(0, item["value"]?.numberValue ?? 0)
         let color = toneColor(item["tone"]?.stringValue ?? "accent")
+        let label = item["label"]?.stringValue ?? ""
+        let formatted = AgentUIFormatter.format(item["value"], format: format, currency: currency)
         VStack(alignment: .leading, spacing: 4) {
           HStack {
-            Text(item["label"]?.stringValue ?? "").font(.callout).lineLimit(1).truncationMode(.tail)
+            Text(label).font(.callout).lineLimit(1).truncationMode(.tail)
             Spacer()
             if let detail = item["detail"]?.stringValue, !detail.isEmpty {
               Text(detail).font(.caption).foregroundStyle(.secondary)
             }
-            Text(AgentUIFormatter.format(item["value"], format: format, currency: currency))
+            Text(formatted)
               .font(.callout.weight(.semibold).monospacedDigit())
           }
           Capsule().fill(color.opacity(0.14))
@@ -1073,6 +1076,10 @@ private struct AgentUIElementView: View {
             }
             .accessibilityHidden(true)
         }
+        #if os(macOS)
+        .contentShape(Rectangle())
+        .help("\(label) · \(formatted)")
+        #endif
         .accessibilityElement(children: .combine)
       }
     }

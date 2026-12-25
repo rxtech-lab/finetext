@@ -18,7 +18,7 @@ struct PublishedDashboardView: View {
   @State private var startingPost: PublishedPost?
   @State private var addingLink = false
   @State private var refreshRequest = RefreshConfirmation()
-  @State private var recording: PublishedPost?
+  @State private var recording: AudienceAction?
 
   private var availableFlows: [String] {
     ["All"] + Array(Set(studio.analyticsPosts.map(\.workflowName).filter { !$0.isEmpty })).sorted()
@@ -59,12 +59,24 @@ struct PublishedDashboardView: View {
       }
     }
     .toolbar {
+      if let draftID = studio.analyticsDraft?.id ?? selectedPost?.draftID {
+        ToolbarItem(placement: .primaryAction) {
+          DraftReportButton(draftID: draftID) {
+            settingsTab = .general
+            openSettings()
+          }
+          .labelStyle(.titleAndIcon)
+        }
+        ToolbarSpacer(.fixed, placement: .primaryAction)
+      }
       ToolbarItem(placement: .primaryAction) { TopUpButton() }
       ToolbarItem(placement: .primaryAction) {
         Button("Add Link", systemImage: "link.badge.plus") { addingLink = true }
           .labelStyle(.titleAndIcon)
           .help("Add a post published in your browser")
       }
+      ToolbarSpacer(.fixed, placement: .primaryAction)
+      AgentAndDraftToolbar()
     }
     .confirmRefresh(refreshRequest, writesReports: studio.reportAuthor != nil)
     .startTracking($startingPost, account: startingPost.flatMap(account(for:)))
@@ -92,9 +104,11 @@ struct PublishedDashboardView: View {
         studio.showOverlay("Added to Published", symbol: "link.badge.plus")
       }
     }
-    .sheet(item: $recording) { post in
-      RecordAudienceSheet(post: post) {
-        studio.showOverlay("Count saved", symbol: "chart.line.uptrend.xyaxis")
+    .sheet(item: $recording) { action in
+      RecordAudienceSheet(action: action) {
+        studio.selectedPublishedPostID = action.post.id
+        if let metric = action.post.audienceMetric { selectedMetric = metric }
+        studio.showOverlay(action.editing ? "Count updated" : "Count saved", symbol: "chart.line.uptrend.xyaxis")
       }
     }
     .onChange(of: studio.analyticsDraft?.id) {
@@ -200,8 +214,8 @@ struct PublishedDashboardView: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
         } else {
-          if post.trackingStatus(account: account(for: post)) != .unavailable, let latest = post.latestSnapshot,
-             let primaryKey = MetricKey.nativeKeys(for: post.platform).first {
+          if let latest = post.latestSnapshot, let primaryKey = post.audienceMetric,
+             latest.manualEntryID != nil || post.trackingStatus(account: account(for: post)) != .unavailable {
             Text("\(latest.formattedValue(for: primaryKey)) \(primaryKey.displayName.lowercased())")
               .font(.caption.monospacedDigit())
               .foregroundStyle(.secondary)
@@ -215,6 +229,7 @@ struct PublishedDashboardView: View {
     .listStyle(.inset)
     .contextMenu(forSelectionType: UUID.self) { ids in
       if let post = filteredPosts.first(where: { ids.contains($0.id) }) {
+        AudienceMenu(post: post, action: $recording)
         if post.canEditTrackingAccount {
           Button("Edit…", systemImage: "pencil") { editingPost = post }
         }
@@ -269,6 +284,7 @@ struct PublishedDashboardView: View {
     if let post = selectedPost {
       let nativeKeys = post.manualAudienceMetric.map { [$0] } ?? MetricKey.nativeKeys(for: post.platform)
       let latest = post.latestSnapshot
+      let platformSnapshot = latest?.manualEntryID == nil ? latest : post.sortedSnapshots.last { !$0.isGap && $0.manualEntryID == nil }
       let unavailableNames = nativeKeys.filter { latest?.value(for: $0) == nil }.map(\.displayName)
 
       ScrollView {
@@ -313,7 +329,10 @@ struct PublishedDashboardView: View {
                 Text(latest?.formattedValue(for: metric) ?? "—").font(.title.bold().monospacedDigit())
               }
               Spacer()
-              Button("Record \(metric.displayName)", systemImage: "plus") { recording = post }
+              if !post.manualCounts.isEmpty {
+                Button("Edit…", systemImage: "pencil.line") { recording = AudienceAction(post: post, editing: true) }
+              }
+              Button("Record \(metric.displayName)", systemImage: "plus") { recording = AudienceAction(post: post) }
                 .buttonStyle(.borderedProminent)
             }
             .padding(16)
@@ -326,8 +345,8 @@ struct PublishedDashboardView: View {
                   Text(key.displayName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                  if let latest {
-                    Text(latest.formattedValue(for: key))
+                  if let measurement = key == post.audienceMetric ? latest : platformSnapshot {
+                    Text(measurement.formattedValue(for: key))
                       .font(.title3.weight(.semibold).monospacedDigit())
                   } else if post.analyticsState == .reconnectRequired {
                     Text("Reconnect")
@@ -347,9 +366,14 @@ struct PublishedDashboardView: View {
             }
 
             HStack {
-              Text("\(latest?.periodKind.displayName ?? "Cumulative totals")\(unavailableNames.isEmpty ? "" : " · \(unavailableNames.joined(separator: ", ")) unavailable")")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+              if latest?.manualEntryID != nil, let metric = post.audienceMetric {
+                Text("Manual \(metric.displayName.lowercased())" + (platformSnapshot.map { " · Other metrics from \($0.capturedAt.formatted())" } ?? ""))
+                  .font(.caption).foregroundStyle(.secondary)
+                Button("Edit…") { recording = AudienceAction(post: post, editing: true) }.buttonStyle(.link)
+              } else {
+                Text("\(latest?.periodKind.displayName ?? "Cumulative totals")\(unavailableNames.isEmpty ? "" : " · \(unavailableNames.joined(separator: ", ")) unavailable")")
+                  .font(.caption).foregroundStyle(.secondary)
+              }
               Spacer()
               if post.remoteStatus == .deletedRemotely {
                 Label("Deleted remotely", systemImage: "trash.slash")
@@ -374,8 +398,8 @@ struct PublishedDashboardView: View {
               }
             }
 
-            let segments = chartSegments(for: post, metric: selectedMetric)
-            if segments.flatMap(\.points).isEmpty {
+            let points = PublishedMetricChart.points(for: post, metric: selectedMetric)
+            if !points.contains(where: { $0.value != nil }) {
               VStack(spacing: 6) {
                 Image(systemName: "chart.xyaxis.line")
                   .font(.title2)
@@ -388,40 +412,11 @@ struct PublishedDashboardView: View {
               .frame(height: 190)
               .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
             } else {
-              Chart {
-                ForEach(segments) { segment in
-                  ForEach(segment.points) { point in
-                    LineMark(
-                      x: .value("Hours", point.hoursSincePublish),
-                      y: .value(selectedMetric.displayName, point.value),
-                      series: .value("Segment", segment.id)
-                    )
-                    .foregroundStyle(Color.accentColor)
-                    .interpolationMethod(.monotone)
-
-                    PointMark(
-                      x: .value("Hours", point.hoursSincePublish),
-                      y: .value(selectedMetric.displayName, point.value)
-                    )
-                    .foregroundStyle(Color.accentColor)
-                  }
-                }
-                // Explicitly annotate missed observation gaps so charts never fabricate interpolated lines across missing periods!
-                ForEach(post.sortedSnapshots.filter(\.isGap)) { gap in
-                  RuleMark(x: .value("Missed", gap.hoursSincePublish))
-                    .foregroundStyle(Color.orange.opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                    .annotation(position: .top) {
-                      Text("No data")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    }
-                }
-              }
-              .chartXAxisLabel("Hours since publication")
-              .frame(height: 210)
-              .padding(14)
-              .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+              PublishedMetricChart(points: points, metric: selectedMetric)
+                .id(selectedMetric)
+                .frame(height: 210)
+                .padding(14)
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
             }
 
             if post.manualAudienceMetric != nil {
@@ -432,7 +427,7 @@ struct PublishedDashboardView: View {
           }
 
           if !post.platform.isEmail {
-            PostReportSection(post: post) {
+            PostReportSection(subject: .post(post.id)) {
               settingsTab = .general
               openSettings()
             }
@@ -444,38 +439,103 @@ struct PublishedDashboardView: View {
       ContentUnavailableView("No Published Posts Match Filters", systemImage: "chart.line.uptrend.xyaxis")
     }
   }
+}
 
-  struct ChartSegment: Identifiable {
-    let id: Int
-    let points: [ChartPoint]
-  }
-
-  struct ChartPoint: Identifiable {
+private struct PublishedMetricChart: View {
+  struct Point: Identifiable {
     let id: UUID
-    let hoursSincePublish: Double
-    let value: Int
+    let hours: Double
+    let capturedAt: Date
+    let value: Int?
+    let isGap: Bool
+    let segment: Int
   }
 
-  /// Splits contiguous valid snapshots into separate chart series around `isGap == true` so Swift Charts
-  /// renders an honest visual break instead of connecting across missed observations.
-  private func chartSegments(for post: PublishedPost, metric: MetricKey) -> [ChartSegment] {
-    var segments: [ChartSegment] = []
-    var current: [ChartPoint] = []
-    var segIndex = 0
-    for snap in post.sortedSnapshots {
-      if snap.isGap || snap.isProcessing {
-        if !current.isEmpty {
-          segments.append(ChartSegment(id: segIndex, points: current))
-          segIndex += 1
-          current = []
-        }
-      } else if let val = snap.value(for: metric) {
-        current.append(ChartPoint(id: snap.id, hoursSincePublish: snap.hoursSincePublish, value: val))
+  let points: [Point]
+  let metric: MetricKey
+  @State private var hoveredID: UUID?
+
+  static func points(for post: PublishedPost, metric: MetricKey) -> [Point] {
+    var segment = 0
+    return post.sortedSnapshots.compactMap { snapshot in
+      // Break the line at missed or delayed observations, keeping both available for inspection.
+      if snapshot.isGap || snapshot.isProcessing { segment += 1 }
+      let value = snapshot.value(for: metric)
+      guard value != nil || snapshot.isGap || snapshot.isProcessing else { return nil }
+      return Point(id: snapshot.id, hours: snapshot.hoursSincePublish, capturedAt: snapshot.capturedAt,
+                   value: value, isGap: snapshot.isGap, segment: segment)
+    }
+  }
+
+  var body: some View {
+    Chart(points) { point in
+      if let value = point.value {
+        LineMark(
+          x: .value("Hours", point.hours),
+          y: .value(metric.displayName, value),
+          series: .value("Segment", point.segment)
+        )
+        .foregroundStyle(Color.accentColor)
+        .interpolationMethod(.monotone)
+
+        PointMark(x: .value("Hours", point.hours), y: .value(metric.displayName, value))
+          .foregroundStyle(Color.accentColor)
+          .symbolSize(hoveredID == point.id ? 100 : 50)
+      } else {
+        RuleMark(x: .value("Hours", point.hours))
+          .foregroundStyle(Color.orange.opacity(0.45))
+          .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+          .annotation(position: .top) {
+            Text(point.isGap ? "No data" : "Processing").font(.caption2).foregroundStyle(.orange)
+          }
       }
     }
-    if !current.isEmpty {
-      segments.append(ChartSegment(id: segIndex, points: current))
+    .chartXAxisLabel("Hours since publication")
+    .chartOverlay { proxy in
+      ChartHoverArea<Double>(proxy: proxy) { hours in
+        hoveredID = hours.flatMap { hour in
+          points.min { abs($0.hours - hour) < abs($1.hours - hour) }?.id
+        }
+      }
+      .overlay {
+        GeometryReader { geometry in
+          if let frame = proxy.plotFrame, let point = points.first(where: { $0.id == hoveredID }),
+             let x = proxy.position(forX: point.hours) {
+            let plot = geometry[frame]
+            let placeRight = x < plot.width / 2
+            Rectangle()
+              .fill(.secondary.opacity(0.45))
+              .frame(width: 1, height: plot.height)
+              .position(x: plot.minX + x, y: plot.midY)
+            legend(for: point)
+              .frame(width: placeRight ? plot.width - x : x, alignment: placeRight ? .leading : .trailing)
+              .offset(x: plot.minX + (placeRight ? x + 10 : -10), y: plot.minY + 6)
+          }
+        }
+        .allowsHitTesting(false)
+      }
     }
-    return segments
+  }
+
+  private func legend(for point: Point) -> some View {
+    let elapsed = Duration.seconds(point.hours * 3600).formatted(
+      .units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+    let value = point.value?.formatted() ?? (point.isGap ? "No data" : "Processing")
+    return VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 5) {
+        Circle().fill(point.value == nil ? Color.orange : Color.accentColor).frame(width: 7, height: 7)
+        Text(metric.displayName)
+        Text(value).fontWeight(.semibold)
+      }
+      Text("\(elapsed) after publication")
+      Text(point.capturedAt, format: .dateTime.month().day().hour().minute())
+        .foregroundStyle(.secondary)
+    }
+    .font(.caption.monospacedDigit())
+    .fixedSize()
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
+    .background(.regularMaterial, in: .rect(cornerRadius: 8))
+    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
   }
 }
