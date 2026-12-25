@@ -1,10 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { isLocale } from "@/lib/locales";
+import { isLocale, locales } from "@/lib/locales";
 import { tutorialUI } from "@/lib/tutorials";
 import { TutorialCards } from "@/components/tutorials";
 import { SiteHeader, SiteFooter } from "@/components/site-chrome";
+export function generateStaticParams() {
+  return locales.map(locale => ({ locale }));
+}
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
   const { locale } = await params;
   if (!isLocale(locale)) return {};

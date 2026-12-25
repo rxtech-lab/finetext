@@ -8,7 +8,12 @@ import { MotionStage } from "./motion-stage";
 
 const reducedMotion = "(prefers-reduced-motion: reduce)";
 
-export function FeatureStory({ text: t }: { text: Messages }) {
+type FeatureStoryText = Pick<
+  Messages,
+  "featuresLink" | "sectionTitle" | "sectionBody" | "previewNote" | "pauseMotion" | "playMotion" | "chapters" | "motion"
+>;
+
+export function FeatureStory({ text: t }: { text: FeatureStoryText }) {
   const chapters = useRef<HTMLOListElement>(null);
   const [active, setActive] = useState<ChapterKind>("write");
   const [playing, setPlaying] = useState(true);

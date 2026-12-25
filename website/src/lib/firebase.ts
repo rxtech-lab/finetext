@@ -1,5 +1,4 @@
-import { getApps, initializeApp, type FirebaseApp } from "firebase/app";
-import { getAnalytics, isSupported, type Analytics } from "firebase/analytics";
+import type { Analytics } from "firebase/analytics";
 
 // Firebase web config is a public identifier, not a secret.
 const firebaseConfig = {
@@ -12,18 +11,23 @@ const firebaseConfig = {
   measurementId: "G-MK1KYD2TPB",
 };
 
-let analytics: Promise<Analytics | null> | undefined;
+type AnalyticsClient = {
+  analytics: Analytics;
+  logEvent: (analyticsInstance: Analytics, eventName: string, eventParams?: Record<string, unknown>) => void;
+};
 
-/** Lazily initializes Google Analytics in the browser. Resolves to null on the server or unsupported browsers. */
-export function getBrowserAnalytics(): Promise<Analytics | null> {
+let client: Promise<AnalyticsClient | null> | undefined;
+
+/** Lazily loads and initializes Google Analytics in the browser so Firebase stays out of the initial JS bundle. */
+export function getBrowserAnalytics(): Promise<AnalyticsClient | null> {
   if (typeof window === "undefined") return Promise.resolve(null);
-  analytics ??= isSupported()
-    .then((supported) => {
-      if (!supported) return null;
-      const app: FirebaseApp = getApps()[0] ?? initializeApp(firebaseConfig);
+  client ??= Promise.all([import("firebase/app"), import("firebase/analytics")])
+    .then(async ([{ getApps, initializeApp }, { getAnalytics, isSupported, logEvent }]) => {
+      if (!(await isSupported())) return null;
+      const app = getApps()[0] ?? initializeApp(firebaseConfig);
       // Sends the initial page_view automatically; PageViewTracker logs later client-side navigations.
-      return getAnalytics(app);
+      return { analytics: getAnalytics(app), logEvent };
     })
     .catch(() => null);
-  return analytics;
+  return client;
 }

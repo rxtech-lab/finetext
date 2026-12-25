@@ -122,7 +122,7 @@ export function MotionStage({ kind, copy, playing, onReady }: {
       loading = true;
       near.disconnect();
       load().catch(error => { if (!abort.signal.aborted) fail(error); });
-    }, { rootMargin: "600px" });
+    }, { rootMargin: "150px" });
     const inView = new IntersectionObserver(([entry]) => {
       visible = entry.isIntersecting;
       previousTick = null;

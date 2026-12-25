@@ -132,8 +132,19 @@
 .models { padding-block: 92px; background: #edf3ea; text-align: center }
 .model-body { max-width: 600px; margin: 0 auto 32px; font-size: 17px; line-height: 1.7; color: var(--muted); text-wrap: pretty }
 .model-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px }
-.model-options .MuiChip-root { height: 44px; padding: 0 8px; border-color: #cfdacb; border-radius: 100px; background: #fffefb; font-size: 14px }
-.model-options .chip-dot { width: 8px; height: 8px; margin-left: 10px; border-radius: 50%; background: #8b6f9c }
+.model-options .model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 18px 0 16px;
+  border: 1px solid #cfdacb;
+  border-radius: 100px;
+  background: #fffefb;
+  font-size: 14px;
+  color: var(--ink);
+}
+.model-options .chip-dot { width: 8px; height: 8px; border-radius: 50%; background: #8b6f9c }
 
 /* Guides */
 .guides {
@@ -215,7 +226,7 @@
 
     .story-intro > *, .models .wrap > *, .guide-intro > * { animation: rise ease-out both; animation-timeline: view(); animation-range: entry 0% entry 160% }
     .models { animation: unfold ease-out both; animation-timeline: view(); animation-range: entry 0% cover 45% }
-    .model-options .MuiChip-root { animation: rise ease-out both; animation-timeline: view(); animation-range: entry 0% cover calc(16% + var(--order) * 4%) }
+    .model-options .model-chip { animation: rise ease-out both; animation-timeline: view(); animation-range: entry 0% cover calc(16% + var(--order) * 4%) }
     .guides li { animation: slide ease-out both; animation-timeline: view(); animation-range: entry 0% entry 190% }
 
     @media (max-width: 900px) {
