@@ -28,21 +28,35 @@ struct PostReportFacts: Sendable {
 
   /// Nil until the post has been measured.
   init?(postID: UUID, data: InsightDataset) {
-    guard let post = data.posts.first(where: { $0.id == postID }), let latest = post.observations.last else { return nil }
+    guard let post = data.posts.first(where: { $0.id == postID }), !post.observations.isEmpty else { return nil }
     let native = (MetricKey.nativeKeys(for: post.platform).isEmpty ? [.views] : MetricKey.nativeKeys(for: post.platform))
       .compactMap { InsightQuery.Metric(rawValue: $0.rawValue) }
-    let metrics = (native + [.interactions, .engagementRate, .replyRate]).filter { latest.value($0) != nil }
+    let derived: [InsightQuery.Metric] = post.platform == .medium
+      ? [.interactions, .readRatio, .engagementRate, .replyRate]
+      : [.interactions, .engagementRate, .replyRate]
+
+    func latestValue(_ metric: InsightQuery.Metric) -> Double? {
+      post.value(metric, asOf: .distantFuture)
+    }
+    func displayTitle(_ metric: InsightQuery.Metric) -> String {
+      if post.platform == .medium && metric == .comments { return "Responses" }
+      return metric.title
+    }
+
+    let metrics = (native + derived).filter { latestValue($0) != nil }
     guard !metrics.isEmpty else { return nil }
     var values: [String: AgentUIValue] = [:]
 
     values["latest"] = .array(metrics.map {
-      .object(["label": .string($0.title), "value": .number(latest.value($0)!), "format": .string($0.format)])
+      .object(["label": .string(displayTitle($0)), "value": .number(latestValue($0)!), "format": .string($0.format)])
     })
     let step = max(1, Int((Double(post.observations.count) / 60).rounded(.up)))
     let sampled = post.observations.enumerated().filter { $0.offset % step == 0 || $0.offset == post.observations.count - 1 }.map(\.element)
     for metric in metrics {
-      values["latest.\(metric.rawValue)"] = .number(latest.value(metric)!)
-      let trend = sampled.compactMap { observation in observation.value(metric).map { (observation.date, $0) } }
+      values["latest.\(metric.rawValue)"] = .number(latestValue(metric)!)
+      let trend = sampled.compactMap { observation in
+        observation.value(metric, platform: post.platform).map { (observation.date, $0) }
+      }
       if trend.count > 1 {
         values["trend.\(metric.rawValue)"] = .array(trend.map {
           Self.item(Self.age($0.0.timeIntervalSince(post.publishedAt)), $0.1)
@@ -61,11 +75,14 @@ struct PostReportFacts: Sendable {
     if let best, best.matches.count > 1 {
       comparedAge = best.age
       comparedPostIDs = best.matches.map(\.0.id)
-      comparedAudience = best.matches.compactMap { other, observation in observation.value(.audience).map { (other.id, $0) } }
-        .sorted { $0.count > $1.count }
+      comparedAudience = best.matches.compactMap { other, observation in
+        observation.value(.audience, platform: other.platform).map { (other.id, $0) }
+      }.sorted { $0.count > $1.count }
       for metric in metrics {
-        guard let own = best.own.value(metric) else { continue }
-        let measured = best.matches.compactMap { other, observation in observation.value(metric).map { (other.title, $0) } }
+        guard let own = best.own.value(metric, platform: post.platform) else { continue }
+        let measured = best.matches.compactMap { other, observation in
+          observation.value(metric, platform: other.platform).map { (other.title, $0) }
+        }
         guard measured.count > 1 else { continue }
         let sorted = measured.map(\.1).sorted(), middle = sorted.count / 2
         let median = sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
@@ -174,6 +191,26 @@ enum PostReportWriter {
     let steps = (flow?.currentVersion?.steps ?? []).filter { $0.branchPlatform == nil || $0.branchPlatform == post.platform }.prefix(20).map {
       ["step": $0.title, "kind": $0.kind.rawValue, "instructions": String($0.instructions.prefix(600))]
     }
+    let mediumProvenance: String
+    if post.platform == .medium {
+      let resolved = post.resolvedMediumStats()
+      let items = MediumStatsResolver.supportedKeys.compactMap { key -> [String: String]? in
+        guard let m = resolved.measurement(for: key) else { return nil }
+        return [
+          "metric": key.displayName(for: .medium),
+          "value": String(m.value),
+          "source": m.source.displayName,
+          "measured_at": m.capturedAt.ISO8601Format(),
+        ]
+      }
+      mediumProvenance = """
+      MEDIUM PROVENANCE (measurement dates and sources): \(json(items))
+      Medium rules: Claps count actions (one reader can clap multiple times, never treat claps as unique readers). \
+      Omitted metrics or rates (such as Engagement Rate when Views and Claps were captured at different times) are unavailable—never treat them as zero, and cite each metric's recorded date and source rather than describing older manual Views/Reads as freshly fetched.
+      """
+    } else {
+      mediumProvenance = ""
+    }
     return """
     Write a short report about one published post for its author: why it wasn't seen by more people, and what to change. \
     Use plain words a child could follow, in \(language).
@@ -181,6 +218,7 @@ enum PostReportWriter {
     Then look for likely reasons in its text, opening, length, format, language and publishing time, next to OTHER POSTS, the author's most and least seen ones.
     If it did better than usual, say so in the headline and use problems for what still held it back.
     Never claim a cause: say "may". Treat few posts or small numbers with care. Rates are fractions, so 0.05 is 5%.
+    \(mediumProvenance)
 
     \(responseFormat(facts: facts, hasFlow: !steps.isEmpty))
 

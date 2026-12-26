@@ -47,3 +47,26 @@ create table if not exists post_schedules (
 );
 create index if not exists post_due on post_schedules(due);
 create index if not exists schedule_account on post_schedules(owner_id,platform,account_id);
+
+-- Atomic 1:1 association between a verified Medium publication receipt and a tracked local post.
+create table if not exists medium_tracking_links (
+  owner_id text not null,
+  publication_key text collate nocase not null,
+  post_id text collate nocase not null,
+  account_id text not null,
+  remote_id text not null,
+  created_at real not null default (unixepoch('subsec')),
+  primary key (owner_id, publication_key),
+  unique (owner_id, post_id)
+);
+create index if not exists medium_tracking_post on medium_tracking_links(owner_id,post_id);
+
+-- Atomic per-user and shared provider quota/circuit-breaker counters for external analytics providers.
+create table if not exists provider_usage (
+  provider text not null,
+  scope text not null,
+  window_key text not null,
+  used integer not null default 0,
+  blocked_until real not null default 0,
+  primary key (provider, scope, window_key)
+);

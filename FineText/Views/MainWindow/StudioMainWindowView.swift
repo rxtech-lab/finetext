@@ -40,7 +40,7 @@ struct StudioMainWindowView: View {
           .help("Stop \(run.workflowName). Submitted external jobs may continue.")
         }
       }
-      if studio.selectedDestination != .published && studio.selectedDestination != .blog {
+      if studio.selectedDestination != .published {
         AgentAndDraftToolbar()
       }
     }
@@ -105,7 +105,6 @@ struct StudioMainWindowView: View {
       Section("Publishing") {
         sidebarItem(.composer, count: studio.compositions(for: studio.activeRun?.id).count)
         sidebarItem(.published, count: studio.analyticsPosts.count)
-        sidebarItem(.blog)
         HStack {
           sidebarItem(.accounts)
           if studio.accounts.contains(where: { $0.publishingPermission == .expired || $0.analyticsPermission == .expired }) {
@@ -163,8 +162,6 @@ struct StudioMainWindowView: View {
       PublishedDashboardView().modifier(DraftPickerToolbar(scope: .analytics))
     case .insights:
       InsightsView().modifier(DraftPickerToolbar(scope: .analytics))
-    case .blog:
-      FlowcyBlogView()
     case .accounts:
       AccountsView()
     }

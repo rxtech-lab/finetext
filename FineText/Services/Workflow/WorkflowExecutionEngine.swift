@@ -1474,7 +1474,7 @@ enum WorkflowEngineError: LocalizedError, Sendable {
                     draftID: run.draftID,
                     runID: run.id,
                     platform: platform,
-                    title: platform.usesTitle ? title ?? String(latestText.prefix(70)) : "",
+                    title: platform.usesTitle ? title ?? ((platform == .flowcyBlog || platform == .medium) ? String(PostContent.title(from: latestText).prefix(platform == .medium ? 100 : 240)) : String(latestText.prefix(70))) : "",
                     caption: latestText,
                     languageCode: lang,
                     translationTimingRaw: timing.rawValue

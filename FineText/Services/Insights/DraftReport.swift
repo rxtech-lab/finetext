@@ -62,7 +62,13 @@ extension PostReportFacts {
       $0.publishedAt == $1.publishedAt ? $0.id.uuidString < $1.id.uuidString : $0.publishedAt < $1.publishedAt
     }
     for post in ordered {
-      guard let latest = post.observations.last(where: { !$0.metrics.isEmpty }) else {
+      let latestDate: Date?
+      if post.platform == .medium {
+        latestDate = post.resolvedMedium(asOf: .distantFuture).latestCapturedAt
+      } else {
+        latestDate = post.observations.last(where: { !$0.metrics.isEmpty })?.date
+      }
+      guard let latestDate else {
         excluded.append(post.id)
         continue
       }
@@ -70,9 +76,9 @@ extension PostReportFacts {
       ordinals[post.platform, default: 0] += 1
       let label = groups[post.platform]?.count == 1 ? post.platform.displayName
         : "\(post.platform.displayName) \(ordinals[post.platform, default: 0]) · \(post.account)"
-      rows.append(.init(id: post.id, key: key, label: label, age: latest.date.timeIntervalSince(post.publishedAt)))
+      rows.append(.init(id: post.id, key: key, label: label, age: latestDate.timeIntervalSince(post.publishedAt)))
       for metric in InsightQuery.Metric.allCases where metric != .audience && metric != .posts {
-        guard let value = latest.value(metric) else { continue }
+        guard let value = post.value(metric, asOf: .distantFuture) else { continue }
         values["latest.\(key).\(metric.rawValue)"] = .number(value)
         series[metric.rawValue, default: []].append(.object(["label": .string(label), "value": .number(value)]))
       }
@@ -95,6 +101,14 @@ extension PostReportWriter {
       fields["chart_label"] = row.label
       fields["account"] = post.accountHandle
       fields["measured_after"] = PostReportFacts.age(row.age)
+      if post.platform == .medium {
+        let resolved = post.resolvedMediumStats()
+        let parts = MediumStatsResolver.supportedKeys.compactMap { key -> String? in
+          guard let m = resolved.measurement(for: key) else { return nil }
+          return "\(key.displayName(for: .medium))=\(m.value) (\(m.source.displayName), \(m.capturedAt.ISO8601Format()))"
+        }
+        if !parts.isEmpty { fields["medium_sources"] = parts.joined(separator: "; ") }
+      }
       fields["flow_used"] = "\(post.workflowName) v\(post.workflowVersionNumber)"
       if let source = flow(post) {
         flows[source.id] = source
@@ -114,6 +128,8 @@ extension PostReportWriter {
     and account. Relate concrete differences in opening, format, timing and audience response to the numbers.
     Compare only like metrics and similar observation ages. Views, reach and impressions are different. Never sum them \
     or claim a cause. Rates are fractions. Mention limited evidence, especially with one post. \
+    For Medium posts, claps count actions (not unique readers), omitted rates or metrics are unavailable (never zero), \
+    and cite each Medium metric's recorded date and source from medium_sources. \
     \(facts.excludedPostIDs.count) additional posts have no usable measurements and must not count as zero.
     \(responseFormat(facts: facts, hasFlow: !steps.isEmpty))
     Each pN identifies a post. For a finding use metric pN.likes etc., for stats use latest.pN.likes etc. \

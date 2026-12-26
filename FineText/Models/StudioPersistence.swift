@@ -137,6 +137,7 @@ enum StudioPersistence {
       case .linkedin: return post.remotePostID != "demo_li_1"
       case .instagram: return post.remotePostID != "demo_ig_1"
       case .youtube: return post.remotePostID != "demo_yt_1"
+      case .medium: return !post.remotePostID.hasPrefix("demo_medium_")
       default: return true
       }
     }

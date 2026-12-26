@@ -16,6 +16,8 @@ struct PublishOutcome: Sendable, Decodable {
   let remotePostID: String?
   let remotePostURL: String?
   let errorMessage: String?
+  var blogRevision: Int? = nil
+  var publishStatus: String? = nil
 }
 
 /// Describes how a composition opens in the user's web browser without requiring an API connection.
@@ -129,7 +131,19 @@ struct BrowserSharePlan: Sendable, Equatable {
         helperNote: "Instagram doesn’t support prefilling captions via URL. Share to Instagram copies your caption and opens Instagram in your browser — click Create, add your media, and paste.",
         openedMessage: text.isEmpty ? "Opened Instagram in your browser" : "Caption copied — click Create on Instagram and paste"
       )
-    case .youtube, .tiktok, .gmail, .outlook, .custom:
+    case .medium:
+      let text = MediumPublishingConnector.composedText(for: composition)
+      guard let url = MediumPublishingConnector.shareURL(for: composition) else { return nil }
+      return BrowserSharePlan(
+        platform: .medium,
+        url: url,
+        composedText: text,
+        prefillsTextInURL: false,
+        copiesTextToClipboard: !text.isEmpty,
+        helperNote: "Share to Medium copies your Markdown story and opens Medium’s story editor in your browser so you can paste and publish.",
+        openedMessage: "Markdown copied — paste into Medium’s editor to finish publishing"
+      )
+    case .flowcyBlog, .youtube, .tiktok, .gmail, .outlook, .custom:
       return nil
     }
   }
@@ -195,6 +209,16 @@ struct PublishedLink {
       // Public shortcodes aren't Graph API media IDs.
       candidate = nil
       pattern = "^[0-9]+$"
+    case .medium:
+      guard case .valid(let id) = Self.parseMediumLink(url: url, host: host, parts: parts, apiID: apiID) else { return nil }
+      self.url = url
+      self.platform = .medium
+      self.remoteID = id
+      return
+    case .flowcyBlog:
+      guard matches("flowcy.dev"), after("blog") != nil else { return nil }
+      candidate = nil
+      pattern = "^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$"
     case .custom:
       candidate = nil
       pattern = "^$"
@@ -208,6 +232,56 @@ struct PublishedLink {
     }
     self.url = url
     self.platform = platform
+  }
+
+  private enum MediumLinkParse {
+    case invalid
+    case valid(String?)
+  }
+
+  /// Extracts a normalized lowercase Medium hex story ID across medium.com, subdomains, and custom domains.
+  /// Rejects draft editor URLs (/edit) and non-story routes (/@user, /me/..., /tag/..., /new-story).
+  /// Returns `.invalid` for rejected URLs; returns `.valid(nil)` for valid custom-domain links without a hex story ID.
+  private static func parseMediumLink(url: URL, host: String, parts: [String], apiID: String) -> MediumLinkParse {
+    let lowerParts = parts.map { $0.lowercased() }
+    guard !parts.isEmpty else { return .invalid }
+    if lowerParts.last == "edit" { return .invalid }
+
+    let isMediumHost = host == "medium.com" || host.hasSuffix(".medium.com")
+    if isMediumHost {
+      let blockedRoots: Set<String> = ["me", "tag", "new-story", "m", "plans", "membership", "search", "about"]
+      if let first = lowerParts.first, blockedRoots.contains(first) { return .invalid }
+      if parts.count == 1 && (host == "medium.com" || parts[0].hasPrefix("@")) { return .invalid }
+    }
+
+    let explicit = apiID.trimmed
+    if !explicit.isEmpty {
+      guard explicit.range(of: "^[0-9a-fA-F]{8,16}$", options: .regularExpression) != nil else { return .invalid }
+      return .valid(explicit.lowercased())
+    }
+
+    let hexPattern = "^[0-9a-fA-F]{8,16}$"
+    var extracted: String?
+    if parts.count >= 2 && lowerParts[0] == "p" {
+      let token = parts[1]
+      if token.range(of: hexPattern, options: .regularExpression) != nil {
+        extracted = token.lowercased()
+      } else {
+        return .invalid
+      }
+    } else if let last = parts.last {
+      if last.range(of: hexPattern, options: .regularExpression) != nil {
+        extracted = last.lowercased()
+      } else if let dashIndex = last.lastIndex(of: "-") {
+        let suffix = String(last[last.index(after: dashIndex)...])
+        if suffix.range(of: hexPattern, options: .regularExpression) != nil {
+          extracted = suffix.lowercased()
+        }
+      }
+    }
+
+    if isMediumHost && extracted == nil { return .invalid }
+    return .valid(extracted)
   }
 }
 
@@ -232,6 +306,7 @@ struct AnalyticsFetchOutcome: Sendable {
   let isProcessing: Bool
   let errorMessage: String?
   var capturedAt: Date? = nil
+  var observationID: UUID? = nil
 }
 
 enum PublishingError: LocalizedError, Sendable {
@@ -300,6 +375,7 @@ struct PlatformCompositionSnapshot: Sendable {
   let publishURL: String?
   let title: String
   let caption: String
+  let blog: BlogDocument?
   let captionLimit: Int?
   let descriptionText: String
   let hashtags: [String]
@@ -314,6 +390,11 @@ struct PlatformCompositionSnapshot: Sendable {
     self.publishURL = model.publishURL
     self.title = model.title
     self.caption = model.outputCaption
+    if model.platform == .flowcyBlog {
+      var document = model.blogDocument
+      document.translations[0].markdown = model.outputCaption
+      self.blog = document
+    } else { self.blog = nil }
     self.captionLimit = model.captionLimit
     self.descriptionText = model.outputDescription
     self.hashtags = model.hashtags
@@ -371,11 +452,12 @@ struct PublishingAccountSnapshot: Sendable {
   }
 }
 
-/// Registry holding all seven independent platform connectors.
+/// Direct publishing and email connectors.
 struct PublishingConnectorRegistry: Sendable {
   let connectors: [PublishingPlatform: any PublishingConnector]
 
   static let live = PublishingConnectorRegistry(connectors: [
+    .flowcyBlog: BlogConnector(),
     .x: XPublishingConnector(),
     .threads: ThreadsPublishingConnector(),
     .instagram: InstagramPublishingConnector(),
@@ -383,6 +465,7 @@ struct PublishingConnectorRegistry: Sendable {
     .linkedin: LinkedInPublishingConnector(),
     .youtube: YouTubePublishingConnector(),
     .tiktok: TikTokPublishingConnector(),
+    .medium: MediumPublishingConnector(),
     .gmail: GmailPublishingConnector(),
     .outlook: OutlookPublishingConnector(),
   ])
@@ -654,6 +737,7 @@ struct PublishingConnectorRegistry: Sendable {
       throw PublishedLinkError.invalidSource
     }
     if let account {
+      guard link.platform != .medium else { throw PublishedLinkError.invalidAccount }
       guard account.platform == link.platform, account.analyticsPermission.canCollectAnalytics,
             link.remoteID != nil else { throw PublishedLinkError.invalidAccount }
     }
@@ -699,26 +783,75 @@ struct PublishingConnectorRegistry: Sendable {
 
   func recordAudience(_ count: Int, for post: PublishedPost, capturedAt now: Date = .now,
                       entryID requestedID: UUID? = nil, correcting original: MetricSnapshot? = nil) throws {
+    guard let metric = post.audienceMetric else { throw PublishedLinkError.invalidCount }
+    try recordMetrics([metric: count], for: post, capturedAt: now, entryID: requestedID, correcting: original)
+  }
+
+  /// Records or edits a sparse multi-metric manual snapshot (e.g. Views, Reads, Claps, Responses on Medium).
+  /// Blank metrics are omitted rather than stored as zero; explicit zeroes are preserved.
+  func recordMetrics(_ metrics: [MetricKey: Int], for post: PublishedPost, capturedAt now: Date = .now,
+                     entryID requestedID: UUID? = nil, observationID: UUID? = nil,
+                     correcting original: MetricSnapshot? = nil) throws {
     let entryID = requestedID ?? original?.manualEntryID ?? UUID()
-    guard let metric = post.audienceMetric, PublishedPost.audienceRange.contains(count),
-          post.modelContext === context, !post.isDeleted else { throw PublishedLinkError.invalidCount }
+    let allowed: Set<MetricKey> = post.platform == .medium
+      ? Set(MetricKey.nativeKeys(for: .medium))
+      : Set([post.audienceMetric].compactMap(\.self))
+    guard !metrics.isEmpty,
+          post.modelContext === context, !post.isDeleted,
+          metrics.allSatisfy({ allowed.contains($0.key) && PublishedPost.audienceRange.contains($0.value) }) else {
+      throw PublishedLinkError.invalidCount
+    }
+    let raw = Dictionary(uniqueKeysWithValues: metrics.map { ($0.key.rawValue, Optional($0.value)) })
     if let snapshot = original ?? post.snapshots.first(where: { $0.manualEntryID == entryID }) {
       guard snapshot.manualEntryID == nil || snapshot.manualEntryID == entryID,
             post.canEditCount(snapshot), post.snapshots.contains(where: { $0 === snapshot }),
             !snapshot.isDeleted else { throw PublishedLinkError.invalidCount }
       try context.save()
       try context.transaction {
-        snapshot.rawMetrics[metric.rawValue] = count
+        snapshot.rawMetrics = raw
         snapshot.manualEntryID = entryID
       }
       return
     }
-    let snapshot = MetricSnapshot(postID: post.id, capturedAt: now,
-                                  hoursSincePublish: max(0, now.timeIntervalSince(post.publishedAt) / 3600),
-                                  metrics: [metric: count])
+    let snapshot = MetricSnapshot(
+      id: observationID ?? entryID,
+      postID: post.id,
+      capturedAt: now,
+      hoursSincePublish: max(0, now.timeIntervalSince(post.publishedAt) / 3600),
+      metrics: Dictionary(uniqueKeysWithValues: metrics.map { ($0.key, Optional($0.value)) })
+    )
     snapshot.manualEntryID = entryID
     try context.save()
     try context.transaction { post.snapshots.append(snapshot) }
+  }
+
+  /// Restores a server-verified public Medium publication receipt onto a browser-linked story.
+  func restoreMediumReceipt(
+    publicationKey: String,
+    account: PublishingAccount,
+    remoteID: String,
+    publishStatus: String,
+    for post: PublishedPost
+  ) throws {
+    guard post.platform == .medium, account.platform == .medium,
+          post.modelContext === context, !post.isDeleted,
+          publishStatus == "public", !publicationKey.trimmed.isEmpty,
+          remoteID.range(of: "^[0-9a-fA-F]{8,16}$", options: .regularExpression) != nil else {
+      throw PublishedLinkError.invalidAccount
+    }
+    try context.save()
+    try context.transaction {
+      post.accountID = account.id
+      post.accountHandle = account.handle
+      post.remotePostID = remoteID.lowercased()
+      post.trackingPausedByUser = true
+      post.analyticsState = .unavailable
+      post.mediumMetadata = PublishedPost.MediumMetadata(
+        publicationKey: publicationKey,
+        publishStatus: publishStatus,
+        delayedNotice: nil
+      )
+    }
   }
 
   private func finalize(
@@ -768,6 +901,42 @@ struct PublishingConnectorRegistry: Sendable {
         publishedAt: .now,
         analyticsState: account.analyticsPermission.canCollectAnalytics ? .active : .unavailable
       )
+      if post.platform == .flowcyBlog {
+        var document = composition.blogDocument
+        document.id = UUID(uuidString: remoteID)
+        document.revision = outcome.blogRevision
+        document.publishedAt = Date.now.ISO8601Format()
+        composition.blogData = try? JSONEncoder().encode(document)
+        if let previous = fetchPosts().first(where: { $0.platform == .flowcyBlog && $0.remotePostID == remoteID }) {
+          previous.title = post.title
+          previous.caption = post.caption
+          previous.publishedURL = post.publishedURL
+          previous.attemptID = attempt.id
+          previous.approvedContentHash = post.approvedContentHash
+          previous.languageCode = post.languageCode
+          previous.accountID = account.id
+          previous.accountHandle = account.handle
+          previous.mediaKindRaw = post.mediaKindRaw
+          previous.analyticsState = post.analyticsState
+          composition.selectedForPublish = false
+          try? context.save()
+          return (attempt, previous)
+        }
+        post.nextRefreshAt = .now
+        post.trackingPausedByUser = false
+        composition.selectedForPublish = false
+      } else if post.platform == .medium {
+        let confirmedStatus = outcome.publishStatus ?? MediumPublishingConnector.publishStatus(for: composition.visibility)
+        post.remotePostID = remoteID.lowercased()
+        post.analyticsState = .unavailable
+        post.trackingPausedByUser = true
+        post.mediumMetadata = PublishedPost.MediumMetadata(
+          publicationKey: attempt.idempotencyKey,
+          publishStatus: confirmedStatus,
+          delayedNotice: nil
+        )
+        composition.selectedForPublish = false
+      }
       context.insert(post)
       createdPost = post
     }

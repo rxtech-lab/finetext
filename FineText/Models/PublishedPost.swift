@@ -141,10 +141,62 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
     set { analyticsStateRaw = newValue.rawValue }
   }
 
+  /// Local device metadata for Medium publication receipts without altering the SwiftData schema.
+  struct MediumMetadata: Codable, Equatable, Sendable {
+    var publicationKey: String?
+    /// Trusted publishStatus confirmed by Medium ("public", "unlisted", "draft").
+    var publishStatus: String?
+    /// Non-destructive notice shown when medium2 refresh is temporarily delayed.
+    var delayedNotice: String?
+
+    var isVerifiedPublic: Bool {
+      publishStatus == "public" && !(publicationKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+  }
+
+  private static func mediumMetadataKey(for postID: UUID) -> String {
+    "mediumPost." + postID.uuidString
+  }
+
+  var mediumMetadata: MediumMetadata? {
+    get {
+      guard platform == .medium,
+            let data = DefaultsKey.store.data(forKey: Self.mediumMetadataKey(for: id)) else { return nil }
+      return try? JSONDecoder().decode(MediumMetadata.self, from: data)
+    }
+    set {
+      let key = Self.mediumMetadataKey(for: id)
+      if let newValue, let data = try? JSONEncoder().encode(newValue) {
+        DefaultsKey.store.set(data, forKey: key)
+      } else {
+        DefaultsKey.store.removeObject(forKey: key)
+      }
+    }
+  }
+
+  var mediumPublishStatus: String? { mediumMetadata?.publishStatus }
+
   /// Account-free browser receipts can track a count without claiming API access.
   var manualAudienceMetric: MetricKey? {
+    guard platform != .medium else { return nil }
     guard attemptID == nil, accountID == nil, !platform.isEmail, !publishedURL.isEmpty else { return nil }
     return audienceMetric
+  }
+
+  /// Independent capability: whether the user can log or edit manual stats on this post.
+  var supportsManualMetrics: Bool {
+    platform == .medium || manualAudienceMetric != nil || audienceMetric != nil
+  }
+
+  /// Independent capability: whether this post can run automated platform/provider refreshes.
+  var supportsAutomaticCollection: Bool {
+    guard !platform.isEmail else { return false }
+    if platform == .medium {
+      return accountID != nil
+        && !remotePostID.trimmed.isEmpty
+        && (mediumMetadata?.isVerifiedPublic == true)
+    }
+    return manualAudienceMetric == nil
   }
 
   // Counts round-trip through the server as JavaScript safe integers.
@@ -155,9 +207,14 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
   }
 
   func canEditCount(_ snapshot: MetricSnapshot) -> Bool {
+    guard snapshot.postID == id, !snapshot.isGap, !snapshot.isProcessing else { return false }
+    if platform == .medium {
+      guard snapshot.manualEntryID != nil else { return false }
+      return MetricKey.nativeKeys(for: .medium).contains { snapshot.value(for: $0) != nil }
+    }
     // Earlier versions only allowed count entry on account-free browser posts.
     guard snapshot.manualEntryID != nil || (manualAudienceMetric != nil && snapshot.rawMetrics.count == 1),
-          snapshot.postID == id, let metric = audienceMetric else { return false }
+          let metric = audienceMetric else { return false }
     return snapshot.value(for: metric) != nil
   }
 
@@ -165,8 +222,13 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
     snapshots.filter(canEditCount).sorted { $0.capturedAt > $1.capturedAt }
   }
 
+  func resolvedMediumStats(asOf date: Date? = nil) -> MediumStatsResolution {
+    MediumStatsResolver.resolve(snapshots: snapshots, asOf: date)
+  }
+
   var canEditTrackingAccount: Bool {
-    PublishingPlatform.socialPlatforms.contains(platform) && !remotePostID.trimmed.isEmpty
+    guard platform != .medium else { return false }
+    return PublishingPlatform.socialPlatforms.contains(platform) && !remotePostID.trimmed.isEmpty
   }
 
   func acceptsTrackingAccount(_ account: PublishingAccount) -> Bool {
@@ -176,9 +238,9 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
 
   static let trackingPeriod: TimeInterval = 7 * 86400
 
-  /// Browser receipts and emails have no automatic collection to pause.
+  /// Browser receipts, emails, and manual-only Medium stories have no automatic collection to pause.
   var canPauseTracking: Bool {
-    manualAudienceMetric == nil && !platform.isEmail
+    supportsAutomaticCollection
   }
 
   var isTrackingPaused: Bool {
@@ -186,7 +248,8 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
   }
 
   enum TrackingStatus: Equatable {
-    case chooseAccount, reconnect, unavailable, off
+    case chooseAccount, reconnect, unavailable, off, manualOnly
+    case delayed(String)
     case on(next: Date)
 
     func label(now: Date = .now) -> String {
@@ -195,6 +258,8 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
       case .reconnect: "Sign in again"
       case .unavailable: "Numbers aren’t available"
       case .off: "Tracking is off"
+      case .manualOnly: "Manual stats"
+      case .delayed: "Refresh delayed"
       case .on(let next):
         // The server looks for due posts every few minutes.
         next.timeIntervalSince(now) < 60 ? "Refreshing soon"
@@ -203,8 +268,19 @@ enum PostAnalyticsState: String, CaseIterable, Codable, Sendable {
     }
   }
 
-  /// Nil for posts the user counts by hand and for emails.
+  /// Nil for non-Medium posts the user counts by hand and for emails.
   func trackingStatus(account: PublishingAccount?) -> TrackingStatus? {
+    if platform == .medium {
+      guard supportsAutomaticCollection, account != nil else { return .manualOnly }
+      if [.reconnectRequired, .revoked].contains(analyticsState) {
+        return .reconnect
+      }
+      if let notice = mediumMetadata?.delayedNotice, !notice.isEmpty {
+        return .delayed(notice)
+      }
+      guard !isTrackingPaused, let nextRefreshAt else { return .off }
+      return .on(next: nextRefreshAt)
+    }
     guard canPauseTracking else { return nil }
     guard let account else { return canEditTrackingAccount ? .chooseAccount : .unavailable }
     if [.reconnectRequired, .revoked].contains(analyticsState) || [.expired, .revoked].contains(account.analyticsPermission) {

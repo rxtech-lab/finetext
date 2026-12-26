@@ -143,6 +143,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/FilmStudio/FilmStudioTransport.swift',
         'FineText/Services/FilmStudio/FilmStudioClient.swift',
         'FineText/Services/FilmStudio/VideoRenderTurn.swift',
+        'FineText/Services/Publishing/FlowcyBlog.swift',
         'FineText/Services/Publishing/PublishingConnector.swift',
         'FineText/Services/Publishing/PostServer.swift',
         'FineText/Services/Publishing/SocialOAuthService.swift',
@@ -154,6 +155,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/Publishing/LinkedIn/LinkedInMediaUpload.swift',
         'FineText/Services/Publishing/YouTube/YouTubePublishingConnector.swift',
         'FineText/Services/Publishing/TikTok/TikTokPublishingConnector.swift',
+        'FineText/Services/Publishing/Medium/MediumPublishingConnector.swift',
         'FineText/Services/Publishing/Email/EmailDeliveryService.swift',
         'FineText/Services/Publishing/Gmail/GmailPublishingConnector.swift',
         'FineText/Services/Publishing/Outlook/OutlookPublishingConnector.swift',
@@ -186,6 +188,7 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'scripts/tests/InsightDashboardTests.swift',
         'scripts/tests/PostReportTests.swift',
         'scripts/tests/LinkedInPublishingTests.swift',
+        'scripts/tests/MediumPublishingTests.swift',
         'scripts/tests/StudioWorkflowTests.swift',
     ]
     swiftc = ['swiftc', '-swift-version', '6', '-strict-concurrency=complete',

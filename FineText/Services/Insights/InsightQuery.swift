@@ -6,10 +6,10 @@ struct InsightQuery: Hashable, Sendable {
   enum Metric: String, CaseIterable, Sendable {
     /// Impressions, views or reach: whichever the platform reports.
     case audience
-    case interactions, engagementRate, replyRate, posts
-    case impressions, views, reach, likes, reactions, replies, comments, reposts, quotes, shares, saves, watchTimeSeconds
+    case interactions, engagementRate, replyRate, readRatio, posts
+    case impressions, views, reach, reads, likes, reactions, claps, replies, comments, reposts, quotes, shares, saves, watchTimeSeconds
 
-    var isRate: Bool { self == .engagementRate || self == .replyRate }
+    var isRate: Bool { self == .engagementRate || self == .replyRate || self == .readRatio }
 
     var title: String {
       switch self {
@@ -17,6 +17,7 @@ struct InsightQuery: Hashable, Sendable {
       case .interactions: "Interactions"
       case .engagementRate: "Engagement rate"
       case .replyRate: "Reply rate"
+      case .readRatio: "Read ratio"
       case .posts: "Posts"
       default: MetricKey(rawValue: rawValue)?.displayName ?? rawValue
       }
@@ -24,7 +25,7 @@ struct InsightQuery: Hashable, Sendable {
 
     var format: String {
       switch self {
-      case .engagementRate, .replyRate: "percent"
+      case .engagementRate, .replyRate, .readRatio: "percent"
       case .watchTimeSeconds: "duration"
       default: "number"
       }
@@ -172,27 +173,60 @@ struct InsightScope: Codable, Hashable, Sendable {
 /// Decoded once from the saved posts, so drawing a component never touches the store.
 struct InsightDataset: Sendable {
   struct Observation: Sendable {
+    let observationID: UUID
     let date: Date
+    let source: MetricObservationSource
     let metrics: [String: Int]
 
-    func value(_ metric: InsightQuery.Metric) -> Double? {
+    init(
+      observationID: UUID = UUID(),
+      date: Date,
+      source: MetricObservationSource = .automatic,
+      metrics: [String: Int]
+    ) {
+      self.observationID = observationID
+      self.date = date
+      self.source = source
+      self.metrics = metrics
+    }
+
+    func value(_ metric: InsightQuery.Metric, platform: PublishingPlatform? = nil) -> Double? {
       func first(_ keys: MetricKey...) -> Int? { keys.lazy.compactMap { metrics[$0.rawValue] }.first }
       switch metric {
       case .posts: return 1
-      case .audience: return first(.impressions, .views, .reach).map(Double.init)
+      case .audience:
+        if platform == .medium { return metrics["views"].map(Double.init) }
+        return first(.impressions, .views, .reach).map(Double.init)
       case .interactions:
+        if platform == .medium || metrics["claps"] != nil {
+          guard let claps = metrics["claps"], let responses = metrics["comments"] else { return nil }
+          return Double(claps + responses)
+        }
         let parts = [first(.likes, .reactions), first(.replies, .comments), first(.reposts, .shares)].compactMap { $0 }
         return parts.isEmpty ? nil : Double(parts.reduce(0, +))
-      case .engagementRate, .replyRate:
-        guard let parts = rateParts(metric), parts.whole > 0 else { return nil }
+      case .engagementRate, .replyRate, .readRatio:
+        guard let parts = rateParts(metric, platform: platform), parts.whole > 0 else { return nil }
         return parts.part / parts.whole
       default: return metrics[metric.rawValue].map(Double.init)
       }
     }
 
-    func rateParts(_ metric: InsightQuery.Metric) -> (part: Double, whole: Double)? {
-      let part = metric == .replyRate ? (metrics["replies"] ?? metrics["comments"]).map(Double.init) : value(.interactions)
-      guard let part, let whole = value(.audience) else { return nil }
+    func rateParts(_ metric: InsightQuery.Metric, platform: PublishingPlatform? = nil) -> (part: Double, whole: Double)? {
+      if metric == .readRatio {
+        guard let reads = metrics["reads"], let views = metrics["views"], views > 0 else { return nil }
+        return (Double(reads), Double(views))
+      }
+      if platform == .medium {
+        guard let views = metrics["views"], views > 0 else { return nil }
+        if metric == .replyRate {
+          guard let responses = metrics["comments"] else { return nil }
+          return (Double(responses), Double(views))
+        }
+        guard let claps = metrics["claps"], let responses = metrics["comments"] else { return nil }
+        return (Double(claps + responses), Double(views))
+      }
+      let part = metric == .replyRate ? (metrics["replies"] ?? metrics["comments"]).map(Double.init) : value(.interactions, platform: platform)
+      guard let part, let whole = value(.audience, platform: platform) else { return nil }
       return (part, whole)
     }
   }
@@ -213,6 +247,50 @@ struct InsightDataset: Sendable {
 
     /// Platforms report running totals, so the last measurement stands until the next.
     func observation(asOf date: Date) -> Observation? { observations.last { $0.date <= date } }
+
+    /// Shared per-metric Medium resolution at or before `date` without leaking future observations.
+    func resolvedMedium(asOf date: Date) -> MediumStatsResolution {
+      let inputs = observations.map { obs in
+        var parsed: [MetricKey: Int] = [:]
+        for (raw, val) in obs.metrics {
+          if let key = MetricKey(rawValue: raw) { parsed[key] = val }
+        }
+        return MetricObservationInput(id: obs.observationID, capturedAt: obs.date, source: obs.source, metrics: parsed)
+      }
+      return MediumStatsResolver.resolve(observations: inputs, asOf: date)
+    }
+
+    func value(_ metric: InsightQuery.Metric, asOf date: Date) -> Double? {
+      if platform == .medium {
+        let resolved = resolvedMedium(asOf: date)
+        switch metric {
+        case .posts: return 1
+        case .audience, .views: return resolved.value(for: .views).map(Double.init)
+        case .reads: return resolved.value(for: .reads).map(Double.init)
+        case .claps: return resolved.value(for: .claps).map(Double.init)
+        case .comments: return resolved.value(for: .comments).map(Double.init)
+        case .interactions: return resolved.interactions.map(Double.init)
+        case .readRatio: return resolved.readRatio
+        case .engagementRate: return resolved.engagementRate
+        case .replyRate: return resolved.replyRate
+        default: return nil
+        }
+      }
+      return observation(asOf: date)?.value(metric, platform: platform)
+    }
+
+    func rateParts(_ metric: InsightQuery.Metric, asOf date: Date) -> (part: Double, whole: Double)? {
+      if platform == .medium {
+        let resolved = resolvedMedium(asOf: date)
+        switch metric {
+        case .readRatio: return resolved.readRatioParts
+        case .engagementRate: return resolved.engagementRateParts
+        case .replyRate: return resolved.replyRateParts
+        default: return nil
+        }
+      }
+      return observation(asOf: date)?.rateParts(metric, platform: platform)
+    }
   }
 
   let posts: [Post]
@@ -236,7 +314,12 @@ struct InsightDataset: Sendable {
         openingWords: post.openingSentenceWordCount, translation: post.translationTiming.displayName,
         publishedAt: post.publishedAt,
         observations: post.sortedSnapshots.filter { !$0.isGap && !$0.isProcessing }.map {
-          Observation(date: $0.capturedAt, metrics: $0.rawMetrics.compactMapValues { $0 })
+          Observation(
+            observationID: $0.id,
+            date: $0.capturedAt,
+            source: $0.observationSource,
+            metrics: $0.rawMetrics.compactMapValues { $0 }
+          )
         })
     })
   }
@@ -332,14 +415,13 @@ extension InsightDataset {
 
   private func reduce(_ posts: [Post], _ metric: InsightQuery.Metric, _ aggregate: InsightQuery.Aggregate, asOf date: Date) -> Double? {
     if metric == .posts { return Double(posts.count) }
-    let observations = posts.compactMap { $0.observation(asOf: date) }
     if metric.isRate, aggregate == .total {
       // Weighted by audience, so one small post can't swing the rate.
-      let parts = observations.compactMap { $0.rateParts(metric) }
+      let parts = posts.compactMap { $0.rateParts(metric, asOf: date) }
       let whole = parts.reduce(0) { $0 + $1.whole }
       return whole > 0 ? parts.reduce(0) { $0 + $1.part } / whole : nil
     }
-    let values = observations.compactMap { $0.value(metric) }.sorted()
+    let values = posts.compactMap { $0.value(metric, asOf: date) }.sorted()
     guard !values.isEmpty else { return nil }
     switch aggregate {
     case .total: return values.reduce(0, +)

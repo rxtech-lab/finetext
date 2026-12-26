@@ -30,7 +30,7 @@ enum StarterFlows {
     initial.selectedWorkflowVersionNumber = starter?.currentVersionNumber
     context.insert(initial)
     let launch = FetchDescriptor<PublishedPost>(predicate: #Predicate {
-      $0.remotePostID == "demo_x_1" || $0.remotePostID == "demo_yt_1" || $0.remotePostID == "demo_li_1"
+      $0.remotePostID == "demo_x_1" || $0.remotePostID == "demo_yt_1" || $0.remotePostID == "demo_li_1" || $0.remotePostID == "demo_medium_a1b2c3d4e5f6"
     })
     for post in (try? context.fetch(launch)) ?? [] { post.draftID = initial.id }
     PostReportWriter.seedDemo(in: context)
@@ -66,6 +66,28 @@ enum StarterFlows {
     context.insert(xComp)
     context.insert(ytComp)
     context.insert(ttComp)
+    #if DEBUG
+    if CommandLine.arguments.contains("-FineTextBlogPreview") {
+      let account = PublishingAccount(platform: .flowcyBlog, handle: "editor@example.com", displayName: "Flowcy Blog",
+                                      accountKind: "RxLab admin", remoteAccountID: "demo", isSimulated: true)
+      context.insert(account)
+      let blog = PlatformComposition(draftID: initial.id, platform: .flowcyBlog, caption: "")
+      blog.accountID = account.id
+      blog.selectedForPublish = false
+      try? blog.applyBlog(BlogDocument(slug: "inside-flowcy", translations: [
+        BlogTranslation(locale: "en", title: "Inside the Flowcy workspace", markdown: "## From an issue to a release\n\nStart with a task and follow its pull request through review."),
+        BlogTranslation(locale: "zh-HK", title: "走進 Flowcy 工作區", markdown: "## 從議題到發佈\n\n從任務開始，跟進拉取請求的審核進度。")
+      ]))
+      context.insert(blog)
+      let receipt = PublishedPost(draftID: initial.id, platform: .flowcyBlog, accountID: account.id,
+        accountHandle: account.handle, workflowName: "Multilingual Launch", title: blog.title, caption: blog.caption,
+        publishedURL: blog.blogDocument.url.absoluteString, remotePostID: "demo_blog")
+      context.insert(receipt)
+      receipt.snapshots.append(MetricSnapshot(postID: receipt.id, metrics: [.reads: 1240, .likes: 82, .averageStaySeconds: 96, .finishPercent: 74]))
+      receipt.lastRefreshSucceededAt = .now
+      receipt.nextRefreshAt = .now.addingTimeInterval(3600)
+    }
+    #endif
     try? context.save()
   }
 

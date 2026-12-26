@@ -71,7 +71,7 @@ struct PostContentRows: View {
   var body: some View {
     if platform.usesTitle {
       row("Title", symbol: "textformat", steps: plan.title.map { [$0] } ?? [],
-          value: plan.title?.displayLabel ?? "Start of description", chosen: plan.title != nil)
+          value: plan.title?.displayLabel ?? (platform == .flowcyBlog ? "First line of Markdown" : "Start of description"), chosen: plan.title != nil)
     }
     row(platform.textLabel, symbol: "text.alignleft", steps: plan.text.map { [$0] } ?? [],
         value: plan.text?.displayLabel ?? "Original draft", chosen: plan.chosenText != nil)
@@ -164,7 +164,7 @@ struct PostContentSheet: View {
         }
         if platform.usesTitle {
           Section {
-            stepPicker("Title", selection: $content.title, automatic: "Start of description")
+            stepPicker("Title", selection: $content.title, automatic: platform == .flowcyBlog ? "First line of Markdown" : "Start of description")
           } footer: {
             if !plan.steps.contains(where: { $0.isPostPart == true }) {
               Text("To write a title separately, add a Write Title step to this card.")
@@ -221,6 +221,9 @@ struct PostContentSheet: View {
     if plan.mediaSteps.isEmpty { return "Add an image or video step to attach its output." }
     switch mediaMode {
     case .automatic:
+      if platform == .flowcyBlog {
+        return "Attaches the images and the last video. The first image becomes the cover unless you choose one in Composer."
+      }
       return "Attaches the last video made since the previous Compose Post step, or every picture when there is no video."
     case .steps: return "Media is attached in the order you select it."
     case .none: return "You can still attach media in Composer."

@@ -1,5 +1,12 @@
 import { PostError } from "./billing";
-import type { Publish, ReadPost } from "./contracts";
+import {
+  medium2ArticleRequestSchema,
+  medium2ArticleResponseSchema,
+  type Medium2ArticleRequest,
+  type Medium2Observation,
+  type Publish,
+  type ReadPost,
+} from "./contracts";
 
 export const facebook = "https://graph.facebook.com/v21.0/";
 export const threads = "https://graph.threads.net/v1.0/";
@@ -7,6 +14,8 @@ export const linkedin = "https://api.linkedin.com/rest/";
 export const tiktok = "https://open.tiktokapis.com/v2/";
 export const youtube = "https://www.googleapis.com/youtube/v3/videos?part=";
 export const x = "https://api.x.com/2/";
+export const medium = "https://api.medium.com/v1/";
+export const MEDIUM2_HOST = "medium2.p.rapidapi.com";
 
 export async function api(p: Publish | ReadPost, url: string, body?: object, extra?: Record<string, string>) {
   const headers = new Headers(extra);
@@ -84,7 +93,146 @@ export async function status(p: Extract<ReadPost, { action: "status" }>) {
         "https://www.tiktok.com/@" + encodeURIComponent(p.handle.replace(/^@/, "")) + "/video/" + video,
       );
     }
+    case "medium":
+      throw new PostError(409, "Check your Medium profile or drafts before resubmitting.");
   }
+}
+
+export function medium2ProviderConfig(): { key: string; host: typeof MEDIUM2_HOST } {
+  if (process.env.MEDIUM_ANALYTICS_ENABLED !== "1") {
+    throw new PostError(422, "Medium does not provide an official analytics API. Log stats manually in Published.");
+  }
+  const configuredHost = process.env.MEDIUM_RAPIDAPI_HOST?.trim() || MEDIUM2_HOST;
+  if (configuredHost !== MEDIUM2_HOST) {
+    throw new PostError(503, "Medium analytics provider is temporarily unavailable.");
+  }
+  const key = process.env.MEDIUM_RAPIDAPI_KEY?.trim();
+  if (!key) {
+    throw new PostError(503, "Medium analytics provider is temporarily unavailable.");
+  }
+  return { key, host: MEDIUM2_HOST };
+}
+
+function parseRetryAfterSeconds(headers: Headers): number | undefined {
+  const retryAfter = headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) {
+      return Math.max(1, Number(retryAfter));
+    }
+    const at = Date.parse(retryAfter);
+    if (Number.isFinite(at)) {
+      return Math.max(1, Math.ceil((at - Date.now()) / 1000));
+    }
+  }
+  const reset = headers.get("x-ratelimit-requests-reset")?.trim();
+  if (reset && /^\d+$/.test(reset)) {
+    const val = Number(reset);
+    if (val > 1_000_000_000) {
+      return Math.max(1, Math.ceil(val - Date.now() / 1000));
+    }
+    return Math.max(1, val);
+  }
+  return undefined;
+}
+
+/**
+ * Isolated RapidAPI medium2 fetcher. Strictly pinned to medium2.p.rapidapi.com,
+ * accepts no OAuth credentials, and never sends an Authorization header.
+ */
+async function rapidApiFetch(articleID: string): Promise<Response> {
+  const { key, host } = medium2ProviderConfig();
+  const url = `https://${host}/article/${encodeURIComponent(articleID)}`;
+  try {
+    return await fetch(url, {
+      method: "GET",
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        "X-RapidAPI-Key": key,
+        "X-RapidAPI-Host": host,
+      },
+    });
+  } catch {
+    throw new PostError(503, "Medium analytics provider is temporarily unavailable.");
+  }
+}
+
+export async function readMedium2Article(input: Medium2ArticleRequest): Promise<Medium2Observation> {
+  const parsedRequest = medium2ArticleRequestSchema.safeParse(input);
+  if (!parsedRequest.success) {
+    throw new PostError(422, "Public Medium stats aren't available for this story.");
+  }
+  const id = parsedRequest.data.articleID;
+  const response = await rapidApiFetch(id);
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers);
+
+  if (
+    response.status === 401 ||
+    response.status === 403 ||
+    response.status === 429 ||
+    response.status === 408 ||
+    response.status >= 500
+  ) {
+    throw new PostError(503, "Medium analytics provider is temporarily unavailable.", {
+      retryAfterSeconds,
+      quotaExhausted: response.status === 429,
+    });
+  }
+  if (response.status === 404) {
+    throw new PostError(
+      422,
+      "Public Medium stats aren't available for this story yet (newly published, draft, or unlisted stories cannot be fetched automatically).",
+    );
+  }
+
+  let raw: unknown;
+  try {
+    const text = await response.text();
+    raw = JSON.parse(text);
+  } catch {
+    throw new PostError(503, "Medium analytics provider is temporarily unavailable.");
+  }
+
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PostError(502, "Medium analytics provider returned an unexpected response.");
+  }
+
+  if ("error" in raw || "message" in raw) {
+    throw new PostError(
+      422,
+      "Public Medium stats aren't available for this story yet (newly published, draft, or unlisted stories cannot be fetched automatically).",
+    );
+  }
+
+  if (!response.ok) {
+    throw new PostError(503, "Medium analytics provider is temporarily unavailable.");
+  }
+
+  const parsed = medium2ArticleResponseSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.id.trim().toLowerCase() !== id) {
+    throw new PostError(502, "Medium analytics provider returned an unexpected response.");
+  }
+
+  const metrics: { claps?: number; comments?: number } = {};
+  if (typeof parsed.data.claps === "number") {
+    metrics.claps = parsed.data.claps;
+  }
+  if (typeof parsed.data.responses_count === "number") {
+    metrics.comments = parsed.data.responses_count;
+  }
+  if (Object.keys(metrics).length === 0) {
+    throw new PostError(
+      422,
+      "Public Medium stats aren't available for this story yet (newly published, draft, or unlisted stories cannot be fetched automatically).",
+    );
+  }
+
+  return {
+    source: "medium2",
+    capturedAt: Date.now() / 1000,
+    metrics,
+  };
 }
 
 type Metrics = Record<string, unknown>;
@@ -196,6 +344,10 @@ async function read(p: ReadPost & { publishedAt: number }): Promise<Metrics> {
       const v = data.videos?.[0];
       if (!v) throw new PostError(404, "Video unavailable.");
       return { views: v.view_count, likes: v.like_count, comments: v.comment_count, shares: v.share_count };
+    }
+    case "medium": {
+      const observation = await readMedium2Article({ articleID: p.remoteID });
+      return observation.metrics;
     }
   }
 }

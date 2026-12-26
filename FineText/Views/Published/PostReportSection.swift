@@ -226,12 +226,22 @@ struct StreamingReport: View {
         VStack(alignment: .leading, spacing: 8) {
           Text("Latest measurements").font(.headline)
           ForEach(posts.prefix(5)) { post in
-            let latest = post.sortedSnapshots.last { !$0.isGap && !$0.isProcessing }
             LabeledContent {
-              if let latest, let key = (MetricKey.nativeKeys(for: post.platform) + [.views]).first(where: { latest.value(for: $0) != nil }) {
-                Text("\(latest.formattedValue(for: key)) \(key.displayName.lowercased())").monospacedDigit()
+              if post.platform == .medium {
+                let resolved = post.resolvedMediumStats()
+                if let key = MediumStatsResolver.supportedKeys.first(where: { resolved.value(for: $0) != nil }),
+                   let val = resolved.value(for: key) {
+                  Text("\(val.formatted()) \(key.displayName(for: .medium).lowercased())").monospacedDigit()
+                } else {
+                  Text("No data yet")
+                }
               } else {
-                Text("No data yet")
+                let latest = post.sortedSnapshots.last { !$0.isGap && !$0.isProcessing }
+                if let latest, let key = (MetricKey.nativeKeys(for: post.platform) + [.views]).first(where: { latest.value(for: $0) != nil }) {
+                  Text("\(latest.formattedValue(for: key)) \(key.displayName(for: post.platform).lowercased())").monospacedDigit()
+                } else {
+                  Text("No data yet")
+                }
               }
             } label: {
               Label(post.platform.displayName, systemImage: post.platform.symbolName)

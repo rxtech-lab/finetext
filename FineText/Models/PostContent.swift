@@ -30,8 +30,11 @@ struct PostContent: Codable, Hashable, Sendable {
 
 extension PublishingPlatform {
   /// The published post has a title separate from its text.
-  var usesTitle: Bool { self == .youtube }
-  var textLabel: String { self == .youtube ? "Description" : "Caption" }
+  var usesTitle: Bool { self == .youtube || self == .flowcyBlog || self == .medium }
+  var textLabel: String {
+    if self == .flowcyBlog || self == .medium { return "Markdown" }
+    return self == .youtube ? "Description" : "Caption"
+  }
 }
 
 extension StepKind {
@@ -112,7 +115,11 @@ struct PostPlan: Identifiable {
   /// Media a Compose Post step attaches by default: the last video, or every picture without one.
   var automaticMedia: [WorkflowStepDefinition] {
     let made = latest(mediaSteps.filter { $0.kind != .originalText })
-    if let video = made.last(where: { $0.kind != .generateImage }) { return [video] }
+    if let video = made.last(where: { $0.kind != .generateImage }) {
+      // A blog can show the cover and video together, followed by inline images.
+      if platform == .flowcyBlog { return made.filter { $0.kind == .generateImage } + [video] }
+      return [video]
+    }
     return made.isEmpty ? mediaSteps.filter { $0.kind == .originalText } : made
   }
 

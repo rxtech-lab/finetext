@@ -28,6 +28,8 @@ test("all provider logins use server callbacks and never expose secrets", async 
     OUTLOOK_OAUTH_CLIENT_ID: "outlook",
     OUTLOOK_OAUTH_CLIENT_SECRET: "private",
     OUTLOOK_OAUTH_TENANT_ID: "common",
+    MEDIUM_CLIENT_ID: "medium",
+    MEDIUM_CLIENT_SECRET: "private",
   };
   const old = new Map(Object.keys(env).map((k) => [k, process.env[k]]));
   const original = globalThis.fetch;

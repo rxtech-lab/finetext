@@ -3,186 +3,91 @@ import AVKit
 import UniformTypeIdentifiers
 import RxAuthSwift
 
-struct FlowcyBlogView: View {
+struct BlogOptions: View {
   @Environment(StudioController.self) private var studio
-  #if os(iOS)
-  private var providers: ProviderStore { studio.providers }
-  #else
-  @Environment(ProviderStore.self) private var providers
-  #endif
-  @State private var signIn = false
-  @State private var page: BlogPage?
-  @State private var offset = 0
-  @State private var busy = false
-  @State private var problem: String?
-  @State private var document: BlogDocument?
-  @State private var demoPost = BlogDocument(id: UUID(), publishedAt: "demo", slug: "inside-flowcy", translations: [
-    BlogTranslation(locale: "en", title: "Inside the Flowcy workspace", markdown: "## From an issue to a release\n\nStart with a task and follow its pull request through review."),
-    BlogTranslation(locale: "zh-HK", title: "走進 Flowcy 工作區", markdown: "## 從議題到發佈\n\n從任務開始，跟進拉取請求的審核進度。")
-  ])
-
-  private var account: FlowcyAccount { providers.flowcy }
-  private var demo: Bool { FineTextSession.current == .demo }
+  let composition: PlatformComposition
+  @State private var editing = false
 
   var body: some View {
-    VStack(spacing: 18) {
-      HStack {
-        Label(demo ? "Demo blog" : account.user?.email ?? account.user?.name ?? "RxLab account", systemImage: "person.crop.circle")
-          .lineLimit(1)
-          .foregroundStyle(.secondary)
-        Spacer()
-        if page != nil {
-          Button("Refresh", systemImage: "arrow.clockwise") { Task { await load(offset) } }
-            .labelStyle(.iconOnly)
-          Button("New Post", systemImage: "square.and.pencil") { document = BlogDocument() }
-            .buttonStyle(.borderedProminent).disabled(demo)
+    let account = studio.accounts.publishingAccount(for: .flowcyBlog, id: composition.accountID)
+    Button("Languages & Media", systemImage: "globe") { editing = true }
+      .accessibilityIdentifier("blog.options")
+      .sheet(isPresented: $editing) {
+        BlogEditor(initial: composition.blogDocument, account: account) { document in
+          guard document != composition.blogDocument else { return }
+          try composition.applyBlog(document)
+          try studio.context.save()
+          studio.reloadAll()
+          studio.showOverlay("Blog draft saved", symbol: "checkmark.circle")
         }
       }
-      .controlSize(.large)
-      if !demo && !account.isSignedIn {
-        ContentUnavailableView {
-          Label("Connect Flowcy Blog", systemImage: "newspaper")
-        } description: {
-          Text("Sign in with your RxLab admin account to publish posts and see reader activity.")
-        } actions: {
-          Button("Sign in with RxLab") { signIn = true }
-            .buttonStyle(.borderedProminent)
-            .disabled(!account.isConfigured || FineTextSession.current != .normal)
-          if !account.isConfigured { Text("RxLab sign-in is not configured for this build.").foregroundStyle(.secondary) }
+  }
+}
+
+struct BlogUpdate: View {
+  @Environment(StudioController.self) private var studio
+  let post: PublishedPost
+  @State private var document: BlogDocument?
+  @State private var loading = false
+  @State private var error: String?
+
+  var body: some View {
+    if let account = studio.accounts.first(where: { $0.id == post.accountID && $0.platform == .flowcyBlog }),
+       account.publishingPermission.canDirectPublish, !account.isSimulated,
+       let id = UUID(uuidString: post.remotePostID) {
+      Button("Edit Blog Post", systemImage: "pencil") {
+        loading = true
+        Task {
+          defer { loading = false }
+          do {
+            let client = FlowcyAccount.shared
+            try client.requireBlogAccount(account.remoteAccountID)
+            let latest = try await client.blogPost(id)
+            try client.requireBlogAccount(account.remoteAccountID)
+            guard latest.id == id, latest.publishedAt != nil, !latest.translations.isEmpty else {
+              throw APIError.http(404, "Published blog post not found.")
+            }
+            document = latest
+          } catch { self.error = error.localizedDescription }
         }
-      } else if let problem {
-        ContentUnavailableView {
-          Label("Cannot Load Posts", systemImage: "exclamationmark.triangle")
-        } description: { Text(problem) } actions: {
-          Button("Try Again") { Task { await load(offset) } }
-        }
-      } else if let page {
-        if page.posts.isEmpty {
-          ContentUnavailableView("No Posts Yet", systemImage: "newspaper", description: Text("Choose New Post to start a multilingual draft."))
-        } else {
-          #if os(iOS)
-          List(page.posts) { post in
-            VStack(alignment: .leading, spacing: 12) {
-              HStack {
-                Button(post.titles.first?.title ?? post.slug) { open(post) }
-                  .font(.headline).multilineTextAlignment(.leading)
-                Spacer()
-                if post.publishedAt != nil && !demo {
-                  Link(destination: post.url) { Image(systemName: "arrow.up.right.square") }
-                }
-              }.buttonStyle(.borderless)
-              Text(([post.publishedAt == nil ? "Draft" : "Published"] + post.titles.map(\.locale)).joined(separator: " · "))
-                .font(.caption).foregroundStyle(.secondary)
-              LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), alignment: .leading)], alignment: .leading, spacing: 10) {
-                metric("Reads", post.reads.formatted())
-                metric("Likes", post.likes.formatted())
-                metric("Avg. stay", Duration.seconds(post.averageSeconds).formatted(.time(pattern: .minuteSecond)))
-                metric("Finish rate", post.finishRate.formatted(.percent.precision(.fractionLength(1))))
-              }
-            }.padding(.vertical, 8)
-          }.listStyle(.plain)
-          #else
-          Table(page.posts) {
-            TableColumn("Post") { post in
-              VStack(alignment: .leading, spacing: 4) {
-                Button(post.titles.first?.title ?? post.slug) { open(post) }
-                  .buttonStyle(.link).lineLimit(1)
-                Text(([post.publishedAt == nil ? "Draft" : "Published"] + post.titles.map(\.locale)).joined(separator: " · "))
-                  .font(.caption).foregroundStyle(.secondary)
-              }.padding(.vertical, 7)
-            }.width(min: 175, ideal: 330)
-            TableColumn("Reads") { Text($0.reads.formatted()) }.width(70)
-            TableColumn("Likes") { Text($0.likes.formatted()) }.width(65)
-            TableColumn("Avg. stay") { Text(Duration.seconds($0.averageSeconds).formatted(.time(pattern: .minuteSecond))) }.width(85)
-            TableColumn("Finish rate") { Text($0.finishRate.formatted(.percent.precision(.fractionLength(1)))) }.width(95)
-            TableColumn("") { post in
-              HStack {
-                if post.publishedAt != nil && !demo {
-                  Link(destination: post.url) { Image(systemName: "arrow.up.right.square") }.help("Open Post")
-                }
-                Button("Edit", systemImage: "pencil") { open(post) }.labelStyle(.iconOnly).help("Edit Post")
-              }.buttonStyle(.borderless)
-            }.width(60)
+      }
+      .disabled(loading)
+      .overlay { if loading { ProgressView().controlSize(.small) } }
+      .alert("Blog Post", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+        Button("OK") {}
+      } message: { Text(error ?? "") }
+      .sheet(item: $document) { latest in
+        BlogEditor(initial: latest, account: account, update: true) { result in
+          guard let primary = result.translations.first else { return }
+          post.title = primary.title
+          post.caption = primary.markdown
+          post.languageCode = primary.locale
+          post.publishedURL = result.url.absoluteString
+          // Preserve any newer local draft. An unchanged receipt can adopt the
+          // complete remote Markdown, including the already uploaded media.
+          if let source = studio.compositions.first(where: { $0.id == post.compositionID }),
+             source.isLockedAfterPublish, source.contentHash == post.approvedContentHash {
+            try source.applyBlog(result)
+            source.mediaAssetIDs = []
+            source.referenceList = nil
+            source.isLockedAfterPublish = true
+            source.approvedContentHash = source.contentHash
+            post.approvedContentHash = source.contentHash
           }
-          #endif
-          HStack {
-            Text("Stay time counts visible time per read. Finish rate measures reaching the end of a post.")
-              .font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            if offset > 0 { Button("Previous") { Task { await load(offset - 50) } } }
-            if let next = page.nextOffset { Button("Next") { Task { await load(next) } } }
-          }
+          try studio.context.save()
+          studio.reloadAll()
+          studio.showOverlay("Blog post updated", symbol: "checkmark.circle")
         }
-      } else {
-        Spacer()
       }
-    }
-    .padding(22)
-    .disabled(busy)
-    .overlay { if busy { ProgressView().padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
-    #if os(iOS)
-    .sheet(isPresented: $signIn) { FlowcySignIn { Haptics.success() } }
-    .sensoryFeedback(.selection, trigger: document != nil)
-    #else
-    .sheet(isPresented: $signIn) { FlowcySignInSheet {} }
-    #endif
-    .sheet(item: $document) { value in
-      BlogEditor(initial: value, demo: demo) {
-        studio.showOverlay("Post saved", symbol: "checkmark.circle")
-        Task { await load(0) }
-      }
-    }
-    .task(id: account.user?.id) {
-      page = nil
-      problem = nil
-      if demo || account.isSignedIn { await load(0) }
-    }
-  }
-
-  #if os(iOS)
-  private func metric(_ name: String, _ value: String) -> some View {
-    VStack(alignment: .leading) {
-      Text(name).font(.caption).foregroundStyle(.secondary)
-      Text(value).font(.body.monospacedDigit().weight(.medium))
-    }
-  }
-  #endif
-
-  private func load(_ start: Int) async {
-    busy = true
-    defer { busy = false }
-    problem = nil
-    do {
-      if demo, let id = demoPost.id {
-        let sample = BlogSummary(id: id, slug: demoPost.slug, titles: demoPost.translations.map { BlogTitle(locale: $0.locale, title: $0.title) },
-                                 publishedAt: "demo", reads: 1240, likes: 82, averageSeconds: 96, finishRate: 0.74)
-        page = BlogPage(posts: [sample], nextOffset: nil)
-      } else {
-        let result = try await account.blogPage(offset: start)
-        try Task.checkCancellation()
-        page = result
-      }
-      offset = start
-    } catch {
-      if !Task.isCancelled { page = nil; problem = error.localizedDescription }
-    }
-  }
-
-  private func open(_ post: BlogSummary) {
-    if demo { document = demoPost; return }
-    busy = true
-    Task {
-      defer { busy = false }
-      do { document = try await account.blogPost(post.id) }
-      catch { studio.showOverlay(error.localizedDescription, symbol: "exclamationmark.triangle", isError: true) }
     }
   }
 }
 
+
 private struct BlogEditor: View {
   enum Attachment { case cover, video, image }
   enum Confirmation: String, Identifiable {
-    case discard = "Discard Changes?", remove = "Remove This Translation?", publish = "Publish Post?", update = "Update Published Post?"
+    case discard = "Discard Changes?", remove = "Remove This Translation?", update = "Update Published Post?"
     var id: String { rawValue }
   }
   @Environment(\.dismiss) private var dismiss
@@ -193,8 +98,12 @@ private struct BlogEditor: View {
   #endif
   @Environment(StudioController.self) private var studio
   let initial: BlogDocument
-  let demo: Bool
-  let saved: () -> Void
+  let account: PublishingAccount?
+  let update: Bool
+  let saved: (BlogDocument) throws -> Void
+  private var canUpload: Bool {
+    FineTextSession.current == .normal && account?.isSimulated == false && account?.publishingPermission.canDirectPublish == true
+  }
   @State private var post: BlogDocument
   @State private var index = 0
   @State private var attachment: Attachment?
@@ -204,11 +113,16 @@ private struct BlogEditor: View {
   @State private var confirmation: Confirmation?
   @State private var showingMedia = false
 
-  init(initial: BlogDocument, demo: Bool, saved: @escaping () -> Void) {
+  init(initial: BlogDocument, account: PublishingAccount?, update: Bool = false, saved: @escaping (BlogDocument) throws -> Void) {
     self.initial = initial
-    self.demo = demo
+    self.account = account
+    self.update = update
     self.saved = saved
     _post = State(initialValue: initial)
+  }
+
+  private var availableLanguages: [String] {
+    BlogTranslation.languages.filter { code in !post.translations.contains { $0.locale == code } }
   }
 
   var body: some View {
@@ -235,10 +149,19 @@ private struct BlogEditor: View {
             .pickerStyle(.segmented)
             #endif
           Menu("Languages", systemImage: "plus") {
-            ForEach(BlogTranslation.languages.filter { code in !post.translations.contains { $0.locale == code } }, id: \.self) { code in
-              Button(BlogTranslation.name(code)) {
-                post.translations.append(BlogTranslation(locale: code))
-                index = post.translations.count - 1
+            if !availableLanguages.isEmpty {
+              Menu("Change Language") {
+                ForEach(availableLanguages, id: \.self) { code in
+                  Button(BlogTranslation.name(code)) { post.translations[index].locale = code }
+                }
+              }
+              Section("Add Translation") {
+                ForEach(availableLanguages, id: \.self) { code in
+                  Button(BlogTranslation.name(code)) {
+                    post.translations.append(BlogTranslation(locale: code))
+                    index = post.translations.count - 1
+                  }
+                }
               }
             }
             if post.translations.count > 1 {
@@ -259,28 +182,27 @@ private struct BlogEditor: View {
               if post.translations[index].title.isEmpty { post.translations[index].title = draft.title }
             }.help(draft.title)
           }
-          Button("Insert Image", systemImage: "photo") { choose(.image) }.disabled(demo)
+          Button("Insert Image", systemImage: "photo") { choose(.image) }.disabled(!canUpload)
         }
         TextEditor(text: $post.translations[index].markdown).id(post.translations[index].locale)
           .font(.system(.body, design: .monospaced))
           .scrollContentBackground(.hidden)
         Divider()
         HStack {
-          if !post.valid { Text("Use a lowercase URL slug and give every language a title.").font(.caption).foregroundStyle(.secondary) }
+          if !post.valid { Text("Check the URL slug, language and title before publishing.").font(.caption).foregroundStyle(.secondary) }
           Spacer()
-          if post.publishedAt == nil {
-            Button("Save Draft") { save(false) }.disabled(!post.valid || demo)
+          if update {
+            Button("Update…") { confirmation = .update }.disabled(!post.valid).buttonStyle(.borderedProminent)
+          } else {
+            Button("Save Draft") { save() }.buttonStyle(.borderedProminent)
           }
-          Button(post.publishedAt == nil ? "Publish…" : "Update…") {
-            confirmation = post.publishedAt == nil ? .publish : .update
-          }.disabled(!post.valid || demo).buttonStyle(.borderedProminent)
         }
       }
       .padding(20)
       #if os(iOS)
       .navigationBarTitleDisplayMode(.inline)
       #endif
-      .navigationTitle(initial.id == nil ? "New Blog Post" : "Edit Blog Post")
+      .navigationTitle(update ? "Edit Blog Post" : "Compose Blog Post")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { if initial == post { dismiss() } else { confirmation = .discard } }
@@ -311,8 +233,7 @@ private struct BlogEditor: View {
         index = 0
         post.translations.remove(at: old)
       }
-      case .publish: Button("Publish") { save(true) }
-      case .update: Button("Update") { save(true) }
+      case .update: Button("Update") { save() }
       }
     }
     .alert("Blog Post", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
@@ -331,7 +252,7 @@ private struct BlogEditor: View {
         HStack {
           Text("Cover Image").font(.headline)
           Spacer()
-          Button("Choose Image…") { choose(.cover) }.disabled(demo)
+          Button("Choose Image…") { choose(.cover) }.disabled(!canUpload)
           if post.cover != nil { Button("Remove") { post.cover = nil } }
         }
         if let cover = post.cover {
@@ -343,7 +264,7 @@ private struct BlogEditor: View {
         HStack {
           Text("Video").font(.headline)
           Spacer()
-          Button("Choose Video…") { choose(.video) }.disabled(demo)
+          Button("Choose Video…") { choose(.video) }.disabled(!canUpload)
           if post.video != nil { Button("Remove") { post.video = nil } }
         }
         if let video = post.video, let url = URL(string: video, relativeTo: FlowcyEndpoint.mediaBaseURL)?.absoluteURL {
@@ -351,6 +272,11 @@ private struct BlogEditor: View {
         }
         Text("All languages share the cover and video. The player appears below the cover, before the post text.")
           .foregroundStyle(.secondary)
+        if !update {
+          Text("The first attached image becomes the cover if none is set. Other images appear after the text. Attach only one video.")
+            .foregroundStyle(.secondary)
+        }
+        if !canUpload { Text("Select a connected Flowcy Blog account to upload files.").font(.caption) }
       }.padding(24)
     }
     .navigationTitle("Post Media")
@@ -369,6 +295,7 @@ private struct BlogEditor: View {
     Task {
       defer { status = nil }
       do {
+        try providers.flowcy.requireBlogAccount(account?.remoteAccountID ?? "")
         let path = try await providers.flowcy.uploadBlogFile(file, video: kind == .video)
         switch kind {
         case .cover: post.cover = path
@@ -379,14 +306,21 @@ private struct BlogEditor: View {
     }
   }
 
-  private func save(_ publish: Bool) {
+  private func save() {
     status = "Saving…"
     Task {
       defer { status = nil }
       do {
-        try await providers.flowcy.saveBlog(post, publish: publish)
+        if update {
+          try providers.flowcy.requireBlogAccount(account?.remoteAccountID ?? "")
+          try saved(await providers.flowcy.saveBlog(post, publish: true))
+        } else {
+          try saved(post)
+        }
+        #if os(iOS)
+        Haptics.tap()
+        #endif
         dismiss()
-        saved()
       } catch { failure = error.localizedDescription }
     }
   }

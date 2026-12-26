@@ -10,6 +10,8 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   case linkedin
   case youtube
   case tiktok
+  case medium
+  case flowcyBlog
   case gmail
   case outlook
   /// User-defined destinations share a split group. Each named rewrite owns its rules.
@@ -39,7 +41,9 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .facebook: "Facebook"
     case .linkedin: "LinkedIn"
     case .youtube: "YouTube"
+    case .flowcyBlog: "Flowcy Blog"
     case .tiktok: "TikTok"
+    case .medium: "Medium"
     case .gmail: "Gmail"
     case .outlook: "Outlook"
     case .custom: "Custom"
@@ -54,7 +58,9 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .facebook: "person.2.square.stack"
     case .linkedin: "briefcase"
     case .youtube: "play.rectangle.fill"
+    case .flowcyBlog: "newspaper"
     case .tiktok: "music.note.tv"
+    case .medium: "doc.richtext"
     case .gmail: "envelope.fill"
     case .outlook: "envelope.open.fill"
     case .custom: "slider.horizontal.3"
@@ -69,7 +75,9 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .facebook: "facebook"
     case .linkedin: "linkedin"
     case .youtube: "youtubeDescription"
+    case .flowcyBlog: "blog"
     case .tiktok: "tiktok"
+    case .medium: "medium"
     case .gmail, .outlook: "emailSend"
     case .custom: "custom"
     }
@@ -83,8 +91,9 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .facebook: 63206
     case .linkedin: 3000
     case .youtube: 5000
+    case .flowcyBlog: 150_000
     case .tiktok: 2200
-    case .gmail, .outlook, .custom: nil
+    case .medium, .gmail, .outlook, .custom: nil
     }
   }
 
@@ -95,14 +104,14 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
   var requiresMedia: Bool {
     switch self {
     case .instagram, .youtube, .tiktok: true
-    case .x, .threads, .facebook, .linkedin, .gmail, .outlook, .custom: false
+    case .flowcyBlog, .x, .threads, .facebook, .linkedin, .medium, .gmail, .outlook, .custom: false
     }
   }
 
   var supportsCarousel: Bool {
     switch self {
-    case .threads, .instagram, .linkedin, .facebook, .x: true
-    case .youtube, .tiktok, .gmail, .outlook, .custom: false
+    case .flowcyBlog, .threads, .instagram, .linkedin, .facebook, .x: true
+    case .youtube, .tiktok, .medium, .gmail, .outlook, .custom: false
     }
   }
 
@@ -111,7 +120,7 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
     case .youtube: "16:9"
     case .tiktok: "9:16"
     case .instagram: "4:5"
-    case .x, .threads, .facebook, .linkedin, .gmail, .outlook, .custom: "16:9"
+    case .flowcyBlog, .x, .threads, .facebook, .linkedin, .medium, .gmail, .outlook, .custom: "16:9"
     }
   }
 
@@ -121,14 +130,15 @@ enum PublishingPlatform: String, CaseIterable, Codable, Identifiable, Hashable, 
 
   var supportsBrowserShare: Bool {
     switch self {
-    case .x, .threads, .instagram, .facebook, .linkedin: true
-    case .youtube, .tiktok, .gmail, .outlook, .custom: false
+    case .x, .threads, .instagram, .facebook, .linkedin, .medium: true
+    case .flowcyBlog, .youtube, .tiktok, .gmail, .outlook, .custom: false
     }
   }
 
   /// Whether this publishing destination natively renders Markdown syntax or requires plain text.
   var textFormat: PlatformTextFormat {
     switch self {
+    case .flowcyBlog, .medium: .markdown
     case .x, .threads, .instagram, .facebook, .linkedin, .youtube, .tiktok, .gmail, .outlook, .custom:
       .plainText
     }

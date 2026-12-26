@@ -35,6 +35,7 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
 
   var manualWordLimit: Int?
   var rewriteTone: String?
+  var blogData: Data?
   var customPlatformData: Data?
   var customPlatform: CustomPlatform? {
     get { customPlatformData.flatMap { try? JSONDecoder().decode(CustomPlatform.self, from: $0) } }
@@ -142,7 +143,7 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
 
   /// Stable content fingerprint used to lock published receipts and detect post-publish edits.
   var contentHash: String {
-    let payload = [
+    var payload = [
       platformRaw,
       title,
       outputCaption,
@@ -152,6 +153,16 @@ enum PostVisibility: String, CaseIterable, Codable, Identifiable, Sendable {
       mediaAssetIDsRaw,
       thumbnailAssetID?.uuidString ?? "",
     ].joined(separator: "\u{1F}")
+    if platform == .flowcyBlog {
+      // Server identity and revision metadata change on publish, the approved content does not.
+      var content = blogDocument
+      content.id = nil
+      content.revision = nil
+      content.publishedAt = nil
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = .sortedKeys
+      payload += "\u{1F}" + ((try? encoder.encode(content))?.base64EncodedString() ?? "")
+    }
     let digest = SHA256.hash(data: Data(payload.utf8))
     return digest.map { String(format: "%02x", $0) }.joined()
   }
