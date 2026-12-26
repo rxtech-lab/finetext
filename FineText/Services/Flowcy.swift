@@ -217,7 +217,7 @@ import RxAuthSwift
   func blogRequest(_ suffix: String = "", offset: Int? = nil, body: Data? = nil, update: Bool = false) async throws -> Data {
     let query = offset.map { [URLQueryItem(name: "offset", value: String($0))] } ?? []
     let (bytes, _) = try await send("admin/blog" + suffix, body: body, accept: "application/json",
-                                    baseURL: FlowcyEndpoint.mediaBaseURL, query: query, method: update ? "PUT" : nil)
+                                    query: query, method: update ? "PUT" : nil)
     return try await Self.collect(bytes, limit: 4_500_000)
   }
 

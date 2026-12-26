@@ -256,7 +256,7 @@ private struct BlogEditor: View {
           if post.cover != nil { Button("Remove") { post.cover = nil } }
         }
         if let cover = post.cover {
-          AsyncImage(url: URL(string: cover, relativeTo: FlowcyEndpoint.mediaBaseURL)) { image in
+          AsyncImage(url: URL(string: cover, relativeTo: FlowcyEndpoint.baseURL)) { image in
             image.resizable().scaledToFit()
           } placeholder: { ProgressView() }.frame(maxWidth: .infinity, maxHeight: 260)
         }
@@ -267,7 +267,7 @@ private struct BlogEditor: View {
           Button("Choose Video…") { choose(.video) }.disabled(!canUpload)
           if post.video != nil { Button("Remove") { post.video = nil } }
         }
-        if let video = post.video, let url = URL(string: video, relativeTo: FlowcyEndpoint.mediaBaseURL)?.absoluteURL {
+        if let video = post.video, let url = URL(string: video, relativeTo: FlowcyEndpoint.baseURL)?.absoluteURL {
           BlogVideo(url: url).id(video)
         }
         Text("All languages share the cover and video. The player appears below the cover, before the post text.")

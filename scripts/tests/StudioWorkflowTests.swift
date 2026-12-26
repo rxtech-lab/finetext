@@ -3547,6 +3547,7 @@ actor SendCounter {
       let result = try await pubService.publish(composition: blog, mediaAssets: [], account: account,
         workflowName: "Blog", workflowVersionNumber: 1, storageHealth: .persistent)
       guard let receipt = result.post else { preconditionFailure("Blog receipt missing") }
+      precondition(receipt.publishedURL == "https://flowcy.dev/\(document.translations[0].locale)/blog/\(document.slug)")
       precondition(blog.contentHash == hash && blog.isLockedAfterPublish)
       let metrics = await PerformanceTrackingService(context: context).refresh(post: receipt, account: account, manual: true)
       precondition(metrics?.value(for: .reads) == 1240 && metrics?.value(for: .likes) == 82 &&
