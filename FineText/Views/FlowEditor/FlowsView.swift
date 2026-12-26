@@ -53,6 +53,7 @@ struct FlowsView: View {
   @State private var reviewing: StepResult?
   @State private var showFactCheckSheet = false
   @State private var pendingDeleteWorkflow: Workflow?
+  @State private var pendingFlow: Workflow?
   @State private var validationWarning: String?
 
   enum FlowViewMode: String, CaseIterable, Identifiable {
@@ -62,25 +63,7 @@ struct FlowsView: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      topHeader
-      Divider()
-
-      if studio.selectedWorkflow == nil {
-        ContentUnavailableView("No Saved Flows", systemImage: "arrow.triangle.branch",
-          description: Text("Create a flow to start adding steps."))
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if mode == .library {
-        savedFlowsLibrary
-      } else {
-        flowEditorWorkspace
-      }
-    }
-    .onAppear { loadStepsFromSelectedWorkflow() }
-    .onChange(of: studio.selectedWorkflow?.id) { loadStepsFromSelectedWorkflow() }
-    .onChange(of: studio.selectedWorkflow?.currentVersionNumber) {
-      if !hasUnsavedChanges { loadStepsFromSelectedWorkflow() }
-    }
+    workspace
     .sheet(isPresented: $showCreateFlowSheet) {
       CreateFlowSheet { name, summary, platforms, custom, translateFirst, lang in
         _ = studio.createWorkflow(name: name, summary: summary, platforms: platforms, customChoices: custom, translateBeforeSplit: translateFirst, languageCode: lang)
@@ -278,6 +261,31 @@ struct FlowsView: View {
     }
   }
 
+  /// Kept apart from `body` so the compiler can type-check its long list of sheets and dialogs.
+  private var workspace: some View {
+    VStack(spacing: 0) {
+      topHeader
+      Divider()
+
+      if studio.selectedWorkflow == nil {
+        ContentUnavailableView("No Saved Flows", systemImage: "arrow.triangle.branch",
+          description: Text("Create a flow to start adding steps."))
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if mode == .library {
+        savedFlowsLibrary
+      } else {
+        flowEditorWorkspace
+      }
+    }
+    .modifier(FlowPickerToolbar(pendingFlow: $pendingFlow, hasUnsavedChanges: hasUnsavedChanges,
+                                onSelect: selectFlow, onSave: { saveChanges() }, onBrowse: { mode = .library }))
+    .onAppear { loadStepsFromSelectedWorkflow() }
+    .onChange(of: studio.selectedWorkflow?.id) { loadStepsFromSelectedWorkflow() }
+    .onChange(of: studio.selectedWorkflow?.currentVersionNumber) {
+      if !hasUnsavedChanges { loadStepsFromSelectedWorkflow() }
+    }
+  }
+
   private var editorRun: WorkflowRun? {
     guard let run = studio.activeRun, run.draftID == studio.activeDraft?.id,
           run.workflowID == studio.selectedWorkflow?.id else { return nil }
@@ -334,11 +342,6 @@ struct FlowsView: View {
       .frame(width: 210)
 
       if let wf {
-        if mode == .editor {
-          Text("\(wf.name) v\(wf.currentVersionNumber)")
-            .font(.headline)
-            .lineLimit(1)
-        }
         if let run, run.workflowID == wf.id {
           let count = mode == .editor ? pendingExtension?.added.count ?? 0 : 0
           Text(count > 0 ? "\(count) new step\(count == 1 ? "" : "s")" : "\(run.status.displayName) · \(run.completedStepCount)/\(run.totalActiveStepCount)")
@@ -371,14 +374,19 @@ struct FlowsView: View {
           .disabled(!canContinueRun)
           .help("Use the latest flow settings and reuse completed steps with unchanged inputs")
         }
-        if let wf { duplicateButton(wf) }
-        Button("Versions") { showVersionsSheet = true }
-          .buttonStyle(.bordered)
-          .disabled(wf == nil)
-
+        if hasUnsavedChanges {
+          Text("Unsaved changes")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
         Button("Save Flow") { _ = saveChanges() }
           .buttonStyle(.borderedProminent)
           .disabled(!hasUnsavedChanges || wf == nil)
+
+        if let wf {
+          flowActionsMenu(wf) { duplicateButton(wf) }
+        }
 
         Button {
           showInspector.toggle()
@@ -403,11 +411,43 @@ struct FlowsView: View {
     .help("Duplicate Flow")
   }
 
+  private func flowActionsMenu(_ workflow: Workflow, @ViewBuilder leading: () -> some View = { EmptyView() }) -> some View {
+    Menu {
+      leading()
+      Button("Versions", systemImage: "clock.arrow.circlepath") {
+        showVersionsSheet = true
+      }
+      Divider()
+      Button("Delete Flow…", systemImage: "trash", role: .destructive) {
+        pendingDeleteWorkflow = workflow
+      }
+    } label: {
+      Label("More flow actions", systemImage: "ellipsis")
+        .labelStyle(.iconOnly)
+        .frame(width: 18, height: 16)
+    }
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("More flow actions")
+  }
+
+  /// Asks before a switch would drop unsaved steps.
+  private func selectFlow(_ workflow: Workflow) {
+    guard workflow.id != studio.selectedWorkflow?.id else { return }
+    if hasUnsavedChanges {
+      pendingFlow = workflow
+    } else {
+      studio.selectedWorkflowID = workflow.id
+    }
+  }
+
   private var savedFlowsLibrary: some View {
     HSplitView {
       List(selection: Binding(
-        get: { studio.selectedWorkflowID },
-        set: { studio.selectedWorkflowID = $0 }
+        get: { studio.selectedWorkflow?.id },
+        set: { id in
+          if let flow = studio.activeWorkflows.first(where: { $0.id == id }) { selectFlow(flow) }
+        }
       )) {
         Section("Saved Flows") {
           ForEach(studio.activeWorkflows) { wf in
@@ -502,22 +542,7 @@ struct FlowsView: View {
 
         duplicateButton(wf)
 
-        Menu {
-          Button("Versions", systemImage: "clock.arrow.circlepath") {
-            showVersionsSheet = true
-          }
-          Divider()
-          Button("Delete Flow…", systemImage: "trash", role: .destructive) {
-            pendingDeleteWorkflow = wf
-          }
-        } label: {
-          Label("More flow actions", systemImage: "ellipsis")
-            .labelStyle(.iconOnly)
-            .frame(width: 18, height: 16)
-        }
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("More flow actions")
+        flowActionsMenu(wf)
       }
       if !wf.summary.isEmpty {
         Text(wf.summary)

@@ -17,7 +17,7 @@ struct BlogSummary: Decodable, Identifiable, Sendable {
   let finishRate: Double
 
   var url: URL {
-    FlowcyEndpoint.mediaBaseURL.appending(path: "\(titles.first?.locale ?? "en")/blog/\(slug)")
+    FlowcyEndpoint.baseURL.appending(path: "\(titles.first?.locale ?? "en")/blog/\(slug)")
   }
 }
 
@@ -121,7 +121,7 @@ extension FlowcyAccount {
 
 extension BlogDocument {
   var url: URL {
-    FlowcyEndpoint.mediaBaseURL.appending(path: "\(translations.first?.locale ?? "en")/blog/\(slug)")
+    FlowcyEndpoint.baseURL.appending(path: "\(translations.first?.locale ?? "en")/blog/\(slug)")
   }
 
   @MainActor mutating func attach(_ assets: [MediaAssetSnapshot], upload: (URL, Bool) async throws -> String) async throws {
