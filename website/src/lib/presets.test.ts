@@ -122,7 +122,7 @@ describe("preset catalog", () => {
       "productHunt", "productHuntComment", "productHuntDescription", "productHuntMakerComment", "productHuntReply",
       "productHuntTagline", "reddit", "redditComment", "x", "xLongPost", "xReply", "xThread",
       "youtubeComment", "youtubeDescription", "youtubeTitle",
-      "threads", "instagram", "facebook", "tiktok",
+      "threads", "instagram", "facebook", "tiktok", "medium",
     ].sort());
   });
 

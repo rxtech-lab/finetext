@@ -98,6 +98,12 @@ export async function disconnect(owner: string, p: Account) {
   return { disconnected: true };
 }
 
+export async function hasActiveAccount(owner: string, p: Account): Promise<boolean> {
+  const [row] = await sql`select 1 as active from oauth_accounts
+    where owner_id=${owner} and platform=${p.platform} and account_id=${p.accountID} limit 1`;
+  return Boolean(row);
+}
+
 export async function credentials(owner: string, p: Account, operation: "publish" | "analytics") {
   // Take a short lease only when rotation is needed. Never hold a database
   // transaction open across a network call to the provider.

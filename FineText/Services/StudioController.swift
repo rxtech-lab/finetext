@@ -584,7 +584,7 @@ extension Workspace {
                                            branchPlatform: .custom, orderIndex: 2 * index + 1, targetLanguageCode: lang))
       }
     }
-    let version = WorkflowVersion(workflowID: wf.id, versionNumber: 1, changeNote: "Created flow", steps: steps)
+    let version = WorkflowVersion(workflowID: wf.id, versionNumber: 1, changeNote: "Created flow", steps: WorkflowGraphBuilder.addingComposePosts(to: steps, for: [.flowcyBlog]))
     wf.versions.append(version)
     context.insert(wf)
     try? context.save()

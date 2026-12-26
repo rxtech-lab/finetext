@@ -172,7 +172,7 @@ struct PublishingRate: View {
 
   func ask(_ posts: [PublishedPost], accounts: [PublishingAccount], perform: @escaping () -> Void) {
     guard !loading else { return }
-    let live = Set(accounts.filter { !$0.isSimulated && $0.analyticsPermission.canCollectAnalytics }.map(\.id))
+    let live = Set(accounts.filter { $0.platform != .flowcyBlog && !$0.isSimulated && $0.analyticsPermission.canCollectAnalytics }.map(\.id))
     let count = posts.count { !$0.isTrackingPaused && $0.accountID.map(live.contains) == true }
     guard count > 0 else { return perform() }
     loading = true

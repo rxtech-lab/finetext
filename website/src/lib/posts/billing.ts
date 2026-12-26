@@ -2,11 +2,17 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
 
 export class PostError extends Error {
+  public retryAfterSeconds?: number;
+  public quotaExhausted?: boolean;
+
   constructor(
     public status: number,
     message: string,
+    options?: { retryAfterSeconds?: number; quotaExhausted?: boolean },
   ) {
     super(message);
+    this.retryAfterSeconds = options?.retryAfterSeconds;
+    this.quotaExhausted = options?.quotaExhausted;
   }
 }
 

@@ -1,7 +1,17 @@
 import { PostError } from "./billing";
 import type { Publish } from "./contracts";
 import type { Attachment } from "./media";
-import { api, facebook, json, linkedin, receipt, threads, tiktok, x } from "./provider";
+import { api, facebook, json, linkedin, medium, receipt, threads, tiktok, x } from "./provider";
+
+function extractMediumTitle(markdown: string): string {
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const heading = trimmed.replace(/^#+\s*/, "").trim();
+    if (heading) return heading;
+  }
+  return "Untitled Story";
+}
 
 const wait = () => new Promise((resolve) => setTimeout(resolve, 2000));
 async function put(
@@ -229,6 +239,38 @@ export async function publish(p: Publish, files: Attachment[]) {
           );
         }
         return receipt(data.publish_id, undefined, "processing");
+      }
+      case "medium": {
+        const title = (p.title.trim() || extractMediumTitle(text)).slice(0, 100);
+        const content = text || `# ${title}`;
+        const tags = p.hashtags
+          .map((t) => t.replace(/^#+/, "").trim())
+          .filter(Boolean)
+          .map((t) => t.slice(0, 25))
+          .slice(0, 5);
+        const publishStatus =
+          p.visibility === "public" ? "public" : p.visibility === "unlisted" ? "unlisted" : "draft";
+        submitted = true;
+        const { data } = await json(p, medium + "users/" + owner + "/posts", {
+          title,
+          contentFormat: "markdown",
+          content,
+          tags,
+          publishStatus,
+        });
+        const confirmedStatus =
+          data?.publishStatus === "public" ||
+          data?.publishStatus === "unlisted" ||
+          data?.publishStatus === "draft"
+            ? data.publishStatus
+            : publishStatus;
+        const normalizedID = typeof data?.id === "string" ? data.id.trim().toLowerCase() : "";
+        return {
+          ...receipt(normalizedID, data?.url, "published"),
+          publishStatus: confirmedStatus,
+          accountID: p.accountID,
+          publicationKey: p.key,
+        };
       }
     }
   } catch (e) {

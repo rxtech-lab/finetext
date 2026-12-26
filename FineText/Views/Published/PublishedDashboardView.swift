@@ -209,7 +209,19 @@ struct PublishedDashboardView: View {
           .font(.callout.weight(.semibold))
           .lineLimit(1)
 
-        if let key = post.manualAudienceMetric {
+        if post.platform == .medium {
+          let resolved = post.resolvedMediumStats()
+          if let views = resolved.value(for: .views) {
+            Text("\(views.formatted()) views")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.secondary)
+          } else if let claps = resolved.value(for: .claps) {
+            Text("\(claps.formatted()) claps")
+              .font(.caption.monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+          if let status = post.trackingStatus(account: account(for: post)) { PostTrackingLabel(status: status) }
+        } else if let key = post.manualAudienceMetric {
           Text(post.latestSnapshot.map { "\($0.formattedValue(for: key)) \(key.displayName.lowercased())" } ?? "Manual tracking")
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -298,6 +310,14 @@ struct PublishedDashboardView: View {
                 Text("· \(post.platform.displayName)")
                   .font(.title3)
                   .foregroundStyle(.secondary)
+                if post.platform == .medium, let status = post.mediumPublishStatus, status != "public" {
+                  Text(status == "draft" ? "Draft on Medium" : "Unlisted")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                }
               }
               Text(accountLabel(for: post)).font(.callout.weight(.medium))
               if post.runID == nil && post.workflowName == "Browser" {
@@ -311,6 +331,7 @@ struct PublishedDashboardView: View {
               }
             }
             Spacer()
+            if post.platform == .flowcyBlog { BlogUpdate(post: post) }
             if let url = BrowserSharePlan.browserURL(post.publishedURL) {
               Link(destination: url) {
                 Label("Open Post", systemImage: "arrow.up.right.square")
@@ -322,10 +343,64 @@ struct PublishedDashboardView: View {
           PostTrackingCard(post: post, account: account(for: post), onChooseAccount: { editingPost = post },
                            onReconnect: { studio.selectedDestination = .accounts })
 
-          if let metric = post.manualAudienceMetric {
+          if post.platform == .medium {
+            let resolved = post.resolvedMediumStats()
+            VStack(alignment: .leading, spacing: 12) {
+              HStack(spacing: 12) {
+                ForEach(MediumStatsResolver.supportedKeys) { key in
+                  let m = resolved.measurement(for: key)
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text(key.displayName(for: .medium))
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                    Text(m.map { $0.value.formatted() } ?? "—")
+                      .font(.title3.weight(.semibold).monospacedDigit())
+                      .foregroundStyle(m == nil ? .secondary : .primary)
+                    if let m {
+                      Text("\(m.source.displayName) · \(m.capturedAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    } else {
+                      Text("Not recorded")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    }
+                  }
+                  .padding(12)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+                  .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5)))
+                }
+              }
+
+              HStack(spacing: 10) {
+                if let ratio = resolved.readRatio {
+                  Label("Read Ratio: \(ratio.formatted(.percent.precision(.fractionLength(0))))", systemImage: "book.pages")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                } else {
+                  Text("Read Ratio: —")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Link(destination: MediumPublishingConnector.statsURL) {
+                  Label("Open Medium Stats", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(.bordered)
+                if !post.manualCounts.isEmpty {
+                  Button("Edit…", systemImage: "pencil.line") { recording = AudienceAction(post: post, editing: true) }
+                    .buttonStyle(.bordered)
+                }
+                Button("Log Stats (Free)", systemImage: "plus") { recording = AudienceAction(post: post) }
+                  .buttonStyle(.borderedProminent)
+              }
+            }
+          } else if let metric = post.manualAudienceMetric {
             HStack {
               VStack(alignment: .leading, spacing: 4) {
-                Text(metric.displayName).font(.callout).foregroundStyle(.secondary)
+                Text(metric.displayName(for: post.platform)).font(.callout).foregroundStyle(.secondary)
                 Text(latest?.formattedValue(for: metric) ?? "—").font(.title.bold().monospacedDigit())
               }
               Spacer()
@@ -386,12 +461,12 @@ struct PublishedDashboardView: View {
           // Time-series chart preserving observation gaps!
           VStack(alignment: .leading, spacing: 12) {
             HStack {
-              Text("\(selectedMetric.displayName) over time")
+              Text("\(selectedMetric.displayName(for: post.platform)) over time")
                 .font(.headline)
               Spacer()
               if nativeKeys.count > 1 {
                 Picker("Metric", selection: $selectedMetric) {
-                  ForEach(nativeKeys) { k in Text(k.displayName).tag(k) }
+                  ForEach(nativeKeys) { k in Text(k.displayName(for: post.platform)).tag(k) }
                 }
                 .labelsHidden()
                 .frame(width: 150)
@@ -404,7 +479,7 @@ struct PublishedDashboardView: View {
                 Image(systemName: "chart.xyaxis.line")
                   .font(.title2)
                   .foregroundStyle(.tertiary)
-                Text(post.analyticsState == .reconnectRequired ? "Reconnect \(post.platform.displayName) to resume collecting measurements." : "No measurements recorded for \(selectedMetric.displayName) yet.")
+                Text(post.analyticsState == .reconnectRequired ? "Reconnect \(post.platform.displayName) to resume collecting measurements." : "No measurements recorded for \(selectedMetric.displayName(for: post.platform)) yet.")
                   .font(.callout)
                   .foregroundStyle(.secondary)
               }
@@ -412,7 +487,7 @@ struct PublishedDashboardView: View {
               .frame(height: 190)
               .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
             } else {
-              PublishedMetricChart(points: points, metric: selectedMetric)
+              PublishedMetricChart(points: points, metric: selectedMetric, platform: post.platform)
                 .id(selectedMetric)
                 .frame(height: 210)
                 .padding(14)
@@ -453,6 +528,7 @@ private struct PublishedMetricChart: View {
 
   let points: [Point]
   let metric: MetricKey
+  let platform: PublishingPlatform
   @State private var hoveredID: UUID?
 
   static func points(for post: PublishedPost, metric: MetricKey) -> [Point] {
@@ -472,13 +548,13 @@ private struct PublishedMetricChart: View {
       if let value = point.value {
         LineMark(
           x: .value("Hours", point.hours),
-          y: .value(metric.displayName, value),
+          y: .value(metric.displayName(for: platform), value),
           series: .value("Segment", point.segment)
         )
         .foregroundStyle(Color.accentColor)
         .interpolationMethod(.monotone)
 
-        PointMark(x: .value("Hours", point.hours), y: .value(metric.displayName, value))
+        PointMark(x: .value("Hours", point.hours), y: .value(metric.displayName(for: platform), value))
           .foregroundStyle(Color.accentColor)
           .symbolSize(hoveredID == point.id ? 100 : 50)
       } else {
@@ -524,7 +600,7 @@ private struct PublishedMetricChart: View {
     return VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 5) {
         Circle().fill(point.value == nil ? Color.orange : Color.accentColor).frame(width: 7, height: 7)
-        Text(metric.displayName)
+        Text(metric.displayName(for: platform))
         Text(value).fontWeight(.semibold)
       }
       Text("\(elapsed) after publication")

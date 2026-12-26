@@ -149,9 +149,9 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String, file: Static
   static func bundledCatalog(_ url: URL) throws {
     let catalog = try PresetCatalog.decode(try Data(contentsOf: url))
     let entries = catalog.entries
-    check(entries.count == 28, "expected 28 presets, got \(entries.count)")
+    check(entries.count == 29, "expected 29 presets, got \(entries.count)")
     check(Set(entries.map(\.id)).count == entries.count, "duplicate preset ids")
-    for id in ["x", "xReply", "emailSend", "reddit", "blog", "message", "productHuntMakerComment"] {
+    for id in ["x", "xReply", "emailSend", "reddit", "blog", "medium", "message", "productHuntMakerComment"] {
       check(catalog.entries.contains { $0.id == id }, "missing legacy id \(id)")
     }
     let x = entries.first { $0.id == "x" }!
@@ -311,7 +311,7 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String, file: Static
     check(offline.catalog.version == bundledVersion, "bundled fallback")
     let r1 = await offline.refresh()
     check(r1 == false && offline.lastError != nil, "offline refresh fails softly")
-    check(offline.entries.count == 28, "offline keeps presets")
+    check(offline.entries.count == 29, "offline keeps presets")
 
     // A new catalog downloads, replaces the menu and is cached for later launches.
     let fresh = """

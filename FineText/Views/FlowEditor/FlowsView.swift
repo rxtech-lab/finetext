@@ -1672,9 +1672,10 @@ struct FlowsView: View {
   private func insertPostPart(_ part: PostPart, dependsOnPrevious: Bool, at target: StepInsertion) {
     guard let platform = target.branch else { return }
     var step = WorkflowStepDefinition(kind: .rewrite, branchPlatform: platform,
-                                      presetID: part == .title ? "youtubeTitle" : platform.defaultPresetID,
+                                      presetID: part == .title && platform == .youtube ? "youtubeTitle" : platform.defaultPresetID,
                                       dependsOnPrevious: dependsOnPrevious)
     step.isPostPart = true
+    if part == .title && platform == .flowcyBlog { step.instructions = "Return only one short blog title, without Markdown or body text." }
     step.setStepAlias(part.title)
     var group = orderedSteps(in: platform)
     group.insert(step, at: group.firstIndex { $0.id == target.after }.map { $0 + 1 } ?? group.count)

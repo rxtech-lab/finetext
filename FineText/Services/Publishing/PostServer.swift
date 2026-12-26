@@ -15,8 +15,10 @@ enum PostServer {
   }
 
   struct Observation: Decodable, Sendable {
+    let observationID: UUID?
     let capturedAt: Double
     let manualEntryID: UUID?
+    let source: String?
     let metrics: [String: Int]
     var values: [MetricKey: Int?] {
       var result: [MetricKey: Int?] = [:]
@@ -25,6 +27,36 @@ enum PostServer {
       }
       return result
     }
+
+    init(
+      observationID: UUID? = nil,
+      capturedAt: Double,
+      manualEntryID: UUID? = nil,
+      source: String? = nil,
+      metrics: [String: Int]
+    ) {
+      self.observationID = observationID
+      self.capturedAt = capturedAt
+      self.manualEntryID = manualEntryID
+      self.source = source
+      self.metrics = metrics
+    }
+  }
+
+  struct MediumTrackingCapabilities: Decodable, Sendable {
+    struct RestorableReceipt: Decodable, Sendable {
+      let publicationKey: String
+      let accountID: String
+      let remoteID: String
+      let publishStatus: String
+    }
+
+    let available: Bool
+    let pricePerRefresh: Int
+    let supportedMetrics: [String]
+    let eligible: Bool
+    let reason: String?
+    let restorableReceipt: RestorableReceipt?
   }
 
   struct History: Decodable, Sendable {
@@ -77,9 +109,29 @@ enum PostServer {
 
   static func prices() async throws -> [String: Int] { try await request(["action": "prices"]) }
 
+  static func mediumCapabilities(
+    postID: UUID? = nil,
+    publicationKey: String? = nil,
+    accountID: String? = nil,
+    remoteID: String? = nil
+  ) async throws -> MediumTrackingCapabilities {
+    var body: [String: Any] = ["action": "trackingCapabilities", "platform": "medium"]
+    if let postID { body["postID"] = postID.uuidString }
+    if let publicationKey, !publicationKey.trimmed.isEmpty { body["publicationKey"] = publicationKey }
+    if let accountID, !accountID.trimmed.isEmpty { body["accountID"] = accountID }
+    if let remoteID, !remoteID.trimmed.isEmpty { body["remoteID"] = remoteID }
+    return try await request(body)
+  }
+
   static func record(postID: UUID, platform: PublishingPlatform, value: Int, key: UUID) async throws -> Observation {
     try await request(["action": "record", "postID": postID.uuidString, "platform": platform.rawValue,
                        "key": key.uuidString, "value": value])
+  }
+
+  static func recordMetrics(postID: UUID, platform: PublishingPlatform, metrics: [MetricKey: Int], key: UUID) async throws -> Observation {
+    let raw = Dictionary(uniqueKeysWithValues: metrics.map { ($0.key.rawValue, $0.value) })
+    return try await request(["action": "record", "postID": postID.uuidString, "platform": platform.rawValue,
+                              "key": key.uuidString, "metrics": raw])
   }
 
   static func correctCount(postID: UUID, platform: PublishingPlatform, entryID: UUID?, capturedAt: Date,
@@ -87,6 +139,17 @@ enum PostServer {
     var body: [String: Any] = ["action": "correctCount", "postID": postID.uuidString, "platform": platform.rawValue,
                                "capturedAtMS": Int((capturedAt.timeIntervalSince1970 * 1000).rounded()),
                                "previous": previous, "value": value]
+    body["key"] = entryID?.uuidString
+    return try await request(body)
+  }
+
+  static func correctMetrics(postID: UUID, platform: PublishingPlatform, entryID: UUID?, capturedAt: Date,
+                             previous: [MetricKey: Int], metrics: [MetricKey: Int]) async throws -> Observation {
+    let prevRaw = Dictionary(uniqueKeysWithValues: previous.map { ($0.key.rawValue, $0.value) })
+    let nextRaw = Dictionary(uniqueKeysWithValues: metrics.map { ($0.key.rawValue, $0.value) })
+    var body: [String: Any] = ["action": "correctCount", "postID": postID.uuidString, "platform": platform.rawValue,
+                               "capturedAtMS": Int((capturedAt.timeIntervalSince1970 * 1000).rounded()),
+                               "previous": prevRaw, "metrics": nextRaw]
     body["key"] = entryID?.uuidString
     return try await request(body)
   }
@@ -113,12 +176,15 @@ enum PostServer {
 
   static func observe<T: Decodable & Sendable>(
     postID: UUID, remoteID: String, publishedAt: Date, account: PublishingAccountSnapshot,
-    schedule: Int? = nil, sixHourly: Bool = false, expectedPrice: Int? = nil, deadline: Date? = nil
+    schedule: Int? = nil, sixHourly: Bool = false, expectedPrice: Int? = nil, deadline: Date? = nil,
+    publicationKey: String? = nil, consent: Bool = false
   ) async throws -> T {
     var body: [String: Any] = try identity(account)
     body["postID"] = postID.uuidString
     body["remoteID"] = remoteID
     body["publishedAt"] = publishedAt.timeIntervalSince1970
+    if let publicationKey { body["publicationKey"] = publicationKey }
+    if consent { body["consent"] = true }
     if let schedule, let expectedPrice {
       body["expectedPrice"] = expectedPrice
       body["action"] = "schedule"
@@ -128,6 +194,7 @@ enum PostServer {
     } else {
       body["action"] = "analytics"
       body["key"] = UUID().uuidString
+      if let expectedPrice { body["expectedPrice"] = expectedPrice }
     }
     return try await request(body)
   }
@@ -181,7 +248,7 @@ enum PostServer {
       body["key"] = key
       body["media"] = media
       body["title"] = composition.title
-      body["caption"] = composition.platform == .youtube ? composition.caption :
+      body["caption"] = (composition.platform == .youtube || composition.platform == .medium) ? composition.caption :
         BrowserSharePlan.composedText(for: composition, characterLimit: composition.captionLimit)
       body["hashtags"] = composition.hashtags
       body["description"] = composition.descriptionText

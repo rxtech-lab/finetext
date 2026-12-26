@@ -61,6 +61,13 @@ struct ComposerView: View {
     }
     .onChange(of: activeCompositions.map(\.id), initial: true) { _, ids in
       if let selectedCompositionID, ids.contains(selectedCompositionID) { return }
+      #if DEBUG
+      if FineTextSession.current == .demo && CommandLine.arguments.contains("-FineTextBlogPreview"),
+         let blog = activeCompositions.first(where: { $0.platform == .flowcyBlog }) {
+        selectedCompositionID = blog.id
+        return
+      }
+      #endif
       selectedCompositionID = ids.first
     }
     .sheet(item: $addingVariant) { step in
@@ -136,6 +143,10 @@ struct ComposerView: View {
     let post = PlatformComposition(draftID: draft.id, runID: studio.activeRun?.id, platform: platform,
                                    caption: selectedComposition?.caption ?? draft.plainText)
     // Give manual variants an independent key so rerunning a flow never overwrites them.
+    if platform == .flowcyBlog {
+      post.title = draft.displayTitle
+      if selectedComposition == nil { post.caption = draft.textMarkdown }
+    }
     post.rewriteStepID = step.id
     post.destinationAlias = alias.isEmpty ? (platform == .custom ? nil : platform.displayName) : alias
     post.customPlatform = step.customPlatform
@@ -317,7 +328,9 @@ struct ComposerView: View {
               .font(.title3.weight(.semibold))
 
             Spacer()
-            if !comp.isManual && !usesBrowser(comp) {
+            if comp.platform == .flowcyBlog {
+              Label("Public", systemImage: "globe").foregroundStyle(.secondary)
+            } else if !comp.isManual && !usesBrowser(comp) {
               Picker("Audience", selection: Binding(
                 get: { comp.visibility },
                 set: { val in
@@ -327,9 +340,15 @@ struct ComposerView: View {
                   studio.reloadAll()
                 }
               )) {
-                ForEach(PostVisibility.allCases) { v in Text(v.displayName).tag(v) }
+                if comp.platform == .medium {
+                  Text("Public").tag(PostVisibility.publicPost)
+                  Text("Unlisted").tag(PostVisibility.unlisted)
+                  Text("Medium Draft").tag(PostVisibility.privatePost)
+                } else {
+                  ForEach(PostVisibility.allCases) { v in Text(v.displayName).tag(v) }
+                }
               }
-              .frame(width: 140)
+              .frame(width: 150)
             }
           }
 
@@ -447,20 +466,45 @@ struct ComposerView: View {
           CaptionRewriteToolbar(composition: comp)
             .id(comp.id)
 
-          // Title field for video platforms
+          if comp.platform == .flowcyBlog {
+            BlogOptions(composition: comp)
+          }
+
           if comp.platform.usesTitle {
             VStack(alignment: .leading, spacing: 6) {
+              let titleLimit = comp.platform == .flowcyBlog ? 240 : 100
               HStack {
                 Text("Title").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
-                Text("\(comp.title.count) / 100")
+                Text("\(comp.title.count) / \(titleLimit)")
                   .font(.caption2.monospacedDigit())
-                  .foregroundStyle(comp.title.count > 100 ? .red : .secondary)
+                  .foregroundStyle(comp.title.count > titleLimit ? .red : .secondary)
                 if let sources { sourceButton(.title, for: comp, sources: sources) }
               }
-              TextField("YouTube video title", text: Binding(
-                get: { comp.title },
-                set: { comp.prepareForEdit(); comp.title = $0; try? studio.context.save() }
+              TextField(
+                comp.platform == .flowcyBlog ? "Blog title" : comp.platform == .medium ? "Medium story title" : "YouTube video title",
+                text: Binding(
+                  get: { comp.title },
+                  set: { comp.prepareForEdit(); comp.title = $0; try? studio.context.save() }
+                )
+              )
+              .textFieldStyle(.roundedBorder)
+            }
+          }
+
+          if comp.platform == .medium {
+            VStack(alignment: .leading, spacing: 6) {
+              let tags = MediumPublishingConnector.normalizedTags(from: comp.hashtags)
+              HStack {
+                Text("Tags (up to 5)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(tags.count) / 5 tags")
+                  .font(.caption2.monospacedDigit())
+                  .foregroundStyle(tags.count > 5 ? .orange : .secondary)
+              }
+              TextField("swift, productivity, writing", text: Binding(
+                get: { comp.hashtagsRaw },
+                set: { comp.prepareForEdit(); comp.hashtagsRaw = $0; try? studio.context.save() }
               ))
               .textFieldStyle(.roundedBorder)
             }
@@ -715,7 +759,7 @@ struct ComposerView: View {
         Spacer()
       }
 
-      if composition.platform == .youtube && !composition.title.isEmpty {
+      if composition.platform.usesTitle && !composition.title.isEmpty {
         Text(composition.title)
           .font(.subheadline.weight(.semibold))
       }
@@ -858,7 +902,7 @@ struct ComposerView: View {
         Button {
           if let plan { shareInBrowser(plan, for: comp) }
         } label: {
-          let copyAndOpen = comp.publishURL != nil || (comp.platform == .x && plan?.copiesTextToClipboard == true)
+          let copyAndOpen = comp.publishURL != nil || comp.platform == .medium || (comp.platform == .x && plan?.copiesTextToClipboard == true)
           Label(copyAndOpen ? "Copy & Open \(comp.destinationName)" : "Share to \(comp.destinationName)", systemImage: "arrow.up.right.square")
             .lineLimit(1)
         }
@@ -972,6 +1016,7 @@ struct ComposerView: View {
     case .linkedin: return LinkedInPublishingConnector.composedText(for: snap)
     case .facebook: return FacebookPublishingConnector.composedText(for: snap)
     case .instagram: return InstagramPublishingConnector.composedText(for: snap)
+    case .medium: return MediumPublishingConnector.composedText(for: snap)
     default: return snap.caption
     }
   }
@@ -996,6 +1041,8 @@ struct ComposerView: View {
       return "Facebook doesn’t support prefilling post text via URL. Share to Facebook copies your caption and opens Facebook in your browser so you can paste and post. Right-click any media to copy and paste it."
     case .instagram:
       return "Instagram doesn’t support prefilling captions via URL. Share to Instagram copies your caption and opens Instagram in your browser — click Create, add your media, and paste."
+    case .medium:
+      return "Share to Medium copies your Markdown story and opens Medium’s story editor in your browser so you can paste and publish."
     default:
       return "Share in your browser without connecting an API account."
     }
@@ -1100,7 +1147,7 @@ struct PublishConfirmationSheet: View {
   private var destinations: [Destination] {
     compositions.filter(\.selectedForPublish).map { comp in
       let account = accounts.publishingAccount(for: comp.platform, id: choices[comp.id] ?? comp.accountID)
-      let attached = mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) }
+      let attached = comp.mediaAssetIDs.compactMap { id in mediaAssets.first { $0.id == id } }
       let blocker = publishingService.validate(composition: comp, mediaAssets: attached, account: account)
         .first { $0.severity == .blocker }
       return Destination(composition: comp, account: account, blocker: blocker?.message)
@@ -1147,7 +1194,7 @@ struct PublishConfirmationSheet: View {
                 .foregroundStyle(.orange)
             } else {
               Text("\(comp.visibility.displayName) · \(comp.mediaAssetIDs.count) media")
-              if row.account?.isSimulated == false {
+              if row.account?.isSimulated == false && comp.platform != .flowcyBlog {
                 PublishingRate(media: mediaAssets.filter { comp.mediaAssetIDs.contains($0.id) })
               }
             }

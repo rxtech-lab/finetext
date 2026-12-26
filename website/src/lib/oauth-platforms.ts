@@ -8,6 +8,7 @@ export const platforms = [
   "facebook",
   "linkedin",
   "tiktok",
+  "medium",
 ] as const;
 export type BrokerPlatform = (typeof platforms)[number];
 
@@ -159,6 +160,20 @@ export function buildAuthorizeURL(params: {
       url.searchParams.set("code_challenge_method", "S256");
       return url.toString();
     }
+
+    case "medium": {
+      const clientID = getEnv("MEDIUM_CLIENT_ID");
+      getEnv("MEDIUM_CLIENT_SECRET");
+      const scopes = ["basicProfile"];
+      if (grantPublishing) scopes.push("publishPost");
+      const url = new URL("https://medium.com/m/oauth/authorize");
+      url.searchParams.set("client_id", clientID);
+      url.searchParams.set("redirect_uri", redirectURI);
+      url.searchParams.set("scope", scopes.join(","));
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("state", state);
+      return url.toString();
+    }
   }
 }
 
@@ -189,6 +204,8 @@ export async function exchangeAuthorizationCode(params: {
       return exchangeLinkedIn(code, redirectURI, grantPublishing, grantAnalytics);
     case "tiktok":
       return exchangeTikTok(code, redirectURI, codeVerifier, grantPublishing, grantAnalytics);
+    case "medium":
+      return exchangeMedium(code, redirectURI, grantPublishing);
   }
 }
 
@@ -266,6 +283,26 @@ export async function refreshPlatformToken(params: {
         accessToken: data.access_token,
         refreshToken: data.refresh_token ?? refreshToken,
         expiresIn: data.expires_in ?? 86400,
+      };
+    }
+
+    case "medium": {
+      if (!refreshToken) throw new Error("Missing Medium refresh token.");
+      const data = await postFormJSON<{
+        access_token: string;
+        refresh_token?: string;
+        expires_in?: number;
+        expires_at?: number;
+      }>("https://api.medium.com/v1/tokens", {
+        refresh_token: refreshToken,
+        client_id: getEnv("MEDIUM_CLIENT_ID"),
+        client_secret: getEnv("MEDIUM_CLIENT_SECRET"),
+        grant_type: "refresh_token",
+      });
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token ?? refreshToken,
+        expiresIn: resolveMediumExpiresIn(data.expires_in, data.expires_at),
       };
     }
   }
@@ -527,6 +564,66 @@ async function exchangeTikTok(
           : "auditPending"
         : "exportOnly",
     analyticsPermission: grantAnalytics && grantedScopes.includes("video.list") ? "active" : "pending",
+  };
+}
+
+function resolveMediumExpiresIn(expiresIn?: number, expiresAt?: number): number {
+  if (typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0) {
+    return Math.floor(expiresIn);
+  }
+  if (typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > 0) {
+    const ms = expiresAt > 1e12 ? expiresAt : expiresAt * 1000;
+    return Math.max(1, Math.floor((ms - Date.now()) / 1000));
+  }
+  return 5184000;
+}
+
+async function exchangeMedium(
+  code: string,
+  redirectURI: string,
+  grantPublishing: boolean,
+): Promise<BrokerExchangeResult> {
+  const token = await postFormJSON<{
+    access_token: string;
+    refresh_token?: string;
+    expires_in?: number;
+    expires_at?: number;
+    scope?: string[] | string;
+  }>("https://api.medium.com/v1/tokens", {
+    code,
+    client_id: getEnv("MEDIUM_CLIENT_ID"),
+    client_secret: getEnv("MEDIUM_CLIENT_SECRET"),
+    grant_type: "authorization_code",
+    redirect_uri: redirectURI,
+  });
+
+  const meResp = await fetchJSON<{
+    data?: { id?: string; username?: string; name?: string };
+  }>("https://api.medium.com/v1/me", {
+    headers: { Authorization: `Bearer ${token.access_token}` },
+  });
+
+  const me = meResp.data;
+  const authorID = me?.id?.trim() || "";
+  const grantedScopes = Array.isArray(token.scope)
+    ? token.scope.map((s) => String(s).trim()).filter(Boolean)
+    : typeof token.scope === "string" && token.scope.trim()
+      ? token.scope.split(/[ ,]+/).filter(Boolean)
+      : ["basicProfile", ...(grantPublishing ? ["publishPost"] : [])];
+  const hasPublish = grantedScopes.includes("publishPost");
+
+  return {
+    remoteAccountID: authorID,
+    handle: me?.username ? `@${me.username}` : authorID,
+    displayName: me?.name || me?.username || "Medium Author",
+    accountKind: "Author",
+    accessToken: token.access_token,
+    refreshToken: token.refresh_token ?? null,
+    expiresIn: resolveMediumExpiresIn(token.expires_in, token.expires_at),
+    grantedScopes,
+    publishingPermission: grantPublishing && hasPublish ? "direct" : "missingPermission",
+    // Medium's OAuth API has no analytics scope; RapidAPI medium2 is an independent opt-in capability.
+    analyticsPermission: "noAccess",
   };
 }
 

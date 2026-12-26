@@ -19,6 +19,7 @@ struct Accounts: View {
           }
         } icon: { Image(systemName: account.platform.symbolName) }
       }
+      .accessibilityIdentifier("account." + account.platformRaw)
     }
     .overlay {
       if accounts.isEmpty {
@@ -40,6 +41,7 @@ struct ConnectAccount: View {
   @Environment(\.storageHealth) private var health
   @Environment(Feedback.self) private var feedback
   @State private var platform: PublishingPlatform
+  @State private var signIn = false
   @State private var analytics = false
   @State private var working = false
 
@@ -47,22 +49,36 @@ struct ConnectAccount: View {
     self.accounts = accounts
     self.onConnect = onConnect
     _platform = State(initialValue: platform)
+    _analytics = State(initialValue: platform == .flowcyBlog)
   }
 
   var body: some View {
     EditorSheet(title: "Connect Account", action: "Connect",
                 disabled: working || !health.isPersistent,
-                save: { working = true }) {
+                save: {
+                  if platform == .flowcyBlog && FineTextSession.current != .normal {
+                    feedback.show("Sign in with RxLab in your regular FineText workspace.", error: true)
+                  } else if platform == .flowcyBlog && !FlowcyAccount.shared.isSignedIn { signIn = true }
+                  else { working = true }
+                }) {
       Picker("Platform", selection: $platform) {
         ForEach(PublishingPlatform.connectedPlatforms) { PlatformLabel(platform: $0).tag($0) }
       }
       .accessibilityIdentifier("accounts.provider")
-      if !platform.isEmail { Toggle("Request analytics access", isOn: $analytics) }
-      Text("FineText keeps your connection encrypted on the server. Sign in to Flowcy first.")
+      if !platform.isEmail && platform != .medium { Toggle("Request analytics access", isOn: $analytics) }
+      Text(
+        platform == .flowcyBlog
+          ? "Connect with your RxLab admin account to publish blog posts."
+          : platform == .medium
+            ? "Medium OAuth covers publishing. Log Views, Reads, Claps, and Responses free in Published (plus optional automatic public Claps and Responses updates when enabled on the server)."
+            : "FineText keeps your connection encrypted on the server. Sign in to Flowcy first."
+      )
         .font(.footnote).foregroundStyle(.secondary)
     }
     .disabled(working)
     .interactiveDismissDisabled(working)
+    .onChange(of: platform) { _, value in analytics = value == .flowcyBlog }
+    .sheet(isPresented: $signIn) { FlowcySignIn { working = true } }
     .overlay { if working { ProgressView("Connecting…").padding().background(.regularMaterial, in: .rect(cornerRadius: 16)) } }
     .task(id: working) {
       guard working else { return }
@@ -159,6 +175,7 @@ struct PublishedList: View {
         List {
           Section(post.accountHandle) {
             Text(post.caption.isEmpty ? post.title : post.caption).textSelection(.enabled)
+            if post.platform == .flowcyBlog { BlogUpdate(post: post) }
             if let url = BrowserSharePlan.browserURL(post.publishedURL) { Link("Open Post", destination: url) }
             LabeledContent("Published") { Text(post.publishedAt, style: .date) }
             LabeledContent("Flow", value: post.workflowName)
@@ -166,7 +183,43 @@ struct PublishedList: View {
               DraftReportButton(draftID: id) { showsSettings = true }
             }
           }
-          if let metric = post.manualAudienceMetric {
+          if post.platform == .medium {
+            let account = accounts.first { $0.id == post.accountID && $0.platform == post.platform }
+            let resolved = post.resolvedMediumStats()
+            if let status = post.mediumPublishStatus, status != "public" {
+              Section {
+                Label(status == "draft" ? "Draft on Medium" : "Unlisted on Medium", systemImage: "doc.text")
+                  .foregroundStyle(.orange)
+              }
+            }
+            Section("Tracking") {
+              PostTrackingCard(post: post, account: account, onChooseAccount: { editingPost = post }, onReconnect: { studio.destination = .accounts })
+            }
+            Section {
+              ForEach(MediumStatsResolver.supportedKeys) { key in
+                let m = resolved.measurement(for: key)
+                LabeledContent {
+                  VStack(alignment: .trailing, spacing: 2) {
+                    Text(m.map { $0.value.formatted() } ?? "—").monospacedDigit()
+                    if let m {
+                      Text("\(m.source.displayName) · \(m.capturedAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    }
+                  }
+                } label: {
+                  Text(key.displayName(for: .medium))
+                }
+              }
+              LabeledContent("Read Ratio", value: resolved.readRatio.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—")
+              Link("Open Medium Stats", destination: MediumPublishingConnector.statsURL)
+              Button("Log Stats (Free)", systemImage: "plus") { recording = AudienceAction(post: post) }
+              if !post.manualCounts.isEmpty {
+                Button("Edit Stats", systemImage: "pencil.line") { recording = AudienceAction(post: post, editing: true) }
+              }
+            } header: {
+              Text("Medium Stats")
+            }
+          } else if let metric = post.manualAudienceMetric {
             Section("Manual tracking") {
               LabeledContent(metric.displayName, value: post.latestSnapshot?.formattedValue(for: metric) ?? "—")
               Button("Record \(metric.displayName)", systemImage: "plus") { recording = AudienceAction(post: post) }

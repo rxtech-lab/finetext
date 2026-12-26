@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "7580bdeeaefb0e5f",
+  "version": "16cd39a4a924aae9",
   "items": [
     {
       "type": "preset",
@@ -467,6 +467,20 @@
       },
       "promptTitle": "Blog Post",
       "template": "- Markdown blog post: a \"# Title\", a short intro, \"##\" section headings, and a conclusion.\n- Around 400-900 words, expanding on the original with useful detail but no invented facts.\n- Clear, readable paragraphs.\n",
+      "symbol": "doc.richtext",
+      "tone": "storytelling"
+    },
+    {
+      "type": "preset",
+      "id": "medium",
+      "title": {
+        "en": "Medium Story",
+        "zh-CN": "Medium 文章",
+        "zh-HK": "Medium 文章",
+        "zh-TW": "Medium 文章"
+      },
+      "promptTitle": "Medium Story",
+      "template": "- Write a Medium story in Markdown with a clear `# Title`, an optional short subtitle or opening hook, readable sections using `##` headings, and a grounded closing paragraph.\n- Keep paragraphs concise and easy to scan on desktop and mobile; use bullet lists or blockquotes only where they clarify the argument.\n- Preserve every fact, number, quote, and link accurately without inventing details.\n",
       "symbol": "doc.richtext",
       "tone": "storytelling"
     },

@@ -9,10 +9,56 @@ const accountID = z
   .max(256)
   .regex(/^[a-zA-Z0-9_:.@-]+$/);
 const account = {
-  platform: z.enum(["x", "threads", "facebook", "instagram", "linkedin", "youtube", "tiktok"]),
+  platform: z.enum(["x", "threads", "facebook", "instagram", "linkedin", "youtube", "tiktok", "medium"]),
   accountID,
 };
 const key = z.uuid();
+const nonNegativeInt = z
+  .number()
+  .refine((v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0, {
+    message: "Expected a non-negative safe integer",
+  });
+
+export const manualMetricsSchema = z
+  .strictObject({
+    views: nonNegativeInt.optional(),
+    reads: nonNegativeInt.optional(),
+    claps: nonNegativeInt.optional(),
+    comments: nonNegativeInt.optional(),
+  })
+  .refine((m) => Object.keys(m).length > 0, {
+    message: "Provide at least one metric.",
+  });
+export type ManualMetrics = z.infer<typeof manualMetricsSchema>;
+
+export const mediumArticleIDSchema = z
+  .string()
+  .trim()
+  .transform((value) => value.toLowerCase())
+  .pipe(z.string().regex(/^[0-9a-f]{8,16}$/));
+
+export const medium2ArticleRequestSchema = z.strictObject({
+  articleID: mediumArticleIDSchema,
+});
+export type Medium2ArticleRequest = z.infer<typeof medium2ArticleRequestSchema>;
+
+export const medium2ArticleResponseSchema = z
+  .object({
+    id: z.string().min(1),
+    claps: nonNegativeInt.nullable().optional(),
+    responses_count: nonNegativeInt.nullable().optional(),
+  })
+  .strip();
+
+export type Medium2Observation = {
+  source: "medium2";
+  capturedAt: number;
+  metrics: {
+    claps?: number;
+    comments?: number;
+  };
+};
+
 const post = {
   ...account,
   remoteID: z
@@ -23,7 +69,7 @@ const post = {
   publishedAt: z.number().nonnegative(),
   postID: key,
 };
-export const requestSchema = z.discriminatedUnion("action", [
+const baseRequestSchema = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("beginOAuth"),
     platform: z.enum(platforms),
@@ -56,20 +102,30 @@ export const requestSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("wallet") }),
   z.strictObject({ action: z.literal("prices") }),
   z.strictObject({
+    action: z.literal("trackingCapabilities"),
+    platform: z.literal("medium"),
+    postID: key.optional(),
+    publicationKey: key.optional(),
+    accountID: accountID.optional(),
+    remoteID: z.string().max(256).optional(),
+  }),
+  z.strictObject({
     action: z.literal("record"),
     postID: key,
     key,
     platform: z.union([account.platform, z.literal("custom")]),
-    value: z.number().int().nonnegative(),
+    value: nonNegativeInt.optional(),
+    metrics: manualMetricsSchema.optional(),
   }),
   z.strictObject({
     action: z.literal("correctCount"),
     postID: key,
     key: key.optional(),
     platform: z.union([account.platform, z.literal("custom")]),
-    capturedAtMS: z.number().int().nonnegative(),
-    previous: z.number().int().nonnegative(),
-    value: z.number().int().nonnegative(),
+    capturedAtMS: nonNegativeInt,
+    previous: z.union([nonNegativeInt, manualMetricsSchema]),
+    value: nonNegativeInt.optional(),
+    metrics: manualMetricsSchema.optional(),
   }),
   z.strictObject({ action: z.literal("checkout"), topupId: z.string().min(1).max(200) }),
   z.strictObject({ action: z.literal("upload"), file }),
@@ -83,8 +139,17 @@ export const requestSchema = z.discriminatedUnion("action", [
     expectedPrice: z.number().int().positive(),
     sixHourly: z.boolean(),
     maxRefreshes: z.number().int().positive().max(52),
+    publicationKey: key.optional(),
+    consent: z.boolean().optional(),
   }),
-  z.strictObject({ action: z.literal("analytics"), ...post, key }),
+  z.strictObject({
+    action: z.literal("analytics"),
+    ...post,
+    key,
+    publicationKey: key.optional(),
+    consent: z.boolean().optional(),
+    expectedPrice: z.number().int().positive().optional(),
+  }),
   z.strictObject({
     action: z.literal("status"),
     ...account,
@@ -106,6 +171,42 @@ export const requestSchema = z.discriminatedUnion("action", [
     media: z.array(staged).max(20),
   }),
 ]);
+
+export const requestSchema = baseRequestSchema.superRefine((data, ctx) => {
+  if (data.action === "record") {
+    const hasValue = data.value !== undefined;
+    const hasMetrics = data.metrics !== undefined;
+    if (hasValue === hasMetrics) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Provide either value or metrics.",
+      });
+    }
+  } else if (data.action === "correctCount") {
+    const legacy = typeof data.previous === "number" && data.value !== undefined && data.metrics === undefined;
+    const multi = typeof data.previous === "object" && data.metrics !== undefined && data.value === undefined;
+    if (!legacy && !multi) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Match previous and replacement metric formats.",
+      });
+    }
+  } else if (data.action === "analytics" && data.platform === "medium") {
+    if (!data.publicationKey || data.consent !== true || data.expectedPrice === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Medium analytics requires publicationKey, consent, and expectedPrice.",
+      });
+    }
+  } else if (data.action === "schedule" && data.platform === "medium") {
+    if (!data.publicationKey || data.consent !== true) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Medium server tracking requires publicationKey and consent.",
+      });
+    }
+  }
+});
 export type Operation = z.infer<typeof requestSchema>;
 type Access = { token: string; handle: string };
 export type Publish = Access & Extract<Operation, { action: "publish" }>;
@@ -115,6 +216,18 @@ export function publicationKind(p: Extract<Operation, { action: "publish" }>) {
   const count = p.media.length;
   const videos = p.media.filter((m) => m.mime.startsWith("video/")).length;
   const kind = videos ? "video" : count ? "image" : "text";
+  if (p.platform === "medium") {
+    if (videos > 0) {
+      throw new PostError(400, "Medium does not support video uploads. Remove video attachments before publishing.");
+    }
+    if (count > 0) {
+      throw new PostError(400, "Medium direct publishing supports Markdown text and external HTTPS image links.");
+    }
+    if (!p.title.trim() && !p.caption.trim()) {
+      throw new PostError(400, "Add a title or Markdown body before publishing to Medium.");
+    }
+    return "text";
+  }
   const max = { x: 4, threads: 1, facebook: 1, instagram: 1, linkedin: 20, youtube: 1, tiktok: 1 };
   if (
     count > max[p.platform] ||

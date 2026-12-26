@@ -66,6 +66,8 @@ struct PostEditor: View {
   @State private var platform: PublishingPlatform
   @State private var title: String
   @State private var caption: String
+  @State private var hashtagsRaw: String
+  @State private var visibility: PostVisibility
   @State private var referenceList: String?
   @State private var accountID: UUID?
   @State private var media: [UUID]
@@ -77,6 +79,8 @@ struct PostEditor: View {
     _platform = State(initialValue: post?.platform ?? .x)
     _title = State(initialValue: post?.title ?? "")
     _caption = State(initialValue: post?.caption ?? draft?.plainText ?? "")
+    _hashtagsRaw = State(initialValue: post?.hashtagsRaw ?? "")
+    _visibility = State(initialValue: post?.visibility ?? .publicPost)
     _referenceList = State(initialValue: post?.referenceList)
     _accountID = State(initialValue: post?.accountID)
     _media = State(initialValue: post?.mediaAssetIDs ?? [])
@@ -96,13 +100,38 @@ struct PostEditor: View {
       if post == nil {
         Picker("Platform", selection: $platform) {
           ForEach(PublishingPlatform.socialPlatforms) { PlatformLabel(platform: $0).tag($0) }
-        }.onChange(of: platform) { accountID = nil }
+        }.onChange(of: platform) { _, value in
+          accountID = accounts.publishingAccount(for: value, id: nil)?.id
+          if value == .flowcyBlog || value == .medium, let draft = drafts.first(where: { $0.id == draftID }) {
+            if title.isEmpty { title = draft.displayTitle }
+            if caption == draft.plainText { caption = draft.textMarkdown }
+          }
+        }
       }
       Picker("Account", selection: $accountID) {
         Text("Share manually").tag(nil as UUID?)
         ForEach(accounts.filter { $0.platform == platform }) { Text($0.accountLabel).tag(Optional($0.id)) }
       }
-      TextField("Title", text: $title)
+      TextField(platform == .medium ? "Story title" : "Title", text: $title)
+      if platform == .medium {
+        Picker("Visibility", selection: $visibility) {
+          Text("Public").tag(PostVisibility.publicPost)
+          Text("Unlisted").tag(PostVisibility.unlisted)
+          Text("Medium Draft").tag(PostVisibility.privatePost)
+        }
+        let tags = MediumPublishingConnector.normalizedTags(
+          from: hashtagsRaw.split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" }).map(String.init)
+        )
+        Section {
+          TextField("swift, productivity, writing", text: $hashtagsRaw)
+        } header: {
+          Text("Tags (\(tags.count) / 5)")
+        } footer: {
+          if tags.count > 5 {
+            Text("Medium allows up to 5 tags. Only the first 5 will be sent.").foregroundStyle(.orange)
+          }
+        }
+      }
       Section {
         TextEditor(text: $caption).frame(minHeight: 160).accessibilityLabel("Caption")
         let list = drafts.first { $0.id == draftID }?.referenceListForPost
@@ -119,7 +148,7 @@ struct PostEditor: View {
             }
           }
         }
-      } header: { Text("Caption") } footer: {
+      } header: { Text(platform.textLabel) } footer: {
         if let limit = post?.captionLimit ?? platform.characterLimit {
           let count = PlatformComposition.outputCaption(caption, references: referenceList).count
           Text("\(count) / \(limit)").foregroundStyle(count > limit ? Color.red : Color.secondary)
@@ -143,6 +172,10 @@ struct PostEditor: View {
     item.prepareForEdit()
     item.title = title.trimmed
     item.caption = caption
+    if platform == .medium {
+      item.hashtagsRaw = hashtagsRaw
+      item.visibility = visibility
+    }
     item.referenceList = referenceList
     item.mediaAssetIDs = media
     item.accountID = accountID
@@ -182,6 +215,7 @@ struct PostDetail: View {
     let missing = media.count != post.mediaAssetIDs.count || media.contains { !$0.fileExists() }
     List {
       Section {
+        if post.platform == .flowcyBlog { BlogOptions(composition: post) }
         if !post.title.isEmpty { Text(post.title).font(.title2.bold()) }
         Text(post.outputCaption).textSelection(.enabled)
         if !post.outputDescription.isEmpty { Text(post.outputDescription) }
@@ -227,7 +261,7 @@ struct PostDetail: View {
               }
             }
           } else if !post.isLockedAfterPublish && account.publishingPermission.canDirectPublish {
-            PublishingRate(media: media)
+            if post.platform != .flowcyBlog { PublishingRate(media: media) }
             Button("Publish", systemImage: "paperplane") { confirming = true }
               .disabled(!health.isPersistent || missing || issues.contains { $0.severity == .blocker })
               .confirmationDialog("Publish to \(account.accountLabel) now?", isPresented: $confirming, titleVisibility: .visible) {

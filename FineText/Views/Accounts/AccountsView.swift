@@ -30,8 +30,6 @@ struct AccountsView: View {
 
         Spacer()
 
-        Button("Flowcy Blog", systemImage: "newspaper") { studio.selectedDestination = .blog }
-
         Button {
           showConnectSheet = true
         } label: {
@@ -207,11 +205,12 @@ private struct PlatformIcon: View {
 
   private var tint: Color {
     switch platform {
-    case .x, .threads: .primary
+    case .x, .threads, .medium: .primary
     case .instagram: .pink
     case .facebook: .blue
     case .linkedin: .indigo
     case .youtube: .red
+    case .flowcyBlog: .green
     case .tiktok: .teal
     case .gmail: .red
     case .outlook: .blue
@@ -386,6 +385,7 @@ struct ConnectAccountSheet: View {
   @State private var alias: String
   @State private var grantPublishing = true
   @State private var grantAnalytics = true
+  @State private var signIn = false
   @State private var isAuthorizing = false
   @State private var errorMessage: String?
 
@@ -426,17 +426,29 @@ struct ConnectAccountSheet: View {
           Text("Optional. Only visible in FineText. You can connect multiple accounts on the same platform.")
         }
 
-        Section("Requested Permissions") {
+        Section {
           if platform.isEmail {
             Toggle("Send Email", isOn: $grantPublishing)
           } else {
             Toggle("Direct Publishing", isOn: $grantPublishing)
-            Toggle("Analytics & Insights", isOn: $grantAnalytics)
+            if platform == .medium {
+              VStack(alignment: .leading, spacing: 4) {
+                Toggle("Analytics & Insights", isOn: .constant(false))
+                  .disabled(true)
+                Text("Medium has no public stats API — log Views, Reads, Claps, and Responses free in Published (plus optional automatic public Claps and Responses updates when enabled on the server).")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+            } else {
+              Toggle("Analytics & Insights", isOn: $grantAnalytics)
+            }
           }
+        } header: {
+          Text("Requested Permissions")
         }
 
         Section {
-          Label("FineText keeps your connection encrypted on the server. Sign in to Flowcy first.", systemImage: "lock.shield")
+          Label(platform == .flowcyBlog ? "Connect with your RxLab admin account. The blog uses your FineText sign-in." : "FineText keeps your connection encrypted on the server. Sign in to Flowcy first.", systemImage: "lock.shield")
             .font(.callout).foregroundStyle(.secondary)
         }
 
@@ -462,11 +474,13 @@ struct ConnectAccountSheet: View {
         }
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.defaultAction)
-        .disabled(!grantPublishing && (platform.isEmail || !grantAnalytics))
+        .disabled(!grantPublishing && (platform.isEmail || platform == .medium || !grantAnalytics))
       }
       .padding(16)
     }
-    .frame(width: 500, height: 550)
+    .frame(width: 500)
+    .frame(minHeight: 550, maxHeight: .infinity)
+    .sheet(isPresented: $signIn) { FlowcySignInSheet { Task { await startAuthorization() } } }
     .disabled(isAuthorizing)
     .interactiveDismissDisabled(isAuthorizing)
     .onChange(of: platform) { errorMessage = nil }
@@ -480,6 +494,14 @@ struct ConnectAccountSheet: View {
   }
 
   private func startAuthorization() async {
+    if platform == .flowcyBlog && !FlowcyAccount.shared.isSignedIn {
+      guard FineTextSession.current == .normal, FlowcyAccount.shared.isConfigured else {
+        errorMessage = "Sign in with RxLab in your regular FineText workspace."
+        return
+      }
+      signIn = true
+      return
+    }
     isAuthorizing = true
     errorMessage = nil
     defer { isAuthorizing = false }
@@ -487,7 +509,7 @@ struct ConnectAccountSheet: View {
       let result = try await SocialOAuthService.authorize(
         platform: platform, accounts: studio.accounts,
         grantPublishing: grantPublishing,
-        grantAnalytics: platform.isEmail ? false : grantAnalytics
+        grantAnalytics: (platform.isEmail || platform == .medium) ? false : grantAnalytics
       )
       onConnect(result, alias.trimmed.isEmpty ? nil : alias.trimmed)
       dismiss()

@@ -301,6 +301,9 @@ import SwiftUI
       exit(0)
     }
 
+    if CommandLine.arguments.contains("-FineTextBlogPreview") {
+      studio.selectedPublishedPostID = studio.publishedPosts.first { $0.platform == .flowcyBlog }?.id
+    }
     let previewInsights = ProcessInfo.processInfo.arguments.contains("-FineTextInsightPreview")
     if previewInsights {
       for question in ["Which flow gets the most engagement?", "Do shorter openings get more replies on X?"] {
@@ -339,7 +342,7 @@ import SwiftUI
       (.flows, "02-flow-editor"),
       (.composer, "03-composer"),
       (.published, "04-published"),
-      (.blog, "06-blog"),
+      (.accounts, "06-accounts"),
       (.insights, "05-insights"),
     ]
     let appearances: [(NSAppearance.Name, ColorScheme, String)] = [

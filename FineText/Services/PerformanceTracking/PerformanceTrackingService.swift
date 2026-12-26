@@ -41,23 +41,34 @@ import SwiftData
     for post in posts where post.accountID == account.id { try await stop(post) }
   }
 
+  /// Applies a server history payload onto a local `PublishedPost`, deduplicating by stable `observationID`
+  /// (keeping distinct observations with identical timestamps separate) and falling back to timestamp matching only for legacy rows.
   @discardableResult
-  static func sync(_ post: PublishedPost, force: Bool = false, onChange: () -> Void = {}) async throws -> PostServer.History? {
-    guard force || DefaultsKey.store.string(forKey: ownerKey(post)) != nil else { return nil }
-    _ = try owner(post)
-    let history = try await PostServer.tracking("history", postID: post.id)
-    guard let context = post.modelContext, !post.isDeleted else { return nil }
+  static func applyHistory(_ history: PostServer.History, to post: PublishedPost) -> Bool {
     var changed = false
     for observation in history.snapshots ?? [] {
       let date = Date(timeIntervalSince1970: observation.capturedAt)
-      if let id = observation.manualEntryID {
+      let normalizedRaw = Dictionary(uniqueKeysWithValues: observation.metrics.map { ($0.key, Optional($0.value)) })
+
+      if let obsID = observation.observationID {
+        let existing = post.snapshots.first { $0.id == obsID }
+          ?? observation.manualEntryID.flatMap { entryID in post.snapshots.first { $0.manualEntryID == entryID } }
+        if let existing {
+          if let entryID = observation.manualEntryID { existing.manualEntryID = entryID }
+          if existing.rawMetrics != normalizedRaw {
+            existing.rawMetrics = normalizedRaw
+            changed = true
+          }
+          continue
+        }
+      } else if let id = observation.manualEntryID {
         let existing = post.snapshots.first { $0.manualEntryID == id } ?? post.snapshots.first {
           $0.manualEntryID == nil && abs($0.capturedAt.timeIntervalSince(date)) < 0.0005 && post.canEditCount($0)
         }
         if let existing {
           existing.manualEntryID = id
-          if existing.rawMetrics != observation.metrics {
-            existing.rawMetrics = observation.metrics
+          if existing.rawMetrics != normalizedRaw {
+            existing.rawMetrics = normalizedRaw
             changed = true
           }
           continue
@@ -65,8 +76,14 @@ import SwiftData
       } else if post.snapshots.contains(where: { $0.manualEntryID == nil && abs($0.capturedAt.timeIntervalSince(date)) < 0.001 }) {
         continue
       }
-      let snapshot = MetricSnapshot(postID: post.id, capturedAt: date,
-        hoursSincePublish: max(0, date.timeIntervalSince(post.publishedAt) / 3600), metrics: observation.values)
+
+      let snapshot = MetricSnapshot(
+        id: observation.observationID ?? observation.manualEntryID ?? UUID(),
+        postID: post.id,
+        capturedAt: date,
+        hoursSincePublish: max(0, date.timeIntervalSince(post.publishedAt) / 3600),
+        metrics: observation.values
+      )
       changed = true
       snapshot.manualEntryID = observation.manualEntryID
       post.snapshots.append(snapshot)
@@ -74,9 +91,20 @@ import SwiftData
         post.lastRefreshSucceededAt = max(post.lastRefreshSucceededAt ?? .distantPast, date)
       }
     }
-    if history.remaining > 0 { try registerOwner(post) }
     let next = history.remaining > 0 ? history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) : nil
     if post.nextRefreshAt != next { post.nextRefreshAt = next }
+    return changed
+  }
+
+  @discardableResult
+  static func sync(_ post: PublishedPost, force: Bool = false, onChange: () -> Void = {}) async throws -> PostServer.History? {
+    guard post.platform != .flowcyBlog else { return nil }
+    guard force || DefaultsKey.store.string(forKey: ownerKey(post)) != nil else { return nil }
+    _ = try owner(post)
+    let history = try await PostServer.tracking("history", postID: post.id)
+    guard let context = post.modelContext, !post.isDeleted else { return nil }
+    let changed = applyHistory(history, to: post)
+    if history.remaining > 0 { try registerOwner(post) }
     try context.save()
     if changed { onChange() }
     return history
@@ -97,9 +125,13 @@ import SwiftData
   func refresh(
     post: PublishedPost,
     account: PublishingAccount?,
-    manual: Bool = false
+    manual: Bool = false,
+    expectedPrice: Int? = nil,
+    consent: Bool = false
   ) async -> MetricSnapshot? {
-    guard post.modelContext != nil, post.manualAudienceMetric == nil, !post.isTrackingPaused else { return nil }
+    guard post.modelContext != nil, post.supportsAutomaticCollection else { return nil }
+    // Medium one-off manual public refresh is allowed even while scheduled tracking is paused.
+    guard !post.isTrackingPaused || (post.platform == .medium && manual) else { return nil }
     lastError = nil
     let now = Date.now
     post.lastRefreshAttemptedAt = now
@@ -111,25 +143,27 @@ import SwiftData
       return nil
     }
 
-    if account.analyticsPermission == .revoked {
-      post.analyticsState = .revoked
-      try? context.save()
-      return nil
+    if post.platform != .medium {
+      if account.analyticsPermission == .revoked {
+        post.analyticsState = .revoked
+        try? context.save()
+        return nil
+      }
+
+      if account.analyticsPermission == .expired {
+        post.analyticsState = .reconnectRequired
+        try? context.save()
+        return nil
+      }
+
+      guard account.analyticsPermission.canCollectAnalytics else {
+        post.analyticsState = .unavailable
+        try? context.save()
+        return nil
+      }
     }
 
-    if account.analyticsPermission == .expired {
-      post.analyticsState = .reconnectRequired
-      try? context.save()
-      return nil
-    }
-
-    guard account.analyticsPermission.canCollectAnalytics else {
-      post.analyticsState = .unavailable
-      try? context.save()
-      return nil
-    }
-
-    if !manual && !account.isSimulated {
+    if !manual && !account.isSimulated && post.platform != .flowcyBlog {
       // Only cron is allowed to spend points automatically.
       var changed = false
       do {
@@ -140,7 +174,7 @@ import SwiftData
     }
 
     // Metered budget guard: stops automatic requests when configured limit is reached.
-    if !manual && !account.canAutoRefreshAnalytics {
+    if !manual && post.platform != .medium && !account.canAutoRefreshAnalytics {
       try? context.save()
       return nil
     }
@@ -157,12 +191,44 @@ import SwiftData
     guard let connector = registry.connector(for: post.platform) else { return nil }
 
     do {
-      let outcome = try await connector.fetchAnalytics(
-        postID: post.id,
-        remotePostID: post.remotePostID,
-        hoursSincePublish: hoursSincePublish,
-        account: PublishingAccountSnapshot(account)
-      )
+      let outcome: AnalyticsFetchOutcome
+      if post.platform == .medium && !account.isSimulated {
+        guard let publicationKey = post.mediumMetadata?.publicationKey, !publicationKey.trimmed.isEmpty,
+              post.mediumMetadata?.isVerifiedPublic == true else {
+          lastError = "Automatic tracking requires a verified public Medium publication."
+          return nil
+        }
+        guard consent, let price = expectedPrice else {
+          lastError = "Confirm the point price before refreshing public Medium stats."
+          return nil
+        }
+        let observation: PostServer.Observation = try await PostServer.observe(
+          postID: post.id,
+          remoteID: post.remotePostID,
+          publishedAt: post.publishedAt,
+          account: PublishingAccountSnapshot(account),
+          expectedPrice: price,
+          publicationKey: publicationKey,
+          consent: true
+        )
+        outcome = AnalyticsFetchOutcome(
+          metrics: observation.values,
+          periodKind: .cumulative,
+          remoteStatus: .live,
+          analyticsState: .active,
+          isProcessing: false,
+          errorMessage: nil,
+          capturedAt: Date(timeIntervalSince1970: observation.capturedAt),
+          observationID: observation.observationID ?? UUID()
+        )
+      } else {
+        outcome = try await connector.fetchAnalytics(
+          postID: post.id,
+          remotePostID: post.remotePostID,
+          hoursSincePublish: hoursSincePublish,
+          account: PublishingAccountSnapshot(account)
+        )
+      }
 
       if account.isMetered {
         account.monthlyRequestsUsed += 1
@@ -171,10 +237,20 @@ import SwiftData
       guard post.modelContext != nil, post.accountID == account.id else { return nil }
       post.remoteStatus = outcome.remoteStatus
       post.analyticsState = outcome.analyticsState
+      if post.platform == .medium, var meta = post.mediumMetadata {
+        meta.delayedNotice = nil
+        post.mediumMetadata = meta
+      }
 
       let captured = outcome.capturedAt ?? now
-      if !account.isSimulated { try Self.registerOwner(post) }
+      if !account.isSimulated && post.platform != .flowcyBlog { try Self.registerOwner(post) }
+      let snapshotID = outcome.observationID ?? UUID()
+      if let existing = post.snapshots.first(where: { $0.id == snapshotID }) {
+        try? context.save()
+        return existing
+      }
       let snapshot = MetricSnapshot(
+        id: snapshotID,
         postID: post.id,
         capturedAt: captured,
         hoursSincePublish: hoursSincePublish,
@@ -187,13 +263,28 @@ import SwiftData
       post.lastRefreshSucceededAt = captured
       let interval = Self.defaultRefreshInterval(forPostAge: now.timeIntervalSince(post.publishedAt))
       // A manual refresh doesn't move the server's schedule.
-      if account.isSimulated { post.nextRefreshAt = account.canAutoRefreshAnalytics ? now.addingTimeInterval(interval) : nil }
+      if account.isSimulated || post.platform == .flowcyBlog {
+        let auto = post.platform == .medium ? !post.isTrackingPaused : account.canAutoRefreshAnalytics
+        post.nextRefreshAt = auto ? now.addingTimeInterval(interval) : nil
+      }
       try? context.save()
       return snapshot
     } catch {
       guard post.modelContext != nil, post.accountID == account.id else { return nil }
       lastError = error.localizedDescription
       if let failure = error as? PostServer.Failure {
+        if post.platform == .medium {
+          // 503/502/422 RapidAPI errors must NEVER flip analyticsState to .reconnectRequired or remoteStatus to .deletedRemotely.
+          if failure.status == 403 {
+            post.analyticsState = .reconnectRequired
+          } else {
+            var meta = post.mediumMetadata ?? PublishedPost.MediumMetadata()
+            meta.delayedNotice = failure.message
+            post.mediumMetadata = meta
+          }
+          try? context.save()
+          return nil
+        }
         if failure.status == 403 { post.analyticsState = .reconnectRequired }
         if failure.status == 404 { post.remoteStatus = .deletedRemotely }
         try? context.save()
@@ -239,20 +330,41 @@ import SwiftData
   static let scheduledInterval: TimeInterval = 6 * 3600
 
   /// Refreshes the post by itself until the paid refreshes run out or the user stops. Demo accounts have nothing to schedule.
-  func startTracking(_ post: PublishedPost, account: PublishingAccount, refreshes: Int = 0, price: Int = 0) async throws {
+  func startTracking(_ post: PublishedPost, account: PublishingAccount, refreshes: Int = 0, price: Int = 0,
+                     consent: Bool = false) async throws {
+    if post.platform == .medium {
+      guard post.supportsAutomaticCollection, post.mediumMetadata?.isVerifiedPublic == true else {
+        throw PostServer.Failure(status: 422, message: "Server Tracking is only available for verified public Medium stories. Drafts and unlisted stories use free manual stats.")
+      }
+    }
     var next: Date?
-    if account.isSimulated {
+    if account.isSimulated || post.platform == .flowcyBlog {
       next = .now.addingTimeInterval(Self.defaultRefreshInterval(forPostAge: Date.now.timeIntervalSince(post.publishedAt)))
     } else {
       try Self.registerOwner(post)
-      let history: PostServer.History = try await PostServer.observe(
-        postID: post.id, remoteID: post.remotePostID, publishedAt: post.publishedAt, account: PublishingAccountSnapshot(account),
-        schedule: refreshes, sixHourly: true, expectedPrice: price)
-      next = history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) ?? .now.addingTimeInterval(Self.scheduledInterval)
+      if post.platform == .medium {
+        guard consent, let publicationKey = post.mediumMetadata?.publicationKey else {
+          throw PostServer.Failure(status: 400, message: "Confirm pricing and consent to start Medium public tracking.")
+        }
+        let history: PostServer.History = try await PostServer.observe(
+          postID: post.id, remoteID: post.remotePostID, publishedAt: post.publishedAt,
+          account: PublishingAccountSnapshot(account), schedule: refreshes, sixHourly: true,
+          expectedPrice: price, publicationKey: publicationKey, consent: true)
+        next = history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) ?? .now.addingTimeInterval(Self.scheduledInterval)
+      } else {
+        let history: PostServer.History = try await PostServer.observe(
+          postID: post.id, remoteID: post.remotePostID, publishedAt: post.publishedAt, account: PublishingAccountSnapshot(account),
+          schedule: refreshes, sixHourly: true, expectedPrice: price)
+        next = history.nextRefreshAt.map(Date.init(timeIntervalSince1970:)) ?? .now.addingTimeInterval(Self.scheduledInterval)
+      }
     }
     guard post.modelContext === context, !post.isDeleted, post.accountID == account.id else { return }
     post.trackingPausedByUser = false
     post.nextRefreshAt = next
+    if post.platform == .medium, var meta = post.mediumMetadata {
+      meta.delayedNotice = nil
+      post.mediumMetadata = meta
+    }
     try context.save()
   }
 
@@ -328,8 +440,14 @@ import SwiftData
       platform: .tiktok, handle: "@finetext", displayName: "FineText", accountKind: "Creator",
       publishingPermission: .exportOnly, analyticsPermission: .pending, refreshPolicy: .off, isSimulated: true
     )
+    let mediumAccount = PublishingAccount(
+      platform: .medium, handle: "@alexwrites", displayName: "Alex Chen", alias: "Engineering Blog",
+      accountKind: "Author", remoteAccountID: "demo_medium_author_1",
+      grantedScopes: ["basicProfile", "publishPost"],
+      publishingPermission: .direct, analyticsPermission: .noAccess, refreshPolicy: .off, isSimulated: true
+    )
 
-    let allAccounts = [xAccount, personalX, threadsAccount, instagramAccount, facebookAccount, linkedinAccount, youtubeAccount, tiktokAccount]
+    let allAccounts = [xAccount, personalX, threadsAccount, instagramAccount, facebookAccount, linkedinAccount, youtubeAccount, tiktokAccount, mediumAccount]
     allAccounts.forEach { context.insert($0) }
 
     // Seed illustrative PublishedPosts across X (short vs long openings for Insights), LinkedIn, Instagram, YouTube
@@ -496,6 +614,117 @@ import SwiftData
         )
       )
     }
+
+    // Medium demo stories: (1) hybrid mixed-timestamp manual Views/Reads + automatic Claps/Responses,
+    // (2) complete same-observation manual snapshot, (3) Medium draft story (manual-only).
+    let mediumHybrid = PublishedPost(
+      platform: .medium,
+      accountID: mediumAccount.id,
+      accountHandle: mediumAccount.handle,
+      workflowName: "Multilingual Launch",
+      workflowVersionNumber: 2,
+      translationTiming: .none,
+      languageCode: "en",
+      mediaKindRaw: "text",
+      title: "How We Built Reusable AI Writing Flows",
+      caption: "# How We Built Reusable AI Writing Flows\n\nTurning one draft into localized posts across social channels and long-form stories without losing factual accuracy.",
+      publishedURL: "https://medium.com/@alexwrites/how-we-built-reusable-ai-writing-flows-a1b2c3d4e5f6",
+      remotePostID: "demo_medium_a1b2c3d4e5f6",
+      publishedAt: now.addingTimeInterval(-4 * 86400),
+      analyticsState: .active
+    )
+    mediumHybrid.trackingPausedByUser = false
+    mediumHybrid.lastRefreshSucceededAt = now.addingTimeInterval(-1200)
+    mediumHybrid.nextRefreshAt = now.addingTimeInterval(6 * 3600)
+    context.insert(mediumHybrid)
+    mediumHybrid.mediumMetadata = PublishedPost.MediumMetadata(
+      publicationKey: UUID().uuidString,
+      publishStatus: "public",
+      delayedNotice: nil
+    )
+    let m1 = MetricSnapshot(
+      postID: mediumHybrid.id,
+      capturedAt: mediumHybrid.publishedAt.addingTimeInterval(24 * 3600),
+      hoursSincePublish: 24,
+      metrics: [.views: 420, .reads: 189]
+    )
+    m1.manualEntryID = m1.id
+    let a1 = MetricSnapshot(
+      postID: mediumHybrid.id,
+      capturedAt: mediumHybrid.publishedAt.addingTimeInterval(48 * 3600),
+      hoursSincePublish: 48,
+      metrics: [.claps: 96, .comments: 6]
+    )
+    let m2 = MetricSnapshot(
+      postID: mediumHybrid.id,
+      capturedAt: mediumHybrid.publishedAt.addingTimeInterval(72 * 3600),
+      hoursSincePublish: 72,
+      metrics: [.views: 1280, .reads: 576]
+    )
+    m2.manualEntryID = m2.id
+    let a2 = MetricSnapshot(
+      postID: mediumHybrid.id,
+      capturedAt: mediumHybrid.publishedAt.addingTimeInterval(90 * 3600),
+      hoursSincePublish: 90,
+      metrics: [.claps: 284, .comments: 14]
+    )
+    mediumHybrid.snapshots.append(contentsOf: [m1, a1, m2, a2])
+
+    let mediumComplete = PublishedPost(
+      platform: .medium,
+      accountID: mediumAccount.id,
+      accountHandle: mediumAccount.handle,
+      workflowName: "Editorial Essay",
+      workflowVersionNumber: 1,
+      translationTiming: .none,
+      languageCode: "en",
+      mediaKindRaw: "text",
+      title: "Local-First Publishing Receipts Explained",
+      caption: "# Local-First Publishing Receipts Explained\n\nWhy durable pre-submission receipts and idempotency keys stop duplicate social posts when Wi-Fi drops.",
+      publishedURL: "https://medium.com/@alexwrites/local-first-publishing-receipts-explained-f6e5d4c3b2a1",
+      remotePostID: "demo_medium_f6e5d4c3b2a1",
+      publishedAt: now.addingTimeInterval(-6 * 86400),
+      analyticsState: .unavailable
+    )
+    mediumComplete.trackingPausedByUser = true
+    context.insert(mediumComplete)
+    mediumComplete.mediumMetadata = PublishedPost.MediumMetadata(
+      publicationKey: UUID().uuidString,
+      publishStatus: "public",
+      delayedNotice: nil
+    )
+    let mc1 = MetricSnapshot(
+      postID: mediumComplete.id,
+      capturedAt: mediumComplete.publishedAt.addingTimeInterval(48 * 3600),
+      hoursSincePublish: 48,
+      metrics: [.views: 840, .reads: 378, .claps: 142, .comments: 11]
+    )
+    mc1.manualEntryID = mc1.id
+    mediumComplete.snapshots.append(mc1)
+
+    let mediumDraft = PublishedPost(
+      platform: .medium,
+      accountID: mediumAccount.id,
+      accountHandle: mediumAccount.handle,
+      workflowName: "Editorial Essay",
+      workflowVersionNumber: 1,
+      translationTiming: .none,
+      languageCode: "en",
+      mediaKindRaw: "text",
+      title: "Notes on Swift 6 Concurrency in Desktop Apps",
+      caption: "# Notes on Swift 6 Concurrency in Desktop Apps\n\nA working draft pushed to Medium for final proofreading before publishing.",
+      publishedURL: "https://medium.com/@alexwrites/notes-on-swift-6-concurrency-112233445566",
+      remotePostID: "demo_medium_112233445566",
+      publishedAt: now.addingTimeInterval(-1 * 86400),
+      analyticsState: .unavailable
+    )
+    mediumDraft.trackingPausedByUser = true
+    context.insert(mediumDraft)
+    mediumDraft.mediumMetadata = PublishedPost.MediumMetadata(
+      publicationKey: UUID().uuidString,
+      publishStatus: "draft",
+      delayedNotice: nil
+    )
 
     try? context.save()
   }

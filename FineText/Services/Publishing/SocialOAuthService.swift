@@ -93,6 +93,24 @@ enum SocialOAuthService {
                         renewing: PublishingAccount? = nil, grantPublishing: Bool = true,
                         grantAnalytics: Bool = true) async throws -> OAuthAuthorizationResult {
     guard platform != .custom else { throw SocialOAuthError.providerError("Custom platforms use manual posting.") }
+    if platform == .flowcyBlog {
+      #if canImport(RxAuthSwift)
+      let flowcy = FlowcyAccount.shared
+      guard flowcy.isSignedIn, let user = flowcy.user else { throw FlowcyError.signedOut }
+      // The admin endpoint verifies the live role, including on renewal.
+      _ = try await flowcy.blogPage(offset: 0)
+      guard flowcy.user?.id == user.id else { throw FlowcyError.signedOut }
+      let result = OAuthAuthorizationResult(platform: platform, remoteAccountID: user.id,
+        handle: user.email ?? user.name ?? user.id, displayName: user.name ?? "Flowcy Blog",
+        accountKind: "RxLab admin", grantedScopes: ["blog"],
+        publishingPermission: grantPublishing ? .direct : .missingPermission,
+        analyticsPermission: grantAnalytics ? .active : .noAccess)
+      try result.validateIdentity(in: accounts, renewing: renewing)
+      return result
+      #else
+      throw SocialOAuthError.providerError("Sign in with RxLab in FineText.")
+      #endif
+    }
     let start: Start = try await PostServer.request([
       "action": "beginOAuth", "platform": platform.rawValue, "grantPublishing": grantPublishing,
       "grantAnalytics": !platform.isEmail && grantAnalytics
@@ -130,7 +148,7 @@ enum SocialOAuthService {
 
   @MainActor
   static func disconnect(_ account: PublishingAccount) async throws {
-    guard !account.isSimulated else { return }
+    guard !account.isSimulated, account.platform != .flowcyBlog else { return }
     struct Receipt: Decodable { let disconnected: Bool }
     let _: Receipt = try await PostServer.request(["action": "disconnect", "platform": account.platform.rawValue,
                                                    "accountID": account.remoteAccountID])

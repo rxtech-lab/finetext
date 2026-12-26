@@ -48,14 +48,28 @@ final class MobileWorkspaceTests: XCTestCase {
   }
 
   func testBlogComposer() throws {
-    try launch(["-AppleLanguages", "(en)"])
-    open("blog")
-    let post = app.buttons["Inside the Flowcy workspace"].firstMatch
-    XCTAssertTrue(post.waitForExistence(timeout: 8))
-    XCTAssertTrue(app.staticTexts["Finish rate"].exists)
-    capture("Blog dashboard")
+    try launch(["-AppleLanguages", "(en)", "-FineTextBlogPreview"])
+    XCTAssertFalse(element("section.blog").exists)
+    open("accounts")
+    XCTAssertTrue(element("account.flowcyBlog").waitForExistence(timeout: 5))
+    if !element("account.flowcyBlog").isHittable { app.swipeUp() }
+    capture("Blog account")
+    open("published")
+    let receipt = element("published.post.demo_blog")
+    XCTAssertTrue(receipt.waitForExistence(timeout: 5))
+    receipt.tap()
+    XCTAssertTrue(app.staticTexts["Reads"].firstMatch.waitForExistence(timeout: 5))
+    capture("Blog metrics")
+    if !isPad { app.navigationBars.buttons.firstMatch.tap() }
+    open("composer")
+    let post = element("post.flowcyBlog")
+    XCTAssertTrue(post.waitForExistence(timeout: 5))
     post.tap()
-    XCTAssertTrue(app.navigationBars["Edit Blog Post"].waitForExistence(timeout: 5))
+    let options = element("blog.options")
+    XCTAssertTrue(options.waitForExistence(timeout: 5))
+    capture("Blog composition")
+    options.tap()
+    XCTAssertTrue(app.navigationBars["Compose Blog Post"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.textFields["Title"].exists)
     capture("Blog editor")
     app.buttons["Media"].firstMatch.tap()
@@ -187,7 +201,7 @@ final class MobileWorkspaceTests: XCTestCase {
     let total = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '1,234' OR value CONTAINS '1,234'"))
     XCTAssertTrue(total.firstMatch.waitForExistence(timeout: 5))
     capture("Browser post tracking")
-    app.navigationBars.buttons.firstMatch.tap()
+    if !isPad { app.navigationBars.buttons.firstMatch.tap() }
     open("composer")
     element("post.x").tap()
     XCTAssertTrue(element("composer.published").waitForExistence(timeout: 5))

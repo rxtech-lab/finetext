@@ -259,7 +259,8 @@ private struct PublishedLinkForm: View {
 
   private var platform: PublishingPlatform { composition.platform }
   private var eligible: [PublishingAccount] {
-    accounts.filter {
+    guard platform != .medium else { return [] }
+    return accounts.filter {
       $0.platform == platform && $0.analyticsPermission.canCollectAnalytics &&
         (!$0.isSimulated || FineTextSession.current == .demo)
     }
@@ -324,6 +325,8 @@ private struct PublishedLinkForm: View {
           } else {
             Text("Each refresh uses FineText points. Adding the link is free.")
           }
+        } else if platform == .medium {
+          Text("Log Views, Reads, Claps, and Responses free in Published. Automatic tracking requires a verified public Medium publication.")
         } else {
           let metric = (MetricKey.nativeKeys(for: platform).first ?? .views).displayName.lowercased()
           Text(eligible.isEmpty
@@ -376,7 +379,15 @@ struct AudienceMenu: View {
   @Binding var action: AudienceAction?
 
   var body: some View {
-    if let metric = post.audienceMetric {
+    if post.platform == .medium {
+      Button("Log Stats (Free)…", systemImage: "plus.circle") { action = AudienceAction(post: post) }
+        .accessibilityIdentifier("published.record")
+      if !post.manualCounts.isEmpty {
+        Button("Edit Stats…", systemImage: "pencil.line") { action = AudienceAction(post: post, editing: true) }
+          .accessibilityIdentifier("published.editCount")
+      }
+      Divider()
+    } else if let metric = post.audienceMetric {
       Button("Record \(metric.displayName)…", systemImage: "plus.circle") { action = AudienceAction(post: post) }
         .accessibilityIdentifier("published.record")
       if !post.manualCounts.isEmpty {
@@ -396,6 +407,10 @@ struct RecordAudienceSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var selectedID: UUID?
   @State private var count = ""
+  @State private var mediumViews = ""
+  @State private var mediumReads = ""
+  @State private var mediumClaps = ""
+  @State private var mediumResponses = ""
   @State private var failure: String?
   @State private var saving = false
   @State private var requestID = UUID()
@@ -404,13 +419,21 @@ struct RecordAudienceSheet: View {
   init(action: AudienceAction, onSave: @escaping () -> Void) {
     self.action = action
     self.onSave = onSave
-    if action.editing, let first = action.post.manualCounts.first, let metric = action.post.audienceMetric {
+    if action.editing, let first = action.post.manualCounts.first {
       _selectedID = State(initialValue: first.id)
-      _count = State(initialValue: first.value(for: metric).map(String.init) ?? "")
+      if action.post.platform == .medium {
+        _mediumViews = State(initialValue: first.value(for: .views).map(String.init) ?? "")
+        _mediumReads = State(initialValue: first.value(for: .reads).map(String.init) ?? "")
+        _mediumClaps = State(initialValue: first.value(for: .claps).map(String.init) ?? "")
+        _mediumResponses = State(initialValue: first.value(for: .comments).map(String.init) ?? "")
+      } else if let metric = action.post.audienceMetric {
+        _count = State(initialValue: first.value(for: metric).map(String.init) ?? "")
+      }
     }
   }
 
   private var post: PublishedPost { action.post }
+  private var isMedium: Bool { post.platform == .medium }
   private var metric: MetricKey { post.audienceMetric ?? .views }
   private var selected: MetricSnapshot? {
     post.snapshots.first { $0.id == selectedID && post.canEditCount($0) }
@@ -420,37 +443,116 @@ struct RecordAudienceSheet: View {
     return number
   }
 
+  private var parsedMediumMetrics: (metrics: [MetricKey: Int], hasInvalidInput: Bool) {
+    let fields: [(MetricKey, String)] = [
+      (.views, mediumViews),
+      (.reads, mediumReads),
+      (.claps, mediumClaps),
+      (.comments, mediumResponses),
+    ]
+    var result: [MetricKey: Int] = [:]
+    for (key, raw) in fields {
+      let trimmed = raw.trimmed
+      if trimmed.isEmpty { continue }
+      guard let parsed = Int(trimmed), PublishedPost.audienceRange.contains(parsed) else {
+        return ([:], true)
+      }
+      result[key] = parsed
+    }
+    return (result, false)
+  }
+
+  private var selectedMediumMetrics: [MetricKey: Int] {
+    guard let selected else { return [:] }
+    var result: [MetricKey: Int] = [:]
+    for key in MediumStatsResolver.supportedKeys {
+      if let v = selected.value(for: key) { result[key] = v }
+    }
+    return result
+  }
+
+  private var canSave: Bool {
+    if isMedium {
+      let parsed = parsedMediumMetrics
+      guard !parsed.hasInvalidInput, !parsed.metrics.isEmpty else { return false }
+      if action.editing {
+        return selected != nil && parsed.metrics != selectedMediumMetrics
+      }
+      return true
+    }
+    return value != nil && (!action.editing || (selected != nil && value != selected?.value(for: metric)))
+  }
+
+  private func mediumSummary(for entry: MetricSnapshot) -> String {
+    let parts = MediumStatsResolver.supportedKeys.compactMap { key -> String? in
+      guard let val = entry.value(for: key) else { return nil }
+      return "\(val.formatted()) \(key.displayName(for: .medium).lowercased())"
+    }
+    return "\(entry.capturedAt.formatted(date: .abbreviated, time: .standard)) · \(parts.joined(separator: ", "))"
+  }
+
+  private func loadMediumFields(from entry: MetricSnapshot?) {
+    mediumViews = entry?.value(for: .views).map(String.init) ?? ""
+    mediumReads = entry?.value(for: .reads).map(String.init) ?? ""
+    mediumClaps = entry?.value(for: .claps).map(String.init) ?? ""
+    mediumResponses = entry?.value(for: .comments).map(String.init) ?? ""
+  }
+
   var body: some View {
     NavigationStack {
       Form {
         Section {
           Label(post.platform.displayName, systemImage: post.platform.symbolName).font(.headline)
           Text(post.title.isEmpty ? post.caption : post.title).lineLimit(2)
+          if isMedium {
+            Link(destination: MediumPublishingConnector.statsURL) {
+              Label("Open Medium Stats", systemImage: "arrow.up.right.square")
+            }
+          }
         }
         Section {
           if action.editing {
             Picker("Recorded", selection: $selectedID) {
               ForEach(post.manualCounts) { entry in
-                Text("\(entry.capturedAt.formatted(date: .abbreviated, time: .standard)) · \(entry.formattedValue(for: metric))")
-                  .tag(Optional(entry.id))
+                if isMedium {
+                  Text(mediumSummary(for: entry)).tag(Optional(entry.id))
+                } else {
+                  Text("\(entry.capturedAt.formatted(date: .abbreviated, time: .standard)) · \(entry.formattedValue(for: metric))")
+                    .tag(Optional(entry.id))
+                }
               }
             }
             .accessibilityIdentifier("published.entry")
             .sensoryFeedback(.selection, trigger: selectedID)
           }
-          LabeledContent(metric.displayName) {
-            TextField(metric.displayName, text: $count, prompt: Text("Total"))
-              .labelsHidden()
-              .multilineTextAlignment(.trailing)
-              .monospacedDigit()
-              .focused($focused)
-              .accessibilityIdentifier("published.count")
-              #if os(iOS)
-              .keyboardType(.numberPad)
-              #endif
+          if isMedium {
+            mediumNumberField("Views", text: $mediumViews, focused: true)
+            mediumNumberField("Reads", text: $mediumReads)
+            mediumNumberField("Claps", text: $mediumClaps)
+            mediumNumberField("Responses", text: $mediumResponses)
+          } else {
+            LabeledContent(metric.displayName) {
+              TextField(metric.displayName, text: $count, prompt: Text("Total"))
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .focused($focused)
+                .accessibilityIdentifier("published.count")
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
+            }
           }
         } footer: {
-          if !count.isEmpty && value == nil {
+          if isMedium {
+            if parsedMediumMetrics.hasInvalidInput {
+              Text("Enter valid whole numbers of zero or more.").foregroundStyle(.red)
+            } else if action.editing {
+              Text("Leave blank fields empty to omit them (blank is never saved as 0). The original date and time stay the same.")
+            } else {
+              Text("Enter any combination of Views, Reads, Claps, and Responses from Medium Stats. Blank fields stay unmeasured (—). Manual entries are free.")
+            }
+          } else if !count.isEmpty && value == nil {
             Text("Enter a valid whole number of zero or more.").foregroundStyle(.red)
           } else if action.editing {
             Text("Only this manual entry will change. Its date and time will stay the same.")
@@ -461,58 +563,115 @@ struct RecordAudienceSheet: View {
       }
       .formStyle(.grouped)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .navigationTitle("\(action.editing ? "Edit" : "Record") \(metric.displayName)")
+      .navigationTitle(isMedium ? (action.editing ? "Edit Medium Stats" : "Log Medium Stats") : "\(action.editing ? "Edit" : "Record") \(metric.displayName)")
       #if os(iOS)
       .navigationBarTitleDisplayMode(.inline)
       #endif
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save") { save() }
-            .disabled(value == nil || (action.editing && (selected == nil || value == selected?.value(for: metric))))
+          Button(isMedium && !action.editing ? "Save Snapshot (Free)" : "Save") { save() }
+            .disabled(!canSave)
         }
       }
     }
     #if os(macOS)
-    .frame(width: 480, height: action.editing ? 335 : 290)
+    .frame(width: 480, height: isMedium ? (action.editing ? 470 : 420) : (action.editing ? 335 : 290))
     #endif
     .onAppear { focused = true }
     .onChange(of: selectedID) {
-      if let previous = selected?.value(for: metric) { count = String(previous) }
+      if isMedium {
+        loadMediumFields(from: selected)
+      } else if let previous = selected?.value(for: metric) {
+        count = String(previous)
+      }
     }
     .onChange(of: count) { requestID = UUID() }
+    .onChange(of: mediumViews) { requestID = UUID() }
+    .onChange(of: mediumReads) { requestID = UUID() }
+    .onChange(of: mediumClaps) { requestID = UUID() }
+    .onChange(of: mediumResponses) { requestID = UUID() }
     .disabled(saving)
     .interactiveDismissDisabled(saving)
     .overlay { if saving { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
     .sensoryFeedback(.error, trigger: failure) { _, new in new != nil }
-    .alert("Couldn’t save the count", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+    .alert("Couldn’t save the stats", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
       Button("OK") {}
     } message: { Text(failure ?? "") }
   }
 
+  private func mediumNumberField(_ label: String, text: Binding<String>, focused isFirst: Bool = false) -> some View {
+    LabeledContent(label) {
+      let field = TextField(label, text: text, prompt: Text("Leave blank if unknown"))
+        .labelsHidden()
+        .multilineTextAlignment(.trailing)
+        .monospacedDigit()
+        .accessibilityIdentifier("published.medium.\(label.lowercased())")
+      #if os(iOS)
+      if isFirst {
+        field.focused($focused).keyboardType(.numberPad)
+      } else {
+        field.keyboardType(.numberPad)
+      }
+      #else
+      if isFirst {
+        field.focused($focused)
+      } else {
+        field
+      }
+      #endif
+    }
+  }
+
   private func save() {
     let original = selected
-    guard !saving, let value, !action.editing || original != nil else { return }
+    guard !saving, canSave, !action.editing || original != nil else { return }
     saving = true
     Task {
       defer { saving = false }
       do {
         var capture = Date.now
         var entryID = original?.manualEntryID ?? requestID
-        if FineTextSession.current == .normal {
-          try PerformanceTrackingService.registerOwner(post)
-          let observation: PostServer.Observation
-          if let original, let previous = original.value(for: metric) {
-            observation = try await PostServer.correctCount(postID: post.id, platform: post.platform,
-              entryID: original.manualEntryID, capturedAt: original.capturedAt, previous: previous, value: value)
-          } else {
-            observation = try await PostServer.record(postID: post.id, platform: post.platform, value: value, key: requestID)
+        var obsID = original?.id
+        if isMedium {
+          let metrics = parsedMediumMetrics.metrics
+          if FineTextSession.current == .normal {
+            try PerformanceTrackingService.registerOwner(post)
+            let observation: PostServer.Observation
+            if let original {
+              observation = try await PostServer.correctMetrics(
+                postID: post.id, platform: .medium, entryID: original.manualEntryID,
+                capturedAt: original.capturedAt, previous: selectedMediumMetrics, metrics: metrics
+              )
+            } else {
+              observation = try await PostServer.recordMetrics(
+                postID: post.id, platform: .medium, metrics: metrics, key: requestID
+              )
+            }
+            capture = Date(timeIntervalSince1970: observation.capturedAt)
+            entryID = observation.manualEntryID ?? entryID
+            obsID = observation.observationID ?? obsID
           }
-          capture = Date(timeIntervalSince1970: observation.capturedAt)
-          entryID = observation.manualEntryID ?? entryID
+          try PublishingService(context: context).recordMetrics(
+            metrics, for: post, capturedAt: capture, entryID: entryID, observationID: obsID, correcting: original
+          )
+        } else if let value {
+          if FineTextSession.current == .normal && post.platform != .flowcyBlog {
+            try PerformanceTrackingService.registerOwner(post)
+            let observation: PostServer.Observation
+            if let original, let previous = original.value(for: metric) {
+              observation = try await PostServer.correctCount(postID: post.id, platform: post.platform,
+                entryID: original.manualEntryID, capturedAt: original.capturedAt, previous: previous, value: value)
+            } else {
+              observation = try await PostServer.record(postID: post.id, platform: post.platform, value: value, key: requestID)
+            }
+            capture = Date(timeIntervalSince1970: observation.capturedAt)
+            entryID = observation.manualEntryID ?? entryID
+            obsID = observation.observationID ?? obsID
+          }
+          try PublishingService(context: context).recordAudience(value, for: post, capturedAt: capture,
+            entryID: entryID, correcting: original)
         }
-        try PublishingService(context: context).recordAudience(value, for: post, capturedAt: capture,
-          entryID: entryID, correcting: original)
         studio.writeReports(for: [post])
         dismiss()
         onSave()

@@ -2846,13 +2846,13 @@ actor SendCounter {
       let liveAccounts = try StudioPersistence.accounts(in: context, session: .normal)
       let livePosts = try StudioPersistence.posts(in: context, session: .normal)
       let demoPosts = try StudioPersistence.posts(in: context, session: session)
-      precondition(liveAccounts.isEmpty && livePosts.isEmpty && demoPosts.count == 17)
-      precondition(accounts.count == 8 && accounts.allSatisfy(\.isSimulated))
+      precondition(liveAccounts.isEmpty && livePosts.isEmpty && demoPosts.count == 20)
+      precondition(accounts.count == 9 && accounts.allSatisfy(\.isSimulated))
       precondition(flows.count == 5 && flows.allSatisfy(\.isStarter))
       precondition(drafts.count == 1 && drafts[0].id != originalID && compositions.count == 3)
-      precondition(demoPosts.filter { $0.draftID == drafts[0].id }.count == 3)
+      precondition(demoPosts.filter { $0.draftID == drafts[0].id }.count == 4)
       let overview = try ReportSubject.draft(drafts[0].id).saved(in: context)
-      precondition(overview?.comparablePostCount == 2 && overview?.excludedPostCount == 1)
+      precondition(overview?.comparablePostCount == 3 && overview?.excludedPostCount == 1)
       context.delete(accounts[0])
       try context.save()
     }
@@ -3290,6 +3290,7 @@ actor SendCounter {
     try await verifyTrackingAccountChange(in: tempDir)
     try await verifyPublishedLinks(in: tempDir)
     try await LinkedInPublishingTests.run(in: tempDir)
+    try await MediumPublishingTests.run(in: tempDir)
     try await verifyEmailStepAndOAuth(in: tempDir)
     try await verifyRewritePresets()
     try await verifyAgentPlatforms(in: tempDir)
@@ -3502,14 +3503,67 @@ actor SendCounter {
     let resumeCount = await fsTransport.resumeCalls
     precondition(statusCount == 1 && resumeCount == 1, "Existing jobs must resume without starting another generation")
 
-    // 7. All 9 Publishing & Email Connectors + YouTube image-only blocker + Publishing Reliability (success/rejection/ambiguous/auth-expiry)
+    // 7. All 11 Publishing & Email Connectors + YouTube image-only blocker + Publishing Reliability (success/rejection/ambiguous/auth-expiry)
     let pubService = PublishingService(context: context, registry: .live, mediaDirectory: mediaDir)
-    precondition(PublishingPlatform.socialPlatforms.count == 7)
+    precondition(PublishingPlatform.socialPlatforms.count == 9)
     precondition(PublishingPlatform.emailPlatforms == [.gmail, .outlook])
-    precondition(PublishingPlatform.connectedPlatforms.count == 9 && pubService.registry.connector(for: .custom) == nil)
+    precondition(PublishingPlatform.connectedPlatforms.count == 11 && pubService.registry.connector(for: .custom) == nil)
     for platform in PublishingPlatform.connectedPlatforms {
       let connector = pubService.registry.connector(for: platform)
       precondition(connector?.platform == platform)
+    }
+
+    do {
+      let steps = WorkflowGraphBuilder.addingComposePosts(to: [
+        WorkflowStepDefinition(kind: .originalText),
+        WorkflowStepDefinition(kind: .rewrite, branchPlatform: .flowcyBlog, presetID: "blog")
+      ])
+      precondition(steps.contains { $0.kind == .composePost && $0.branchPlatform == .flowcyBlog })
+      let account = PublishingAccount(platform: .flowcyBlog, handle: "demo", displayName: "Demo", isSimulated: true)
+      let blog = PlatformComposition(draftID: UUID(), platform: .flowcyBlog, title: "A release", caption: "# News")
+      blog.accountID = account.id
+      context.insert(account)
+      context.insert(blog)
+      var document = blog.blogDocument
+      document.translations.append(BlogTranslation(locale: "zh-HK", title: "更新", markdown: "## 最新消息"))
+      try blog.applyBlog(document)
+      precondition(blog.blogDocument == document && document.valid)
+      precondition(pubService.validate(composition: blog, mediaAssets: [], account: nil).contains { $0.severity == .blocker })
+      let imageStep = WorkflowStepDefinition(kind: .generateImage, branchPlatform: .flowcyBlog)
+      let videoStep = WorkflowStepDefinition(kind: .generateVideo, branchPlatform: .flowcyBlog)
+      let card = WorkflowGraphBuilder.destinations(for: .flowcyBlog, in: steps)[0]
+      let plan = PostPlan(platform: .flowcyBlog, destination: card, content: PostContent(), steps: [imageStep, videoStep])
+      precondition(plan.automaticMedia.map(\.id) == [imageStep.id, videoStep.id])
+      let cover = MediaAsset(kind: .image, title: "Cover", relativeFilePath: "cover.png", mimeType: "image/png", source: .imported)
+      let movie = MediaAsset(kind: .video, title: "Clip", relativeFilePath: "clip.mp4", mimeType: "video/mp4", source: .imported)
+      let inline = MediaAsset(kind: .image, title: "Inline", relativeFilePath: "inline.png", mimeType: "image/png", source: .imported)
+      var withMedia = document
+      try await withMedia.attach([cover, movie, inline].map { MediaAssetSnapshot($0, directory: mediaDir) }) { url, _ in
+        "/api/v1/blog/media/" + url.lastPathComponent
+      }
+      precondition(withMedia.cover == "/api/v1/blog/media/cover.png" && withMedia.video == "/api/v1/blog/media/clip.mp4")
+      precondition(withMedia.translations.allSatisfy { $0.markdown.hasSuffix("![Image](/api/v1/blog/media/inline.png)") })
+      let hash = blog.contentHash
+      let result = try await pubService.publish(composition: blog, mediaAssets: [], account: account,
+        workflowName: "Blog", workflowVersionNumber: 1, storageHealth: .persistent)
+      guard let receipt = result.post else { preconditionFailure("Blog receipt missing") }
+      precondition(blog.contentHash == hash && blog.isLockedAfterPublish)
+      let metrics = await PerformanceTrackingService(context: context).refresh(post: receipt, account: account, manual: true)
+      precondition(metrics?.value(for: .reads) == 1240 && metrics?.value(for: .likes) == 82 &&
+        metrics?.value(for: .averageStaySeconds) == 96 && metrics?.value(for: .finishPercent) == 74)
+      var update = blog.blogDocument
+      update.translations[1].title = "新版本"
+      try blog.applyBlog(update)
+      precondition(blog.contentHash != hash && !blog.isLockedAfterPublish)
+      let updated = try await pubService.publish(composition: blog, mediaAssets: [], account: account,
+        workflowName: "Blog", workflowVersionNumber: 1, storageHealth: .persistent)
+      precondition(updated.post?.id == receipt.id && receipt.latestSnapshot != nil)
+      for attempt in pubService.fetchAttempts(for: blog.id) { context.delete(attempt) }
+      context.delete(receipt)
+      context.delete(blog)
+      context.delete(account)
+      try context.save()
+      print("PASS: Flowcy Blog workflow, multilingual publish, analytics and update")
     }
 
     // Short X shares need no account and keep the whole caption in one query value.

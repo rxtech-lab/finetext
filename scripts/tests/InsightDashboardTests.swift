@@ -9,7 +9,7 @@ extension StudioWorkflowTests {
     let audience = data.run(InsightQuery(.audience), scope: scope)
     precondition(audience.postCount == posts.count { !$0.platform.isEmail } && audience.measuredCount < audience.postCount)
     let platforms = data.run(InsightQuery(.audience, group: .platform), scope: scope)
-    precondition(Set(platforms.items.map(\.label)) == ["X", "YouTube"], "Unmeasured platforms are left out, not shown as zero")
+    precondition(Set(platforms.items.map(\.label)) == ["X", "YouTube", "Medium"], "Unmeasured platforms are left out, not shown as zero")
     precondition(platforms.items.compactMap { $0.values[0] }.reduce(0, +) == audience.value)
     precondition(platforms.items.map { $0.values[0]! } == platforms.items.map { $0.values[0]! }.sorted(by: >))
     var filtered = scope
