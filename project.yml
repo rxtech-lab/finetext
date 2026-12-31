@@ -18,6 +18,10 @@ packages:
   RxAgentSDK:
     url: https://github.com/rxtech-lab/RxAgentSDK
     revision: 024f6a92cb1b46de332ac8c59a76ac9f92ca1325
+  # Keep RxAgentSDK's transitive build plugin at the revision approved in scripts/ci/xcodebuild.py.
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    exactVersion: 1.99.6
   RxVideoEditor:
     url: https://github.com/rxtech-lab/RxVideoEditor
     exactVersion: 0.1.0

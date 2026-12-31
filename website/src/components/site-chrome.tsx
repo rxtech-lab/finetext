@@ -13,7 +13,7 @@ function Brand({ locale }: { locale: Locale }) {
   </Link>;
 }
 
-type Page = "home" | "playground" | "tutorials";
+type Page = "home" | "tutorials";
 
 export function SiteHeader({ locale, active }: { locale: Locale; active: Page }) {
   const t = messages[locale];
@@ -23,7 +23,6 @@ export function SiteHeader({ locale, active }: { locale: Locale; active: Page })
       <Brand locale={locale} />
       <nav aria-label="FineText">
         <Link className="nav-feature" href={active === "home" ? "#features" : `/${locale}#features`}>{t.featuresLink}</Link>
-        <Link href={`/${locale}/playground`} aria-current={active === "playground" ? "page" : undefined}>{t.playground}</Link>
         <Link href={`/${locale}/tutorials`} aria-current={active === "tutorials" ? "page" : undefined}>{tutorialUI(locale).nav}</Link>
       </nav>
       <LanguagePicker

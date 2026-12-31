@@ -183,3 +183,10 @@ export function buildPresetCatalog(directory = presetsDirectory): PresetCatalog 
   const version = createHash("sha256").update(JSON.stringify(items)).digest("hex").slice(0, 16);
   return { schemaVersion: PRESET_SCHEMA_VERSION, version, items };
 }
+
+/** The published presets plus the ones that only the website's rewriter offers. */
+export function buildWebPresetCatalog(): PresetCatalog {
+  const shared = buildPresetCatalog();
+  const web = buildPresetCatalog(path.join(process.cwd(), "presets-web"));
+  return { schemaVersion: PRESET_SCHEMA_VERSION, version: `${web.version}-${shared.version}`, items: [...web.items, ...shared.items] };
+}

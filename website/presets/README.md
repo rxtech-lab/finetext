@@ -2,6 +2,8 @@
 
 Every rewrite preset in the FineText app's **Add Platform** menu is a Markdown file in this directory. The website serves them as one JSON catalog at `/api/presets`, built during deployment. The app checks for a new catalog every 4 hours. It caches the last good copy for offline use, and a bundled copy covers the first launch.
 
+Presets that only the website's rewriter offers, such as **Talk like a native**, live in `website/presets-web` in the same format. They are left out of `/api/presets` and the app.
+
 ## Menus
 
 A directory is a menu, and menus can nest to any depth (submenu, sub-submenu, and so on). An optional `_menu.md` sets the menu's title, symbol and position:
@@ -90,5 +92,5 @@ An unknown variable, an unknown filter or a syntax error fails `bun run test` an
 
 1. Edit the files here.
 2. Run `bun run test`.
-3. Run `bun run presets:export` to refresh the copy bundled with the app (`FineText/Resources/presets.json`). The tests fail if it is stale.
+3. Run `bun run presets:export` to refresh the copies bundled with the app (`FineText/Resources/presets.json`) and the website's rewriter (`website/src/lib/rewrite/presets.json`). The tests fail if either is stale.
 4. Deploy the website. Apps pick up the new catalog within 4 hours, or right away with **Settings → General → Presets → Update Now**.

@@ -10,6 +10,9 @@ import { Icon } from "@/components/icon";
 import { HeroDownload } from "@/components/hero-download";
 import { ModelChips } from "@/components/model-chips";
 import { FeatureStory } from "@/components/feature-story";
+import { Rewriter } from "@/components/rewrite/rewriter";
+import { rewriteMessages } from "@/components/rewrite/messages";
+import { DEFAULT_PRESET, presetGroups } from "@/lib/rewrite/presets";
 import { tutorialsFor, tutorialUI } from "@/lib/tutorials";
 import "./home.css";
 
@@ -62,12 +65,11 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
           <h1><span>{lead}</span>{" "}<em>{payoff}</em></h1>
           <p className="hero-description">{t.description}</p>
           <HeroDownload
-            locale={locale}
             initialRelease={release}
             text={{
               download: t.download,
               github: t.github,
-              tryPlayground: t.tryPlayground,
+              tryOnline: t.tryOnline,
               requirements: t.requirements,
               releaseNotes: t.releaseNotes,
               unavailable: t.unavailable,
@@ -116,5 +118,6 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
       </section>
     </main>
     <SiteFooter locale={locale} />
+    <Rewriter locale={locale} groups={presetGroups(locale)} initialPreset={DEFAULT_PRESET} text={rewriteMessages[locale]} />
   </>;
 }

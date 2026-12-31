@@ -55,6 +55,27 @@ The feature section follows one draft through six chapters. Each chapter is a lo
 
 Scroll effects use CSS scroll timelines at the end of `home.css`. Browsers without them, and visitors who prefer reduced motion, get the finished layout.
 
+## Online rewriter
+
+The field at the bottom of the landing page sends a draft to `POST /api/rewrite` and plays the reply in a full-screen page. Old `/playground` links redirect to the landing page.
+
+- `src/lib/rewrite/loop.ts` rewrites with the chosen preset, then translates the draft to Japanese and back for up to three rounds. It stops at an AI score of 20 and keeps the best draft, like the Mac app. Proofreading and Cantonese skip the rounds.
+- `src/lib/rewrite/models.ts` holds the models. AI Gateway runs `openai/gpt-6-luna` for the rewrite, `tencent/hy-mt2-pro` for translation and `openai/gpt-6-luna-decisions` for the score. The gateway lists no zero-retention or no-training guarantee for the translation model. Set `REWRITE_TRANSLATION_MODEL` to use another one.
+- `src/lib/rewrite/quota.ts` counts 10 free rewrites per browser in the `provider_usage` table. More than 15 free rewrites a day or 5 a minute from one network ask for a Turnstile check. Without Turnstile keys those free requests are refused. One network gets at most 60 free rewrites a day.
+- For signed-in visitors, the server checks `GET /api/v1/subscriptions` before reserving a free rewrite. Active and trialing paid plans use Flowcy's `/api/v1/agent/chat` for rewrites and translations, including the first rewrite. An exhausted plan or unavailable subscription service never falls back to free quota. Scoring still uses FineText's gateway account.
+- The results page can start a new draft or open the account dialog. Its collapsible history sidebar shows the last 20 completed rewrites in this tab. On narrow screens the History button opens the same list in a drawer. History includes the input, result, preset and scores. It clears on sign-out or when the visitor clears it. Opening a saved rewrite makes no model request.
+- Pasted images appear as thumbnails and never leave the browser.
+
+Setup:
+
+From `website/`, check that `TURSO_DATABASE_URL` points to the intended database and `TURSO_AUTH_TOKEN` has write access. Run `bun run db:setup` once per database. It creates missing tables and indexes without resetting existing quotas. If the server logs `no such table: provider_usage`, run the same command against the database used by the website and retry the rewrite.
+
+1. On Vercel, AI Gateway uses OIDC and needs no key. On Cloudflare Workers, set the `AI_GATEWAY_API_KEY` secret.
+2. Register `https://finetext.app/api/auth/callback` and `http://localhost:3000/api/auth/callback` as redirect addresses of the `FLOWCY_OAUTH_CLIENT_ID` client in rxlab-auth. Set `FLOWCY_OAUTH_CLIENT_SECRET` only for a confidential client.
+3. Create a Turnstile widget for the domain and set `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY`.
+
+`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` and `POST_TRACKING_KEY` are shared with publishing. The key also encrypts the session cookie, so replacing it signs visitors out.
+
 ## Tutorials
 
 `/[locale]/tutorials` is the tutorial hub. Each guide has its own page, an accessible screenshot zoom dialog, and topic navigation through the sidebar. The language picker preserves the current guide. Tutorial copy lives in `src/lib/tutorials.ts`.
@@ -101,4 +122,4 @@ The default point costs per destination are 3 for text, 5 for images and 10 for 
 
 Opt-in schedules reference a connected account for at most seven days, bounded by the post's tracking window and selected count. A rate change, insufficient balance, expired access or a missing post ends the schedule. Pausing or disconnecting stops future collection. An already running request may finish. Existing device history remains on the device. New observations are mirrored locally when opening Insights or the post. Manual counts require a FineText sign-in in normal sessions. Demo sessions remain offline.
 
-Run `bun run typecheck`, `bun test src/lib/*.test.ts` and `bun run build`. Run `bun run test:posts` for the integration suite. It uses in-memory libSQL with mocked billing, email and social providers. It never connects to the configured Turso database.
+Run `bun run typecheck`, `bun test src/lib/*.test.ts` and `bun run build`. Run `bun test ./tests/rewrite-access.integration.mjs` separately to verify subscription routing with simulated billing and an in-memory database. Run `bun run test:posts` for the integration suite. It uses in-memory libSQL with mocked billing, email and social providers. It never connects to the configured Turso database.
