@@ -22,22 +22,27 @@ export function required(name: string) {
   return value;
 }
 
-const issuer = "https://auth.rxlab.app";
+export const issuer = "https://auth.rxlab.app";
 const keys = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks.json"));
 
+const denied = () => new PostError(401, "Sign in to FineText with your Flowcy account.");
 export async function subject(request: Request) {
   const token = request.headers.get("authorization")?.match(/^Bearer (\S+)$/i)?.[1];
-  const denied = new PostError(401, "Sign in to FineText with your Flowcy account.");
-  if (!token) throw denied;
+  if (!token) throw denied();
+  return verifyToken(token);
+}
+
+/** Checks a signed RxLab access token and that it was issued to FineText. */
+export async function verifyToken(token: string) {
   const client = required("FLOWCY_OAUTH_CLIENT_ID");
   const { payload } = await jwtVerify(token, keys, {
     issuer,
     algorithms: ["RS256"],
     requiredClaims: ["exp", "sub"],
   }).catch(() => {
-    throw denied;
+    throw denied();
   });
-  if (!payload.sub || (payload.client_id ?? payload.azp) !== client) throw denied;
+  if (!payload.sub || (payload.client_id ?? payload.azp) !== client) throw denied();
   return payload.sub;
 }
 

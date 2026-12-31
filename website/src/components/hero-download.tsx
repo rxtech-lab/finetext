@@ -1,15 +1,14 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
-import type { Locale } from "@/lib/locales";
 import type { Messages } from "@/lib/messages";
 import { repository, type Release } from "@/lib/release-data";
 import { Icon } from "./icon";
+import { REWRITE_FIELD } from "./rewrite/rewriter";
 
 type HeroDownloadText = Pick<
   Messages,
-  "download" | "github" | "tryPlayground" | "requirements" | "releaseNotes" | "unavailable"
+  "download" | "github" | "tryOnline" | "requirements" | "releaseNotes" | "unavailable"
 >;
 
 function sameRelease(a: Release | null, b: Release): boolean {
@@ -21,11 +20,9 @@ function sameRelease(a: Release | null, b: Release): boolean {
 }
 
 export function HeroDownload({
-  locale,
   initialRelease,
   text: t,
 }: {
-  locale: Locale;
   initialRelease: Release | null;
   text: HeroDownloadText;
 }) {
@@ -48,9 +45,9 @@ export function HeroDownload({
       <a className="download-link" href={release?.downloadUrl ?? `${repository}/releases`}>
         <Icon kind={release ? "apple" : "download"} />{release ? t.download : t.github}
       </a>
-      <Link className="playground-link" href={`/${locale}/playground`}>
-        {t.tryPlayground}<Icon kind="arrow" />
-      </Link>
+      <button type="button" className="try-link" onClick={() => document.getElementById(REWRITE_FIELD)?.focus()}>
+        <Icon kind="rewrite" />{t.tryOnline}
+      </button>
     </div>
     <div className="release-info">
       {t.requirements}

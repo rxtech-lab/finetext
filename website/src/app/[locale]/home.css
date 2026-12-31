@@ -31,7 +31,7 @@
   text-wrap: balance;
 }
 .hero-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px }
-.download-link, .playground-link {
+.download-link, .try-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -39,15 +39,14 @@
   min-height: 52px;
   padding: 0 26px;
   border-radius: 100px;
-  font-size: 16px;
-  font-weight: 600;
+  font: 600 16px/1.4 var(--sans);
   transition: background-color .18s;
 }
 .download-link { background: var(--accent); color: #fff }
 .download-link:hover { background: #0d3b2d }
-.playground-link { background: #fffdf6d9; color: var(--accent) }
-.playground-link:hover { background: #fff }
-.playground-link svg { width: 19px; height: 19px }
+.try-link { border: 0; background: #fffdf6d9; color: var(--accent); cursor: pointer }
+.try-link:hover { background: #fff }
+.try-link svg { width: 19px; height: 19px }
 .release-info { margin-top: 16px; font-size: 13px; line-height: 1.6; color: #3d5348 }
 .release-info a { text-decoration: underline; text-underline-offset: 3px }
 
@@ -76,11 +75,12 @@
   gap: clamp(36px, 5vw, 76px);
 }
 .story-stage {
-  --stage-height: min(600px, 100svh - 80px);
+  /* Leaves room for the rewrite field at the bottom of the window. */
+  --stage-height: min(600px, 100svh - 180px);
   grid-area: 1 / 2;
   align-self: start;
   position: sticky;
-  top: calc((100svh - var(--stage-height)) / 2);
+  top: calc((100svh - 80px - var(--stage-height)) / 2);
   margin-top: 48px;
 }
 .story-stage figure {

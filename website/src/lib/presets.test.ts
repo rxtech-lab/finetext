@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import cases from "./preset-template-cases.json";
 import { renderTemplate, type TemplateValue, templateVariables } from "./preset-template";
-import { buildPresetCatalog, type Preset, type PresetMenu, type PresetNode, presetsDirectory } from "./presets";
+import { buildPresetCatalog, buildWebPresetCatalog, type Preset, type PresetMenu, type PresetNode, presetsDirectory } from "./presets";
 
 describe("preset templates", () => {
   for (const item of cases.render) {
@@ -129,5 +129,11 @@ describe("preset catalog", () => {
   test("the catalog bundled in the app is up to date (run `bun run presets:export`)", () => {
     const bundled = JSON.parse(readFileSync(path.join(presetsDirectory, "..", "..", "FineText", "Resources", "presets.json"), "utf8"));
     assert.deepEqual(bundled, buildPresetCatalog());
+  });
+
+  test("the website's catalog is up to date (run `bun run presets:export`)", () => {
+    const exported = JSON.parse(readFileSync(path.join(presetsDirectory, "..", "src", "lib", "rewrite", "presets.json"), "utf8"));
+    assert.deepEqual(exported, buildWebPresetCatalog());
+    assert.equal(exported.items[0].id, "native");
   });
 });

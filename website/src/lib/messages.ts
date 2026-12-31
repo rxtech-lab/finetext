@@ -4,7 +4,7 @@ const en = {
   title: "A little polish. A lot more you.",
   description: "Polish a draft, turn it into images and video, publish it to your accounts, and see what people respond to. All from your Mac.",
   eyebrow: "Writing tools for Mac",
-  featuresLink: "Features", playground: "Playground", tryPlayground: "Try playground",
+  featuresLink: "Features", tryOnline: "Try it online",
   download: "Download for Mac", github: "View on GitHub",
   requirements: "macOS 26+ · Apple silicon", releaseNotes: "Release notes",
   unavailable: "Download details are temporarily unavailable.",
@@ -52,7 +52,7 @@ export type Messages = typeof en;
 
 const tw: Messages = {
   title: "字句更出色，表達更像你。", description: "潤飾草稿、製作圖片和影片、發布到各個帳號，再看看讀者的反應。全都在 Mac 上完成。",
-  eyebrow: "專為 Mac 打造的寫作工具", featuresLink: "功能", playground: "創作體驗", tryPlayground: "試試創作體驗",
+  eyebrow: "專為 Mac 打造的寫作工具", featuresLink: "功能", tryOnline: "線上試用",
   download: "下載 Mac 版", github: "在 GitHub 上查看", requirements: "macOS 26 以上 · Apple 晶片", releaseNotes: "版本說明",
   unavailable: "暫時無法取得下載資訊。",
   language: "語言", chooseLanguage: "選擇語言", close: "關閉", remembered: "我們會在此裝置上記住你的選擇。",
@@ -100,7 +100,7 @@ export const messages: Record<Locale, Messages> = {
   en,
   "zh-CN": {
     title: "字句更出色，表达更像你。", description: "润色草稿、制作图片和视频、发布到各个账号，再看看读者的反应。全都在 Mac 上完成。",
-    eyebrow: "专为 Mac 打造的写作工具", featuresLink: "功能", playground: "创作体验", tryPlayground: "试试创作体验",
+    eyebrow: "专为 Mac 打造的写作工具", featuresLink: "功能", tryOnline: "在线试用",
     download: "下载 Mac 版", github: "在 GitHub 上查看", requirements: "macOS 26 及以上 · Apple 芯片", releaseNotes: "更新说明",
     unavailable: "暂时无法获取下载信息。",
     language: "语言", chooseLanguage: "选择语言", close: "关闭", remembered: "我们会在此设备上记住你的选择。",
@@ -146,7 +146,7 @@ export const messages: Record<Locale, Messages> = {
   "zh-TW": tw,
   "zh-HK": {
     ...tw, title: "字句更出色，表達更似你。", description: "潤飾草稿、整圖片同影片、發佈到各個帳戶，再睇下讀者的反應。全部都可以在 Mac 上完成。",
-    requirements: "macOS 26 或以上 · Apple 晶片", releaseNotes: "更新內容",
+    tryOnline: "網上試用", requirements: "macOS 26 或以上 · Apple 晶片", releaseNotes: "更新內容",
     remembered: "我們會在這部裝置上記住你的選擇。",
     sectionTitle: "一份草稿，一路去到讀者面前。", sectionBody: "由湖邊清晨隨手寫低的一句開始，睇住佢點樣變成帖文、影片，再收到讀者的回覆。",
     previewNote: "FineText 操作示意", pauseMotion: "暫停動畫", playMotion: "播放動畫",
