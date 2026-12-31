@@ -31,6 +31,7 @@ To check the bundle locally without uploading it, run these commands from `websi
 ```sh
 bun install --frozen-lockfile
 WORKERS_CI=1 bun run build
+node --test tests/worker-auth.integration.mjs
 npx wrangler deploy --dry-run
 ```
 

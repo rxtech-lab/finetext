@@ -32,7 +32,8 @@ export function seal(owner: string, recordKey: string, input: object) {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", encryptionKey(), iv);
   cipher.setAAD(Buffer.from(JSON.stringify([owner, recordKey])));
-  const data = Buffer.concat([cipher.update(JSON.stringify(input)), cipher.final()]);
+  // Workers requires bytes or an explicit input encoding for Cipheriv.update.
+  const data = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(input), "utf8")), cipher.final()]);
   return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64");
 }
 export function unseal<T>(owner: string, recordKey: string, encoded: string) {
