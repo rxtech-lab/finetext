@@ -26,6 +26,8 @@ extension Workspace {
   /// Passages selected in the editor, waiting in the assistant window.
   var agentQueue: [DraftEditRequest] = []
   var draftMediaJobs: [DraftMediaJob] = []
+  var researchSessions: [DraftResearchSession] = []
+  var draftResearchJobs: [DraftResearchJob] { researchSessions.map(\.job) }
   let publishingService: PublishingService
   let performanceService: PerformanceTrackingService
   let insights = InsightDashboardStore()
@@ -479,6 +481,11 @@ extension Workspace {
     agentQueue.removeAll { $0.draftID == id }
     for job in draftMediaJobs where job.draftID == id { job.task?.cancel() }
     draftMediaJobs.removeAll { $0.draftID == id }
+    for session in researchSessions where session.job.draftID == id {
+      session.job.stop("Draft deleted")
+      session.agent.stop()
+    }
+    researchSessions.removeAll { $0.job.draftID == id }
     reloadAll()
     showOverlay("Draft deleted", symbol: "trash")
   }

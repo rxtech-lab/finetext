@@ -388,6 +388,84 @@ extension DraftBlockTests {
     print("PASS: Add Media remembers its last choices and adjusts ones an engine can't use")
   }
 
+  static func checkResearch() async throws {
+    let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
+    editor.isRichText = true
+    let storage = editor.textStorage!
+    let controller = RichDraftEditorController()
+    controller.textView = editor
+    editor.editorController = controller
+    let draft = ContentDraft(originalText: "")
+    func job(_ location: Int, _ length: Int = 0) -> DraftResearchJob {
+      DraftResearchJob(draftID: draft.id, editor: editor, range: NSRange(location: location, length: length), model: nil)
+    }
+    precondition(DraftBlockCommand.trigger(in: "a@b", caret: 2, prefix: "@") == nil)
+    let command = DraftBlockCommand.trigger(in: "😀 @", caret: 4, prefix: "@")!
+    precondition(command == NSRange(location: 3, length: 1))
+    storage.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: "😀 @\n**Next**"))
+    editor.setSelectedRange(NSRange(location: 4, length: 0))
+    controller.commandMenu = DraftCommandMenu(range: command, items: [.research], anchor: .zero)
+    controller.choose(.research)
+    precondition(controller.researchRequest?.range == NSRange(location: 3, length: 0))
+    precondition(editor.string == "😀 \nNext")
+    let insertion = job(3)
+    let before = DraftEditorDocument(storage).markdown
+    editor.showPendingMedia([], research: [insertion])
+    let block = editor.subviews.compactMap { $0 as? NSHostingView<DraftResearchBlock> }.first!
+    precondition(block.frame.height == DraftResearchBlock.height && DraftEditorDocument(storage).markdown == before)
+    block.rootView.open()
+    precondition(controller.researchActivity === insertion)
+    editor.showPendingMedia([])
+    precondition(insertion.apply("A [source](https://example.org/)", in: editor))
+    precondition(editor.string == "😀 \nA source\nNext" && DraftEditorDocument(storage).markdown.hasSuffix("**Next**"))
+
+    storage.setAttributedString(DraftMarkdown.attributedString(fromMarkdown: "One word, word."))
+    let selection = NSRange(location: 10, length: 4)
+    editor.setSelectedRange(selection)
+    controller.commandMenu = DraftCommandMenu(range: selection, items: [.research], anchor: .zero, selection: selection)
+    controller.choose(.research)
+    precondition(controller.researchRequest?.range == selection && editor.string == "One word, word.")
+    let edit = job(10, 4)
+    editor.insertText("😀 ", replacementRange: NSRange(location: 0, length: 0))
+    editor.setSelectedRange(NSRange(location: 3, length: 0))
+    precondition(edit.apply("answer", in: editor))
+    precondition(editor.string == "😀 One word, answer.", editor.string)
+    precondition(editor.selectedRange().location == 3, String(describing: editor.selectedRange()))
+    let conflict = job(13, 6)
+    editor.insertText("X", replacementRange: NSRange(location: 15, length: 1))
+    precondition(!conflict.apply("stale", in: editor) && editor.string == "😀 One word, anXwer.")
+
+    let active = job(0)
+    let first = WritingSource(title: "First", url: URL(string: "https://example.org/1")!, passage: "Fact one")
+    let second = WritingSource(title: "Second", url: URL(string: "https://example.org/2")!, passage: "Fact two")
+    let evidence = EvidenceClient(search: { query in query.contains("steer") ? [first, second] : [first] })
+    var oldStream: (@MainActor @Sendable (String) -> Void)?
+    active.send("initial", evidence: evidence) { _, stream in
+      oldStream = stream
+      stream("Partial")
+      try await Task.sleep(for: .seconds(5))
+      return "obsolete"
+    } finish: { _ in preconditionFailure("Superseded result") }
+    for _ in 0..<100 where oldStream == nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(active.rounds.last?.text == "Partial")
+    let response: String = try await withCheckedThrowingContinuation { continuation in
+      active.send("steer", evidence: evidence) { prompt, stream in
+        precondition(["initial", "steer", "Partial", "Fact one", "Fact two"].allSatisfy { prompt.contains($0) })
+        oldStream?("late")
+        stream("Current")
+        precondition(active.rounds.last?.text == "Current")
+        return "Current"
+      } finish: { continuation.resume(with: $0) }
+    }
+    active.stop("Done")
+    precondition(response == "Current" && active.sources.count == 2)
+    draft.saveReference(DraftReference(title: "My title", url: first.url.absoluteString))
+    active.storeSources(in: draft)
+    precondition(draft.references.count == 2 && draft.references.first?.title == "My title")
+    precondition(draft.references.last?.addedBy == .agent && draft.references.last?.quote == second.passage)
+    print("PASS: Research commands, inline preview, steering, stale edits, source storage and deduplication")
+  }
+
   static func checkMediaPlaceholders() {
     let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
     let storage = editor.textStorage!
@@ -475,6 +553,7 @@ extension DraftBlockTests {
   static func checkBackgroundMedia(_ png: Data, draft: ContentDraft, context: ModelContext) async throws {
     checkMediaChoices()
     checkMediaPlaceholders()
+    try await checkResearch()
     let editor = RichDraftTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 400))
     editor.isRichText = true
     let controller = RichDraftEditorController()
