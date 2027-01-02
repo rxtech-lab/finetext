@@ -30,6 +30,8 @@ import UniformTypeIdentifiers
   var handle: Handle?
   var commandMenu: DraftCommandMenu?
   var mediaRequest: DraftMediaRequest?
+  var researchRequest: DraftResearchRequest?
+  var researchActivity: DraftResearchJob?
   @ObservationIgnored var revision = UUID()
   fileprivate weak var scrollView: NSScrollView?
   fileprivate var savedLinkRange: NSRange?
@@ -86,6 +88,13 @@ import UniformTypeIdentifiers
     guard !holdsSelection else { return }
     savedLinkRange = nil
     refreshToolbarState()
+  }
+
+  var canResearchSelection: Bool {
+    guard let tv = textView, let storage = tv.textStorage else { return false }
+    let range = tv.selectedRange()
+    return range.length > 0 && NSMaxRange(range) <= storage.length &&
+      !storage.attributedSubstring(from: range).containsAttachments
   }
 
   var selection: DraftSelection? {
@@ -269,8 +278,9 @@ struct RichDraftEditorView: View {
   var actions: DraftEditorActions?
   @Bindable var controller: RichDraftEditorController
   var mediaJobs: [DraftMediaJob] = []
+  var researchJobs: [DraftResearchJob] = []
   @GestureState private var drag: CGPoint?
-  var placeholder: String = "Write, paste, or type / for blocks…"
+  var placeholder: String = "Write, paste, or type / for blocks or @ for research…"
   var onEditingChanged: (() -> Void)? = nil
 
   var body: some View {
@@ -280,6 +290,7 @@ struct RichDraftEditorView: View {
           draft: draft,
           controller: controller,
           mediaJobs: mediaJobs,
+          researchJobs: researchJobs,
           onPasteImages: actions?.onPasteImages,
           video: actions?.video,
           player: actions?.player,
@@ -293,7 +304,7 @@ struct RichDraftEditorView: View {
           })
         }
 
-        if draft.originalText.isEmpty && controller.isEditorEmpty && mediaJobs.isEmpty {
+        if draft.originalText.isEmpty && controller.isEditorEmpty && mediaJobs.isEmpty && researchJobs.isEmpty {
           Text(placeholder)
             .font(.system(size: 16))
             .foregroundStyle(.tertiary)
@@ -314,7 +325,7 @@ struct RichDraftEditorView: View {
               .allowsHitTesting(false)
           }
         }
-        if controller.showToolbar && controller.mediaRequest == nil {
+        if controller.showToolbar && controller.mediaRequest == nil && controller.commandMenu == nil && controller.researchRequest == nil {
           InlineFormattingToolbar(controller: controller, draft: draft, actions: actions, containerSize: proxy.size)
             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
             .zIndex(10)
@@ -551,6 +562,12 @@ private struct InlineFormattingToolbar: View {
         Image(systemName: "video.badge.plus").font(.system(size: 13, weight: .medium))
       }
 
+      toolbarToggle(active: false, help: "Research and edit selection", accessibility: "Research selection") {
+        _ = controller.researchSelection(showMenu: false)
+      } label: {
+        Image(systemName: "globe").font(.system(size: 13, weight: .medium))
+      }
+      .disabled(!controller.canResearchSelection)
       Button {
         controller.open(.ask)
       } label: {
@@ -659,6 +676,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
   let draft: ContentDraft
   let controller: RichDraftEditorController
   let mediaJobs: [DraftMediaJob]
+  let researchJobs: [DraftResearchJob]
   let onPasteImages: (@MainActor ([Data]) -> Void)?
   let video: (@MainActor (UUID) -> MediaAsset?)?
   let player: DraftEditorActions.Player?
@@ -741,7 +759,8 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     context.coordinator.syncFromExternalMarkdownIfNeeded(draft.originalText)
     if let view = controller.textView {
       for job in mediaJobs { job.anchor.attach(view) }
-      view.showPendingMedia(mediaJobs)
+      for job in researchJobs { job.anchor.attach(view) }
+      view.showPendingMedia(mediaJobs, research: researchJobs)
     }
   }
 
@@ -800,6 +819,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
       guard let tv = textView, let storage = tv.textStorage else { return }
       undoManager.removeAllActions()
       parent.controller.revision = UUID()
+      parent.controller.researchRequest = nil
       parent.controller.commandMenu = nil
       parent.controller.handle = nil
       isApplyingInternalUpdate = true
@@ -863,7 +883,7 @@ private struct RichDraftTextViewRepresentable: NSViewRepresentable {
     func textViewDidChangeSelection(_ notification: Notification) {
       guard let tv = textView else { return }
       if let menu = parent.controller.commandMenu,
-         tv.selectedRange() != NSRange(location: NSMaxRange(menu.range), length: 0) {
+         tv.selectedRange() != menu.expectedSelection {
         parent.controller.commandMenu = nil
       }
       if tv.selectedRange().length == 0 && !parent.controller.isEditingLink {
@@ -1020,7 +1040,17 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
 
   // Reserve space in TextKit only. Pending media must never become part of
   // the draft, its undo history, or a selection copied to another app.
-  private var pendingMedia: [NSHostingView<DraftMediaPlaceholder>] = []
+  private struct PendingBlock {
+    let id: UUID
+    let anchor: DraftMediaAnchor
+    let view: NSView
+    let media: DraftMediaLayout?
+
+    func height(for width: CGFloat) -> CGFloat {
+      media?.height(for: width) ?? DraftResearchBlock.height
+    }
+  }
+  private var pendingBlocks: [PendingBlock] = []
 
   private static let mediaParagraph = DraftMarkdown.paragraphStyle(for: .body)
 
@@ -1029,42 +1059,50 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
   }
 
   // TextKit adds both line and paragraph spacing to an attachment on its own line.
-  private func slotHeight(for job: DraftMediaJob, in container: NSTextContainer) -> CGFloat {
-    job.layout.height(for: mediaWidth(in: container)) + Self.mediaParagraph.lineSpacing + Self.mediaParagraph.paragraphSpacing
+  private func slotHeight(for job: PendingBlock, in container: NSTextContainer) -> CGFloat {
+    job.height(for: mediaWidth(in: container)) + Self.mediaParagraph.lineSpacing + Self.mediaParagraph.paragraphSpacing
   }
 
-  func showPendingMedia(_ jobs: [DraftMediaJob]) {
+  func showPendingMedia(_ jobs: [DraftMediaJob], research: [DraftResearchJob] = []) {
     if let id = playback?.jobID, !jobs.contains(where: { $0.id == id }) { stopVideo() }
     let insertions = jobs.filter { $0.anchor.target == nil }
-    guard insertions.map(\.id) != pendingMedia.map({ $0.rootView.job.id }) else { return }
-    let previous = Set(pendingMedia.map { $0.rootView.job.id })
-    for view in pendingMedia { view.removeFromSuperview() }
-    pendingMedia = insertions.map { job in
+    guard insertions.map(\.id) + research.map(\.id) != pendingBlocks.map(\.id) else { return }
+    let previous = Set(pendingBlocks.map(\.id))
+    for block in pendingBlocks { block.view.removeFromSuperview() }
+    pendingBlocks = insertions.map { job in
       let view = NSHostingView(rootView: DraftMediaPlaceholder(job: job))
       view.sizingOptions = []
       addSubview(view)
-      return view
+      return PendingBlock(id: job.id, anchor: job.anchor, view: view, media: job.layout)
     }
-    layoutManager?.delegate = insertions.isEmpty ? nil : self
-    refreshMediaLayout()
-    if let newest = pendingMedia.last, !newest.isHidden, !previous.contains(newest.rootView.job.id) {
-      scrollToVisible(newest.frame.insetBy(dx: 0, dy: -8))
+    for job in research {
+      let view = NSHostingView(rootView: DraftResearchBlock(job: job) { [weak self] in
+        self?.editorController?.researchActivity = job
+      })
+      view.sizingOptions = []
+      addSubview(view)
+      pendingBlocks.append(PendingBlock(id: job.id, anchor: job.anchor, view: view, media: nil))
+    }
+    layoutManager?.delegate = pendingBlocks.isEmpty ? nil : self
+    refreshBlockLayout()
+    if let newest = pendingBlocks.last(where: { !previous.contains($0.id) }), !newest.view.isHidden {
+      scrollToVisible(newest.view.frame.insetBy(dx: 0, dy: -8))
     }
   }
 
   // AppKit moves the first line back to the top, which would push media waiting above it out of view.
   override var textContainerOrigin: NSPoint {
     var origin = super.textContainerOrigin
-    if pendingMedia.contains(where: { $0.rootView.job.anchor.location == 0 }) { origin.y = textContainerInset.height }
+    if pendingBlocks.contains(where: { $0.anchor.location == 0 }) { origin.y = textContainerInset.height }
     return origin
   }
 
-  private func refreshMediaLayout() {
+  private func refreshBlockLayout() {
     layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: string.utf16.count),
                                     actualCharacterRange: nil)
     minSize.height = 0
     sizeToFit()
-    positionPendingMedia()
+    positionPendingBlocks()
     needsDisplay = true
   }
 
@@ -1073,9 +1111,9 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
                      in textContainer: NSTextContainer, forGlyphRange glyphs: NSRange) -> Bool {
     let range = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
     var changed = false
-    for view in pendingMedia {
-      guard let index = view.rootView.job.anchor.location else { continue }
-      let height = slotHeight(for: view.rootView.job, in: textContainer)
+    for block in pendingBlocks {
+      guard let index = block.anchor.location else { continue }
+      let height = slotHeight(for: block, in: textContainer)
       if index == 0 && range.location == 0 {
         rect.pointee.origin.y += height
         used.pointee.origin.y += height
@@ -1089,7 +1127,7 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
 
   override func layout() {
     super.layout()
-    positionPendingMedia()
+    positionPendingBlocks()
     positionPlayer()
   }
 
@@ -1114,7 +1152,7 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
     let view = player(source) { [weak self] in self?.stopVideo() }
     playback = (anchor, view, jobID)
     addSubview(view)
-    if anchor.target == nil { positionPendingMedia() }
+    if anchor.target == nil { positionPendingBlocks() }
     positionPlayer()
     scrollToVisible(view.frame)
   }
@@ -1123,17 +1161,17 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
     guard let playback else { return }
     self.playback = nil
     playback.view.removeFromSuperview()
-    if playback.anchor.target == nil { positionPendingMedia() }
+    if playback.anchor.target == nil { positionPendingBlocks() }
   }
 
   private func positionPlayer() {
     guard let (anchor, view, id) = playback else { return }
     if anchor.target == nil {
-      guard anchor.location != nil, let slot = pendingMedia.first(where: { $0.rootView.job.id == id }) else {
+      guard anchor.location != nil, let slot = pendingBlocks.first(where: { $0.id == id }) else {
         stopVideo()
         return
       }
-      view.frame = slot.frame
+      view.frame = slot.view.frame
       return
     }
     guard let index = anchor.location, mediaTarget(at: index) == anchor.target,
@@ -1148,19 +1186,19 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
     view.frame = frame
   }
 
-  private func positionPendingMedia() {
-    guard !pendingMedia.isEmpty, let manager = layoutManager, let container = textContainer else { return }
+  private func positionPendingBlocks() {
+    guard !pendingBlocks.isEmpty, let manager = layoutManager, let container = textContainer else { return }
     manager.ensureLayout(for: container)
     let width = mediaWidth(in: container)
     var nextY: [CGFloat: CGFloat] = [:]
     let origin = textContainerOrigin
-    for view in pendingMedia {
-      guard let index = view.rootView.job.anchor.location, index <= string.utf16.count else {
+    for job in pendingBlocks {
+      let view = job.view
+      guard let index = job.anchor.location, index <= string.utf16.count else {
         view.isHidden = true
         continue
       }
-      view.isHidden = playback?.jobID == view.rootView.job.id
-      let job = view.rootView.job
+      view.isHidden = playback?.jobID == job.id
       let top: CGFloat
       if index == 0 {
         top = string.isEmpty ? manager.extraLineFragmentRect.maxY : 0
@@ -1173,7 +1211,7 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
       }
       let y = nextY[top] ?? top
       view.frame = NSRect(x: origin.x + container.lineFragmentPadding, y: origin.y + y,
-                          width: width, height: job.layout.height(for: width))
+                          width: width, height: job.height(for: width))
       nextY[top] = y + slotHeight(for: job, in: container)
     }
     // The last line has no following glyph to extend the scrollable area.
@@ -1261,6 +1299,11 @@ final class RichDraftTextView: NSTextView, @MainActor NSLayoutManagerDelegate {
   }
 
   override func keyDown(with event: NSEvent) {
+    // Intercept @ before AppKit replaces the passage. Escape keeps the selection intact.
+    if event.characters == "@", !event.modifierFlags.contains(.command), !hasMarkedText(),
+       isEditable, selectedRange().length > 0, editorController?.researchSelection(showMenu: true) == true {
+      return
+    }
     if let controller = editorController, let menu = controller.commandMenu, !hasMarkedText(),
        event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
       switch event.keyCode {

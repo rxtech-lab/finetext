@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor final class DraftMediaAnchor: NSObject {
   private(set) var location: Int?
   let target: DraftMediaTarget?
+  let selectionLength: Int
   private(set) weak var editor: RichDraftTextView?
   private(set) var text: String
 
@@ -14,10 +15,11 @@ import SwiftUI
     self.init(editor: editor, location: request.location, target: request.target)
   }
 
-  init(editor: RichDraftTextView, location: Int, target: DraftMediaTarget?) {
+  init(editor: RichDraftTextView, location: Int, target: DraftMediaTarget?, selectionLength: Int = 0) {
     self.editor = editor
     self.location = location
     self.target = target
+    self.selectionLength = selectionLength
     text = editor.string
     super.init()
     observe(editor)
@@ -44,8 +46,8 @@ import SwiftUI
     text = storage.string
     editor?.needsLayout = true
     if oldEnd <= location {
-      if target != nil || range.location < location { self.location = location + storage.changeInLength }
-    } else if range.location < location || (range.location == location && target != nil) {
+      if target != nil || selectionLength > 0 || range.location < location { self.location = location + storage.changeInLength }
+    } else if range.location < location + selectionLength || (range.location == location && target != nil) {
       self.location = nil
     }
   }

@@ -38,12 +38,16 @@ struct NewTextView: View {
         DraftMediaSheet(draft: draft, request: request, controller: editorController)
       }
     }
+    .sheet(item: $editorController.researchActivity) { job in
+      DraftResearchActivity(job: job)
+    }
     .sheet(item: $references) { DraftReferencesSheet(draft: draft, opening: $0.opening) }
   }
 
   private var editor: some View {
     @Bindable var draft = self.draft
     let jobs = studio.draftMediaJobs.filter { $0.draftID == draft.id }
+    let research = studio.draftResearchJobs.filter { $0.draftID == draft.id }
 
     return VStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 16) {
@@ -108,16 +112,41 @@ struct NewTextView: View {
       .padding(.top, 32)
       .padding(.bottom, 16)
 
-      RichDraftEditorView(draft: draft, actions: editorActions, controller: editorController, mediaJobs: jobs) {
+      RichDraftEditorView(draft: draft, actions: editorActions, controller: editorController, mediaJobs: jobs,
+                          researchJobs: research) {
         studio.draftEdited(draft)
       }
       .id(draft.id)
+      .popover(item: $editorController.researchRequest,
+               attachmentAnchor: .rect(.rect(editorController.researchRequest?.anchor ?? .zero))) { request in
+        DraftResearchPrompt(editingSelection: request.range.length > 0) { question, model in
+          editorController.researchRequest = nil
+          studio.submitResearch(for: draft, request: request, controller: editorController, question: question, model: model)
+        }
+        .onDisappear { editorController.restoreEditorFocus() }
+      }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .overlay(alignment: .bottomTrailing) {
         HStack(spacing: 10) {
           if studio.activeRun?.draftID == draft.id {
             Button("Review Results") { studio.selectedDestination = .composer }
               .buttonStyle(.glass).buttonBorderShape(.capsule).controlSize(.large)
+          }
+          // Keep research accessible from the keyboard and when its block scrolls out of view.
+          if let latest = research.last {
+            if research.count == 1 {
+              Button("Research activity", systemImage: "globe") { editorController.researchActivity = latest }
+                .labelStyle(.iconOnly).buttonStyle(.glass).controlSize(.large)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .help("Open live research activity")
+            } else {
+              Menu("Research activity", systemImage: "globe") {
+                ForEach(research) { job in
+                  Button(job.rounds.first?.instruction ?? "Research") { editorController.researchActivity = job }
+                }
+              }
+              .labelStyle(.iconOnly).buttonStyle(.glass).controlSize(.large)
+            }
           }
           DraftStatisticsButton(draft: draft)
         }

@@ -40,7 +40,7 @@ struct DraftBlock: Equatable {
 }
 
 enum DraftBlockCommand: Hashable {
-  case text(DraftBlockStyle), image, generate, media, video, generateVideo, motion
+  case text(DraftBlockStyle), image, generate, media, video, generateVideo, motion, research
 
   var title: String {
     switch self {
@@ -51,6 +51,7 @@ enum DraftBlockCommand: Hashable {
     case .video: "Video"
     case .generateVideo: "Generate Video"
     case .motion: "Motion Video"
+    case .research: "Research"
     }
   }
 
@@ -63,6 +64,7 @@ enum DraftBlockCommand: Hashable {
     case .video: "video"
     case .generateVideo: "film"
     case .motion: "wand.and.stars"
+    case .research: "globe"
     }
   }
 
@@ -82,6 +84,7 @@ enum DraftBlockCommand: Hashable {
     case .video: "Upload"
     case .generateVideo: "Film Studio"
     case .motion: "Live preview"
+    case .research: "↵"
     }
   }
 
@@ -104,19 +107,19 @@ enum DraftBlockCommand: Hashable {
     }
   }
 
-  /// Only a freestanding slash starts a command. Paths and URLs stay literal.
-  static func trigger(in text: NSString, caret: Int) -> NSRange? {
+  /// Keep paths, URLs and email addresses literal.
+  static func trigger(in text: NSString, caret: Int, prefix: String = "/") -> NSRange? {
     guard caret > 0, caret <= text.length else { return nil }
     let start = max(0, caret - 32)
-    let slash = text.range(of: "/", options: .backwards, range: NSRange(location: start, length: caret - start))
-    guard slash.location != NSNotFound else { return nil }
-    if slash.location > 0 {
-      guard let previous = UnicodeScalar(text.character(at: slash.location - 1)),
+    let marker = text.range(of: prefix, options: .backwards, range: NSRange(location: start, length: caret - start))
+    guard marker.location != NSNotFound else { return nil }
+    if marker.location > 0 {
+      guard let previous = UnicodeScalar(text.character(at: marker.location - 1)),
             CharacterSet.whitespacesAndNewlines.contains(previous) else { return nil }
     }
-    let query = text.substring(with: NSRange(location: slash.location + 1, length: caret - slash.location - 1))
+    let query = text.substring(with: NSRange(location: marker.location + 1, length: caret - marker.location - 1))
     guard query.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " }) else { return nil }
-    return NSRange(location: slash.location, length: caret - slash.location)
+    return NSRange(location: marker.location, length: caret - marker.location)
   }
 }
 
@@ -125,6 +128,15 @@ struct DraftCommandMenu {
   let items: [DraftBlockCommand]
   var anchor: CGRect
   var index = 0
+  var selection: NSRange?
+  var expectedSelection: NSRange { selection ?? NSRange(location: NSMaxRange(range), length: 0) }
+}
+
+struct DraftResearchRequest: Identifiable {
+  let id = UUID()
+  let range: NSRange
+  let revision: UUID
+  let anchor: CGRect
 }
 
 struct DraftMediaRequest: Identifiable {
@@ -290,13 +302,33 @@ extension RichDraftEditorController {
 
   func updateCommands() {
     guard let tv = textView, !tv.hasMarkedText(), tv.selectedRange().length == 0,
-          let range = DraftBlockCommand.trigger(in: tv.string as NSString, caret: tv.selectedRange().location),
           DraftMarkdown.blockStyle(in: tv.typingAttributes) != .codeBlock else {
       commandMenu = nil
       return
     }
-    let query = (tv.string as NSString).substring(with: range).dropFirst()
-    showCommands(range: range, query: String(query))
+    let text = tv.string as NSString
+    let caret = tv.selectedRange().location
+    if let range = DraftBlockCommand.trigger(in: text, caret: caret, prefix: "@"),
+       "research".hasPrefix(text.substring(with: range).dropFirst().lowercased()),
+       let rect = caretRect(at: range.location) {
+      commandMenu = DraftCommandMenu(range: range, items: [.research], anchor: rect)
+    } else if let range = DraftBlockCommand.trigger(in: text, caret: caret) {
+      showCommands(range: range, query: String(text.substring(with: range).dropFirst()))
+    } else {
+      commandMenu = nil
+    }
+  }
+
+  func researchSelection(showMenu: Bool) -> Bool {
+    guard let tv = textView, canResearchSelection else { return false }
+    let range = tv.selectedRange()
+    guard let rect = caretRect(at: range.location) ?? caretRect(at: NSMaxRange(range)) else { return false }
+    if showMenu {
+      commandMenu = DraftCommandMenu(range: range, items: [.research], anchor: rect, selection: range)
+    } else {
+      researchRequest = DraftResearchRequest(range: range, revision: revision, anchor: rect)
+    }
+    return true
   }
 
   private func showCommands(range: NSRange, query: String) {
@@ -323,10 +355,16 @@ extension RichDraftEditorController {
 
   func choose(_ command: DraftBlockCommand) {
     guard let menu = commandMenu, let tv = textView,
-          tv.selectedRange() == NSRange(location: NSMaxRange(menu.range), length: 0) else { return }
+          tv.selectedRange() == menu.expectedSelection else { return }
     commandMenu = nil
     restoreEditorFocus()
-    if case .text(let style) = command {
+    if command == .research {
+      if menu.selection == nil {
+        let style = DraftMarkdown.blockStyle(in: tv.typingAttributes)
+        guard tv.replaceBlocks(menu.range, with: NSAttributedString(), caret: menu.range.location, style: style) else { return }
+      }
+      researchRequest = DraftResearchRequest(range: tv.selectedRange(), revision: revision, anchor: menu.anchor)
+    } else if case .text(let style) = command {
       tv.insertTextBlock(style, replacing: menu.range)
     } else {
       if menu.range.length > 0 {
@@ -456,9 +494,9 @@ struct DraftCommandPicker: View {
     let y = showBelow ? menu.anchor.maxY + 5 : menu.anchor.minY - height - 5
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text("Blocks").fontWeight(.semibold)
+        Text(menu.items == [.research] ? "Agents" : "Blocks").fontWeight(.semibold)
         Spacer()
-        Text("↑ ↓   Navigate    ↵   Insert")
+        Text(menu.items == [.research] ? (menu.selection == nil ? "New block" : "Edit selection") : "↑ ↓   Navigate    ↵   Insert")
       }
       .font(.caption).foregroundStyle(.secondary)
       .padding(.horizontal, 10).frame(height: 26)
@@ -470,7 +508,7 @@ struct DraftCommandPicker: View {
               Button { controller.choose(item) } label: {
                 HStack(spacing: 10) {
                   Image(systemName: item.symbol).frame(width: 24)
-                    .foregroundStyle(item == .generate ? Color.accentColor : .secondary)
+                    .foregroundStyle(item == .generate || item == .research ? Color.accentColor : .secondary)
                   Text(item.title)
                   Spacer()
                   Text(item.hint).font(.callout).foregroundStyle(.secondary)

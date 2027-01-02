@@ -92,6 +92,8 @@ with tempfile.TemporaryDirectory(prefix='finetext-studio-tests-') as temporary:
         'FineText/Services/DraftMarkdown.swift',
         'FineText/Views/Drafts/RichDraftEditorView.swift',
         'FineText/Views/Drafts/DraftBlocks.swift',
+        'FineText/Views/Drafts/DraftResearch.swift',
+        'FineText/Views/Drafts/DraftResearchBlock.swift',
         'FineText/Views/Drafts/DraftMediaGeneration.swift',
         'FineText/Services/DraftMediaStore.swift',
         'FineText/Services/DraftAutosave.swift',

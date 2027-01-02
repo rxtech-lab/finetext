@@ -67,7 +67,7 @@ extension StudioController {
     guard let storage = view.textStorage else { return false }
     storage.setAttributedString(original.render())
     guard DraftEditorDocument(storage).markdown == original.markdown else { return false }
-    for pending in draftMediaJobs where pending.draftID == draft.id { pending.anchor.attach(view) }
+    attachDraftJobs(to: view, draftID: draft.id)
     guard job.anchor.apply(attachment, in: view) else { return false }
     let updated = DraftEditorDocument(storage)
     draft.originalText = updated.markdown
