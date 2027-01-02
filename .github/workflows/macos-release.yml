@@ -73,6 +73,7 @@ jobs:
       - run: python3 scripts/ci/test_validate_appcast.py
       - name: Test release signing checks
         run: |
+          python3 scripts/ci/test_release_config.py
           python3 scripts/ci/test_sign_sparkle.py
           python3 scripts/ci/test_select_signing_identity.py
           python3 scripts/ci/test_validate_notary.py
@@ -87,7 +88,19 @@ jobs:
         env:
           PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}
         run: bash scripts/ci/install-profile.sh
+      - name: Check production CloudKit schema
+        if: env.ICLOUD_PROFILE != ''
+        env:
+          CLOUDKIT_MANAGEMENT_TOKEN: ${{ secrets.CLOUDKIT_MANAGEMENT_TOKEN }}
+        run: |
+          if [[ -n "$CLOUDKIT_MANAGEMENT_TOKEN" ]]; then
+            python3 scripts/ci/validate-cloud-schema.py
+          else
+            echo '::warning::CLOUDKIT_MANAGEMENT_TOKEN is unset. Verify production draft folder fields in CloudKit Console before distribution.'
+          fi
       - name: Archive and sign
+        env:
+          FLOWCY_OAUTH_CLIENT_ID: ${{ vars.FLOWCY_OAUTH_CLIENT_ID || secrets.FLOWCY_OAUTH_CLIENT_ID }}
         run: |
           xcodegen generate --spec project.yml
           ICLOUD=()
@@ -96,6 +109,8 @@ jobs:
           fi
           python3 scripts/ci/xcodebuild.py -project FineText.xcodeproj -scheme FineText -configuration Release -destination 'generic/platform=macOS' -archivePath output/output.xcarchive -derivedDataPath output/DerivedData DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$SIGNING_CERTIFICATE_NAME" OTHER_CODE_SIGN_FLAGS='--options=runtime --timestamp' ARCHS=arm64 MARKETING_VERSION="${VERSION#v}" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" SPARKLE_PUBLIC_KEY="$SPARKLE_PUBLIC_KEY" ${ICLOUD[@]+"${ICLOUD[@]}"} archive
           bash scripts/ci/sign-sparkle.sh
+          client_id="$(plutil -extract FlowcyOAuthClientID raw output/output.xcarchive/Products/Applications/FineText.app/Contents/Info.plist)"
+          [[ -n "${client_id//[[:space:]]/}" && "$client_id" != *\$\(* ]] || { echo '::error::Missing Flowcy OAuth client in the signed app'; exit 1; }
       - name: Package and notarize
         run: bash scripts/ci/notary.sh
         env:
